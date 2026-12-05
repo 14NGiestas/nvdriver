@@ -2516,33 +2516,39 @@ pub(crate) fn post(
         }
         0x57 if top.len() >= 0x40 => {
             if rd(top, 0x38) == 0 {
-                if let Some(err) = post_map_memory_dma(node, top) {
-                    let st = err.status();
-                    if st != 0 {
-                        match err {
-                            MapDmaErr::Untouched(_) => {
-                                if let Some(prev_va) =
-                                    node.classes.memory.rollback_last_map_dma(true)
-                                {
-                                    wr64(top, 0x30, prev_va);
-                                }
-                            }
-                            MapDmaErr::Cleaned(_) => {
-                                if let Some(prev_va) =
-                                    node.classes.memory.rollback_last_map_dma(false)
-                                {
-                                    wr64(top, 0x30, prev_va);
-                                }
-                            }
-                            // Unconfirmed PTE/TLB cleanup: retain the VA reservation (covering
-                            // any displaced mapping's upper bound without widening `mapped_size`)
-                            // so dynamic allocations cannot reuse a VA with live translations.
-                            MapDmaErr::Dirty(_) => {
-                                node.classes.memory.retain_dirty_last_map_dma();
-                            }
-                        }
-                        wr(top, 0x38, st);
+                match post_map_memory_dma(node, top) {
+                    Some(Ok((gpu, root))) => {
+                        node.classes.memory.set_last_map_dma_hw_root(gpu, root);
                     }
+                    Some(Err(err)) => {
+                        let st = err.status();
+                        if st != 0 {
+                            match err {
+                                MapDmaErr::Untouched(_) => {
+                                    if let Some(prev_va) =
+                                        node.classes.memory.rollback_last_map_dma(true)
+                                    {
+                                        wr64(top, 0x30, prev_va);
+                                    }
+                                }
+                                MapDmaErr::Cleaned(_) => {
+                                    if let Some(prev_va) =
+                                        node.classes.memory.rollback_last_map_dma(false)
+                                    {
+                                        wr64(top, 0x30, prev_va);
+                                    }
+                                }
+                                // Unconfirmed PTE/TLB cleanup: retain the VA reservation (covering
+                                // any displaced mapping's upper bound without widening `mapped_size`)
+                                // so dynamic allocations cannot reuse a VA with live translations.
+                                MapDmaErr::Dirty(_) => {
+                                    node.classes.memory.retain_dirty_last_map_dma();
+                                }
+                            }
+                            wr(top, 0x38, st);
+                        }
+                    }
+                    None => {}
                 }
             }
             node.classes.memory.clear_last_map_dma_rollback();
@@ -2666,6 +2672,16 @@ impl MapDmaErr {
     }
 }
 
+/// Displaced mapping metadata carried into [`map_dma_ga10x_no_flush`] for tail cleanup.
+#[derive(Clone, Copy)]
+struct ReplacedDmaPrev {
+    pages: u64,
+    sparse: bool,
+    space: u32,
+    hw_gpu: u32,
+    hw_pt_root: u64,
+}
+
 /// Maps `[mem_offset .. mem_offset + req_len)` of `h_mem` into the GA10x page tables at `raw_va`
 /// without flushing FB / invalidating TLB; returns `Ok(Some(root))` when PTEs were modified so the
 /// caller can batch `fb_flush()` + `tlb_invalidate(root)`.
@@ -2683,7 +2699,7 @@ fn map_dma_ga10x_no_flush(
     flags: u32,
     kind_override: u32,
     raw_va: u64,
-    replaced_prev: Option<(u64, bool, u32)>,
+    replaced_prev: Option<ReplacedDmaPrev>,
 ) -> Result<Option<u64>, MapDmaErr> {
     let (resolved_mem, ctx_off) = node.classes.resolve_memory_with_offset(client, h_mem);
     let Some(mem_offset) = mem_offset.checked_add(ctx_off) else {
@@ -2845,47 +2861,61 @@ fn map_dma_ga10x_no_flush(
                 .unmap4k_range_opt(root, va, attempted_pages, dma_sparse)
                 .is_ok();
             // If this failed fixed-VA replacement already modified PTEs over a larger replaced
-            // mapping, clear only the sub-ranges of the replaced mapping's remaining tail that
-            // are not overlapped by another live `DmaMapping` in `(client, space)`.
-            if let Some((prev_pages, prev_sparse, prev_space)) = replaced_prev {
-                if prev_pages > attempted_pages {
-                    let tail_va = va.saturating_add(attempted_pages.saturating_mul(0x1000));
-                    let tail_end = va.saturating_add(prev_pages.saturating_mul(0x1000));
-                    let mut cur = tail_va;
-                    while cur < tail_end {
-                        let mut seg_end = tail_end;
-                        let mut skip_to: Option<u64> = None;
-                        for m in node.classes.memory.dma_mappings.iter().flatten() {
-                            if m.client != client
-                                || m.space != prev_space
-                                || m.base == va
-                                || m.mapped_size == 0
+            // GA10x mapping, verify the displaced mapping belongs to this exact `(mem.gpu, root)`
+            // before clearing only the sub-ranges of its tail not overlapped by another live mapping.
+            if let Some(prev) = replaced_prev {
+                if prev.pages > attempted_pages && prev.hw_pt_root != 0 {
+                    if prev.hw_gpu != mem.gpu || prev.hw_pt_root != root {
+                        // Displaced mapping lives on a different GPU or page-table root: do not
+                        // clear its tail in `root` and do not report cleanup confirmed.
+                        unmap_ok = false;
+                    } else {
+                        let tail_va = va.saturating_add(attempted_pages.saturating_mul(0x1000));
+                        let tail_end = va.saturating_add(prev.pages.saturating_mul(0x1000));
+                        let mut cur = tail_va;
+                        while cur < tail_end {
+                            let mut seg_end = tail_end;
+                            let mut skip_to: Option<u64> = None;
+                            for m in node.classes.memory.dma_mappings.iter().flatten() {
+                                if m.client != client
+                                    || m.base == va
+                                    || m.is_quarantine
+                                    || m.mapped_size == 0
+                                {
+                                    continue;
+                                }
+                                let same_vas = if m.hw_pt_root != 0 {
+                                    m.hw_gpu == mem.gpu && m.hw_pt_root == root
+                                } else {
+                                    m.space == prev.space
+                                };
+                                if !same_vas {
+                                    continue;
+                                }
+                                let m_end = m.base.saturating_add(m.mapped_size);
+                                if m_end <= cur || m.base >= tail_end {
+                                    continue;
+                                }
+                                if m.base <= cur {
+                                    skip_to = Some(skip_to.map_or(m_end, |s| s.max(m_end)));
+                                } else if m.base < seg_end {
+                                    seg_end = m.base;
+                                }
+                            }
+                            if let Some(next) = skip_to {
+                                cur = next.min(tail_end);
+                                continue;
+                            }
+                            let pages = (seg_end - cur) >> 12;
+                            if pages != 0
+                                && g.mem
+                                    .unmap4k_range_opt(root, cur, pages, prev.sparse)
+                                    .is_err()
                             {
-                                continue;
+                                unmap_ok = false;
                             }
-                            let m_end = m.base.saturating_add(m.mapped_size);
-                            if m_end <= cur || m.base >= tail_end {
-                                continue;
-                            }
-                            if m.base <= cur {
-                                skip_to = Some(skip_to.map_or(m_end, |s| s.max(m_end)));
-                            } else if m.base < seg_end {
-                                seg_end = m.base;
-                            }
+                            cur = seg_end;
                         }
-                        if let Some(next) = skip_to {
-                            cur = next.min(tail_end);
-                            continue;
-                        }
-                        let pages = (seg_end - cur) >> 12;
-                        if pages != 0
-                            && g.mem
-                                .unmap4k_range_opt(root, cur, pages, prev_sparse)
-                                .is_err()
-                        {
-                            unmap_ok = false;
-                        }
-                        cur = seg_end;
                     }
                 }
             }
@@ -2909,7 +2939,7 @@ fn map_dma_ga10x_no_flush(
 }
 
 #[inline(never)]
-fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<MapDmaErr> {
+fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<Result<(u32, u64), MapDmaErr>> {
     let client = rd(top, 0);
     let raw_dev = rd(top, 4);
     let h_dma = rd(top, 8);
@@ -2927,7 +2957,13 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<MapDmaErr> {
             node.classes.memory.find(client, prev.dma).map(|m| m.backing),
             Some(nv_rs_core::rmapi::memory::Backing::Virtual { sparse: true, .. })
         );
-        (prev.mapped_size.div_ceil(0x1000), prev_sparse, prev.space)
+        ReplacedDmaPrev {
+            pages: prev.mapped_size.div_ceil(0x1000),
+            sparse: prev_sparse,
+            space: prev.space,
+            hw_gpu: prev.hw_gpu,
+            hw_pt_root: prev.hw_pt_root,
+        }
     });
     match map_dma_ga10x_no_flush(
         node,
@@ -2946,10 +2982,10 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<MapDmaErr> {
         Ok(Some(root)) => {
             let _ = g.mem.fb_flush();
             let _ = g.mem.tlb_invalidate(root);
-            None
+            Some(Ok((mem.gpu, root)))
         }
         Ok(None) => None,
-        Err(err) => Some(err),
+        Err(err) => Some(Err(err)),
     }
 }
 
@@ -3079,7 +3115,7 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
             && m.dma == h_dma
             && m.memory == h_mem
             && m.base == va_aligned
-            && m.mapped_size != 0
+            && !m.is_quarantine
     }) else {
         return None;
     };

@@ -9032,11 +9032,39 @@ fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping()
             .dma_mappings
             .iter()
             .flatten()
-            .all(|m| !(m.client == client && m.base == va_d0 + 0x0002_0000 && m.mapped_size == 0)),
+            .all(|m| !(m.client == client && m.base == va_d0 + 0x0002_0000 && m.is_quarantine)),
         "quarantined tail must be released when its owning DMA handle is removed"
     );
 
-    // 6. A failing `0x57` clears any pending rollback token so an earlier mapping cannot be
+    // 6. A later fixed-VA replacement over a record that carries an unverified dirty tail must
+    //    inherit the dirty-tail reservation (both on success and on a Cleaned rollback), while
+    //    ordinary zero-page mappings (`mapped_size == 0`, `is_quarantine == false`) remain
+    //    unmappable and removable.
+    let (st_i0, va_i0) = do_map_dma(&mut node, 0x203, 0x0004_0000, 0, 0);
+    assert_eq!(st_i0, 0);
+    let (st_i1, _) = do_map_dma(&mut node, 0x202, 0x0002_0000, FLAG_DMA_OFFSET_FIXED, va_i0);
+    assert_eq!(st_i1, 0);
+    assert!(node.classes.memory.retain_dirty_last_map_dma());
+    // Replace `0x202` with `0x201` (128 KiB) and then fail with Cleaned rollback (`false`):
+    // the inherited dirty tail `[va_i0 + 0x20000 .. va_i0 + 0x40000)` must be quarantined.
+    let (st_i2, _) = do_map_dma(&mut node, 0x201, 0x0002_0000, FLAG_DMA_OFFSET_FIXED, va_i0);
+    assert_eq!(st_i2, 0);
+    assert_eq!(
+        node.classes.memory.rollback_last_map_dma(false),
+        Some(va_i0)
+    );
+    assert!(
+        node.classes.memory.dma_mappings.iter().flatten().any(|m| {
+            m.client == client
+                && m.is_quarantine
+                && m.base == va_i0 + 0x0002_0000
+                && m.last == va_i0 + 0x0004_0000 - 1
+        }),
+        "Cleaned rollback over a dirty-tail record must preserve its dirty tail as a quarantine"
+    );
+    let _ = node.classes.memory.remove(client, 0x0070);
+
+    // 7. A failing `0x57` clears any pending rollback token so an earlier mapping cannot be
     //    rolled back later.
     let (st4, va4) = do_map_dma(&mut node, 0x201, 0x0002_0000, 0, 0);
     assert_eq!(st4, 0);
@@ -9048,5 +9076,31 @@ fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping()
             .memory
             .take_dma_va(client, 0, 0x0070, 0x201, va4, 0),
         Ok(Some(0x0002_0000))
+    );
+
+    // 8. Ordinary zero-page mapping (`mem_offset == mem.size`, `req_len == 0` -> `mapped_size == 0`)
+    //    is NOT a quarantine and can be unmapped normally via `take_dma_va`.
+    let mut ztop = [0u8; 0x40];
+    ztop[0..4].copy_from_slice(&client.to_le_bytes());
+    ztop[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    ztop[8..12].copy_from_slice(&0x0070u32.to_le_bytes());
+    ztop[12..16].copy_from_slice(&0x201u32.to_le_bytes());
+    ztop[0x10..0x18].copy_from_slice(&0x0002_0000u64.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        0x57,
+        &mut ztop,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(ztop[0x38..0x3c].try_into().unwrap()), 0);
+    let zva = u64::from_le_bytes(ztop[0x30..0x38].try_into().unwrap());
+    assert_eq!(
+        node.classes
+            .memory
+            .take_dma_va(client, 0, 0x0070, 0x201, zva, 0),
+        Ok(Some(0))
     );
 }
