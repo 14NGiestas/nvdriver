@@ -2080,6 +2080,14 @@ pub struct DmaMapping {
 pub const OBJECTS: usize = 2560;
 pub const MAPPINGS: usize = 3072;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LastMapDmaRollback {
+    slot: usize,
+    installed: DmaMapping,
+    prev: Option<DmaMapping>,
+    prev_top_va: u64,
+}
+
 /// The memory objects and CPU mappings of a node.
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
@@ -2094,6 +2102,10 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// O(1) chained hash index over `dma_mappings` keyed by `(client, dma_base_key(base))`.
     dma_index: HandleIndex<A>,
     pub last_unmap_dma_size: u64,
+    /// Transactional rollback token for the DMA VA record installed by the most recent
+    /// `NV_ESC_RM_MAP_MEMORY_DMA` (`0x57`), consumed by post-hooks such as GA10x GSP-RM
+    /// page-table population when hardware mapping fails (#624).
+    last_map_dma_rollback: Option<LastMapDmaRollback>,
     /// Backings currently pinned by in-flight FD export slots (prevents premature release
     /// when the exporting handle is freed before the peer imports the FD).
     export_pins: Slab<(u32, Backing), 0, A>,
@@ -2164,6 +2176,7 @@ impl<A: RmAlloc> Table<A> {
             dma_mappings: Slab::new(),
             dma_index: HandleIndex::new(),
             last_unmap_dma_size: 0,
+            last_map_dma_rollback: None,
             export_pins: Slab::new(),
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
@@ -3037,6 +3050,43 @@ impl<A: RmAlloc> Table<A> {
         if let Some(old) = prev {
             let _ = self.insert_dma_mapping(old);
         }
+    }
+    /// Clears any pending post-hook rollback token from an earlier `NV_ESC_RM_MAP_MEMORY_DMA`.
+    pub fn clear_last_map_dma_rollback(&mut self) {
+        self.last_map_dma_rollback = None;
+    }
+    /// Records the transactional `(slot, prev)` pair and caller-supplied `prev_top_va`
+    /// installed by `map_memory_dma` so a post-hook (e.g. GA10x host-memory DMA mapping in
+    /// `gsp_route::post_map_memory_dma`) can roll back the VA record and restore `dmaOffset`
+    /// if hardware mapping fails (#624).
+    pub fn set_last_map_dma_rollback(
+        &mut self,
+        slot: usize,
+        prev: Option<DmaMapping>,
+        prev_top_va: u64,
+    ) {
+        self.last_map_dma_rollback =
+            self.dma_mappings
+                .get(slot)
+                .copied()
+                .flatten()
+                .map(|installed| LastMapDmaRollback {
+                    slot,
+                    installed,
+                    prev,
+                    prev_top_va,
+                });
+    }
+    /// Rolls back the DMA VA record installed by the most recent `NV_ESC_RM_MAP_MEMORY_DMA`,
+    /// restoring any replaced mapping if the slot still holds the exact installed record.
+    /// Returns the caller's original `dmaOffset` (`top[0x30..0x38]`) when rolled back.
+    pub fn rollback_last_map_dma(&mut self) -> Option<u64> {
+        let rb = self.last_map_dma_rollback.take()?;
+        if self.dma_mappings.get(rb.slot).copied().flatten() != Some(rb.installed) {
+            return None;
+        }
+        self.rollback_dma_va(rb.slot, rb.prev);
+        Some(rb.prev_top_va)
     }
     /// Records an explicit `in_va != 0` DMA mapping so `take_dma_va` knows its exact span.
     /// Pass `reserves_va = true` only for un-ranged virtual handles (`0x70`); ranged `0x50a0`

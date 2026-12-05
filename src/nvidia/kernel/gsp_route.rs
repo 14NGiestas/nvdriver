@@ -249,6 +249,11 @@ fn wr(b: &mut [u8], off: usize, v: u32) {
     let _ = fw::wr32(b, off, v);
 }
 
+fn wr64(b: &mut [u8], off: usize, v: u64) {
+    wr(b, off, v as u32);
+    wr(b, off + 4, (v >> 32) as u32);
+}
+
 /// Host-side `NV_MEMORY_MAPPER` (`0x00fe`) instance state, matching 580.196.07
 /// `memmapperConstruct_IMPL` (`0x250830`), `memmapperCtrlCmdSubmitOperations_IMPL` (`0x250f60`),
 /// `memmapperCtrlCmdResizeQueue_IMPL` (`0x251360`), and `memoryMapperWorker` (`0x24fdf0`).
@@ -2513,10 +2518,14 @@ pub(crate) fn post(
             if rd(top, 0x38) == 0 {
                 if let Some(st) = post_map_memory_dma(node, top) {
                     if st != 0 {
+                        if let Some(prev_va) = node.classes.memory.rollback_last_map_dma() {
+                            wr64(top, 0x30, prev_va);
+                        }
                         wr(top, 0x38, st);
                     }
                 }
             }
+            node.classes.memory.clear_last_map_dma_rollback();
         }
         0x58 if top.len() >= 0x30 => {
             // GA10x `NV_ESC_RM_UNMAP_MEMORY_DMA` is handled in `pre` (`pre_unmap_memory_dma`)
