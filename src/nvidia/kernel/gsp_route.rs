@@ -2521,24 +2521,22 @@ pub(crate) fn post(
                     if st != 0 {
                         match err {
                             MapDmaErr::Untouched(_) => {
-                                if let Some(prev_va) = node.classes.memory.rollback_last_map_dma(
-                                    nv_rs_core::rmapi::memory::MapDmaRollback::RestoreAll,
-                                ) {
+                                if let Some(prev_va) =
+                                    node.classes.memory.rollback_last_map_dma(true)
+                                {
                                     wr64(top, 0x30, prev_va);
                                 }
                             }
-                            MapDmaErr::Cleaned { cleared_bytes, .. } => {
-                                if let Some(prev_va) = node.classes.memory.rollback_last_map_dma(
-                                    nv_rs_core::rmapi::memory::MapDmaRollback::DropCleared {
-                                        cleared_bytes,
-                                    },
-                                ) {
+                            MapDmaErr::Cleaned(_) => {
+                                if let Some(prev_va) =
+                                    node.classes.memory.rollback_last_map_dma(false)
+                                {
                                     wr64(top, 0x30, prev_va);
                                 }
                             }
-                            MapDmaErr::Dirty(_) => {
-                                node.classes.memory.retain_dirty_last_map_dma();
-                            }
+                            // Unconfirmed PTE/TLB cleanup: retain the VA record so subsequent
+                            // dynamic allocations cannot reuse a VA with live translations.
+                            MapDmaErr::Dirty(_) => {}
                         }
                         wr(top, 0x38, st);
                     }
@@ -2653,14 +2651,14 @@ fn post_bind_ctxdma(node: &Node, top: &[u8]) -> Option<u32> {
 #[derive(Clone, Copy)]
 enum MapDmaErr {
     Untouched(u32),
-    Cleaned { status: u32, cleared_bytes: u64 },
+    Cleaned(u32),
     Dirty(u32),
 }
 
 impl MapDmaErr {
     fn status(self) -> u32 {
         match self {
-            Self::Untouched(st) | Self::Cleaned { status: st, .. } | Self::Dirty(st) => st,
+            Self::Untouched(st) | Self::Cleaned(st) | Self::Dirty(st) => st,
         }
     }
 }
@@ -2845,10 +2843,7 @@ fn map_dma_ga10x_no_flush(
             let flush_ok = g.mem.fb_flush().is_ok();
             let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
             if unmap_ok && flush_ok && tlb_ok {
-                return Err(MapDmaErr::Cleaned {
-                    status: st,
-                    cleared_bytes: attempted_pages.saturating_mul(0x1000),
-                });
+                return Err(MapDmaErr::Cleaned(st));
             }
             return Err(MapDmaErr::Dirty(st));
         }
@@ -3022,43 +3017,23 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     let va_aligned = raw_va & !0xfff;
     // Look up the live `DmaMapping` before `Node` removes it so `req_sz == 0` uses the exact
     // recorded `mapped_size` and interior partial unmaps (which `Node` rejects) do not touch PTEs.
-    // Match an exact `m.base == va_aligned` first, falling back to `m.orig_base() == va_aligned`
-    // for surviving tails whose leading prefix was cleared/split by a failed fixed-VA overwrite.
-    let dm = node
-        .classes
-        .memory
-        .dma_mappings
-        .iter()
-        .flatten()
-        .find(|m| {
-            m.client == client && m.dma == h_dma && m.memory == h_mem && m.base == va_aligned
-        })
-        .or_else(|| {
-            node.classes.memory.dma_mappings.iter().flatten().find(|m| {
-                m.client == client
-                    && m.dma == h_dma
-                    && m.memory == h_mem
-                    && m.cleared_prefix != 0
-                    && m.orig_base() == va_aligned
-            })
-        });
-    let Some(dm) = dm else {
+    let Some(dm) = node.classes.memory.dma_mappings.iter().flatten().find(|m| {
+        m.client == client && m.dma == h_dma && m.memory == h_mem && m.base == va_aligned
+    }) else {
         return None;
     };
-    let aligned_req = if req_sz == 0 {
-        0
+    // Match `Node::unmap_memory_dma` + `take_dma_va`: full `mapped_size` when `req_sz == 0`,
+    // otherwise page-rounded `page_off + req_sz` capped at `mapped_size`. Passing `va_aligned`
+    // ensures `unmap_dma_ga10x_no_flush` sees `page_off == 0` and does not add `page_off` twice.
+    let effective_sz = if req_sz == 0 {
+        dm.mapped_size
     } else {
         page_off
             .saturating_add(req_sz)
             .div_ceil(0x1000)
             .saturating_mul(0x1000)
+            .min(dm.mapped_size)
     };
-    let Some((unmap_va, effective_sz)) = dm.unmap_slice_for(va_aligned, aligned_req) else {
-        return None;
-    };
-    if effective_sz == 0 {
-        return None;
-    }
     match unmap_dma_ga10x_no_flush(
         node,
         g,
@@ -3066,7 +3041,7 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         raw_dev,
         h_dma,
         h_mem,
-        unmap_va,
+        va_aligned,
         effective_sz,
     ) {
         Ok(Some(root)) => {
