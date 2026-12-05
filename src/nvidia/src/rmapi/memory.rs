@@ -3015,19 +3015,46 @@ impl<A: RmAlloc> Table<A> {
         let span = size.max(0x1000);
         let last = base.checked_add(span - 1)?;
         let key = dma_base_key(base);
-        // Locate at most one existing mapping at `(client, space, base)` and insert
-        // `new_mapping` BEFORE removing it so `dma_mappings` is guaranteed to hold capacity
-        // for both records if a `FailedDirty` rollback later needs to retain both without OOM.
-        let existing = if self.dma_index.is_active() {
-            self.dma_index.find(client, key, |s| {
-                self.dma_mappings[s]
+        // Check existing mappings at `(client, space, base)`:
+        // - If 2+ unreconciled records already share this base (from an earlier `FailedDirty`
+        //   overwrite), refuse a new fixed-VA map until those dirty records are unmapped via
+        //   `0x58` so no duplicate `(client, space, dma, memory, base)` or overlapping live
+        //   mapping can be installed over an unreconciled dirty pair.
+        // - Otherwise insert `new_mapping` BEFORE removing the single existing record so
+        //   `dma_mappings` is guaranteed to hold capacity for both records if a `FailedDirty`
+        //   rollback later needs to retain both without OOM.
+        let mut existing: Option<usize> = None;
+        let mut count_at_base = 0usize;
+        if self.dma_index.is_active() {
+            let _ = self.dma_index.find(client, key, |s| {
+                if self.dma_mappings[s]
                     .is_some_and(|m| m.client == client && m.space == space && m.base == base)
-            })
+                {
+                    if existing.is_none() {
+                        existing = Some(s);
+                    }
+                    count_at_base += 1;
+                    count_at_base >= 2
+                } else {
+                    false
+                }
+            });
         } else {
-            self.dma_mappings.iter().position(|slot| {
-                slot.is_some_and(|m| m.client == client && m.space == space && m.base == base)
-            })
-        };
+            for (s, slot) in self.dma_mappings.iter().enumerate() {
+                if slot.is_some_and(|m| m.client == client && m.space == space && m.base == base) {
+                    if existing.is_none() {
+                        existing = Some(s);
+                    }
+                    count_at_base += 1;
+                    if count_at_base >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        if count_at_base >= 2 {
+            return None;
+        }
         let new_mapping = DmaMapping {
             client,
             space,
@@ -3090,11 +3117,12 @@ impl<A: RmAlloc> Table<A> {
     /// Rolls back the DMA VA record installed by the most recent `NV_ESC_RM_MAP_MEMORY_DMA`
     /// after confirmed PTE clear + FB flush + TLB invalidation of the attempted span.
     ///
-    /// For a fresh (non-overwriting) mapping (`rb.prev.is_none()`), removes the VA record so the
-    /// range is immediately reusable. For an overwriting fixed-VA mapping (`rb.prev.is_some()`),
-    /// removes the failed replacement (whose PTEs were confirmed cleared) and reinstates `prev`
-    /// so any untouched upper suffix, backing handle, and DMA handle ownership remain reserved
-    /// and unmappable via `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`).
+    /// - For a fresh (non-overwriting) mapping (`rb.prev.is_none()`), removes the VA record so the
+    ///   range is immediately reusable.
+    /// - For an overwriting fixed-VA mapping (`rb.prev.is_some()`), removes the failed replacement
+    ///   (whose PTEs were confirmed cleared) and retains the displaced ledger record solely to
+    ///   preserve its full VA reservation and `0x58` unmap cleanup path for any surviving upper
+    ///   PTEs (the attempted prefix's PTEs remain cleared and are NOT restored).
     ///
     /// Returns the caller's original `dmaOffset` (`top[0x30..0x38]`) when rolled back.
     pub fn rollback_last_map_dma_cleaned(&mut self) -> Option<u64> {
@@ -3205,6 +3233,41 @@ impl<A: RmAlloc> Table<A> {
             reserves_va,
         )
         .is_some()
+    }
+    /// Looks up the exact `DmaMapping` that [`Self::take_dma_va`] will select for
+    /// `(client, space, dma, memory, va)` using the same index/slab lookup order so pre-unmap
+    /// hardware cleanup and ledger removal always target the identical record.
+    pub fn find_dma_va(
+        &self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        va: u64,
+    ) -> Option<DmaMapping> {
+        let key = dma_base_key(va);
+        let slot = if self.dma_index.is_active() {
+            self.dma_index.find(client, key, |s| {
+                self.dma_mappings[s].is_some_and(|m| {
+                    m.client == client
+                        && m.space == space
+                        && m.dma == dma
+                        && m.memory == memory
+                        && m.base == va
+                })
+            })
+        } else {
+            self.dma_mappings.iter().position(|slot| {
+                slot.is_some_and(|m| {
+                    m.client == client
+                        && m.space == space
+                        && m.dma == dma
+                        && m.memory == memory
+                        && m.base == va
+                })
+            })
+        }?;
+        self.dma_mappings[slot]
     }
     /// Removes or partially shrinks a DMA mapping on `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`),
     /// requiring `(client, space, dma, memory, base)` to match and recording the exact

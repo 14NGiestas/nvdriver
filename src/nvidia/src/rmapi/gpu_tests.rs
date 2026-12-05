@@ -9013,9 +9013,10 @@ fn map_memory_dma_post_hook_rollback_invariants() {
     assert_eq!(va5, va4, "cleaned dynamic VA must be reusable immediately");
     node.classes.memory.finish_post_map_dma(&mut top5, None);
 
-    // 4. Shorter 128 KiB fixed-VA overwrite of 256 KiB `0x203` failing after confirmed cleanup
-    //    (`FailedCleaned`) removes `0x202` and reinstates `0x203` so the untouched upper 128 KiB
-    //    stays reserved against dynamic reuse and `0x203` remains unmappable via `0x58`.
+    // 4. Shorter 128 KiB fixed-VA overwrite of 256 KiB `0x203` failing after confirmed prefix
+    //    cleanup (`FailedCleaned`) removes `0x202` and retains `0x203`'s ledger record solely to
+    //    keep the full 256 KiB VA reservation and `0x58` unmap cleanup path for any surviving
+    //    upper PTEs (the cleared lower 128 KiB prefix translations are NOT restored).
     let mut top6 = make_top(0x202, 0x0002_0000, FLAG_DMA_OFFSET_FIXED, va5);
     exec(
         &mut node,
@@ -9056,7 +9057,7 @@ fn map_memory_dma_post_hook_rollback_invariants() {
     let va6_dyn = u64::from_le_bytes(top6_dyn[0x30..0x38].try_into().unwrap());
     assert!(
         va6_dyn >= va5 + 0x0004_0000,
-        "reinstated 256 KiB displaced mapping must keep the upper 128 KiB reserved"
+        "retained 256 KiB displaced ledger record must keep the upper 128 KiB reserved"
     );
     node.classes.memory.finish_post_map_dma(&mut top6_dyn, None);
     assert_eq!(
@@ -9148,6 +9149,23 @@ fn map_memory_dma_post_hook_rollback_invariants() {
     assert_eq!(
         u32::from_le_bytes(top8_ov[0x38..0x3c].try_into().unwrap()),
         0x51
+    );
+    // While both `0x202` and `0x203` remain unreconciled at `va8`, a new fixed-VA map at `va8`
+    // is refused so no duplicate or live mapping can overlap the dirty pair before `0x58` unmap.
+    let mut top8_re = make_top(0x202, 0x0004_0000, FLAG_DMA_OFFSET_FIXED, va8);
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        0x57,
+        &mut top8_re,
+        &mut [],
+        &mut writes,
+    );
+    assert_ne!(
+        u32::from_le_bytes(top8_re[0x38..0x3c].try_into().unwrap()),
+        0,
+        "fixed-VA map at a base with unreconciled FailedDirty records must be rejected"
     );
     let mut top8_dyn = make_top(0x201, 0x0002_0000, 0, 0);
     exec(

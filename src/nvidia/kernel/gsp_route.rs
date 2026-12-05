@@ -3017,11 +3017,17 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     let g = ga10x::get(gpu)?;
     let page_off = raw_va & 0xfff;
     let va_aligned = raw_va & !0xfff;
-    // Look up the live `DmaMapping` before `Node` removes it so `req_sz == 0` uses the exact
-    // recorded `mapped_size` and interior partial unmaps (which `Node` rejects) do not touch PTEs.
-    let Some(dm) = node.classes.memory.dma_mappings.iter().flatten().find(|m| {
-        m.client == client && m.dma == h_dma && m.memory == h_mem && m.base == va_aligned
-    }) else {
+    let dma_space = match dma_obj.map(|m| m.backing) {
+        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, .. }) => space,
+        _ => 0,
+    };
+    // Look up the exact `DmaMapping` `Node::unmap_memory_dma` (`take_dma_va`) will select so
+    // hardware cleanup and ledger removal always target the identical record.
+    let Some(dm) = node
+        .classes
+        .memory
+        .find_dma_va(client, dma_space, h_dma, h_mem, va_aligned)
+    else {
         return None;
     };
     // Match `Node::unmap_memory_dma` + `take_dma_va`: full `mapped_size` when `req_sz == 0`,
