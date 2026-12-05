@@ -3022,23 +3022,43 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     let va_aligned = raw_va & !0xfff;
     // Look up the live `DmaMapping` before `Node` removes it so `req_sz == 0` uses the exact
     // recorded `mapped_size` and interior partial unmaps (which `Node` rejects) do not touch PTEs.
-    let Some(dm) = node.classes.memory.dma_mappings.iter().flatten().find(|m| {
-        m.client == client && m.dma == h_dma && m.memory == h_mem && m.base == va_aligned
-    }) else {
+    // Match an exact `m.base == va_aligned` first, falling back to `m.orig_base() == va_aligned`
+    // for surviving tails whose leading prefix was cleared/split by a failed fixed-VA overwrite.
+    let dm = node
+        .classes
+        .memory
+        .dma_mappings
+        .iter()
+        .flatten()
+        .find(|m| {
+            m.client == client && m.dma == h_dma && m.memory == h_mem && m.base == va_aligned
+        })
+        .or_else(|| {
+            node.classes.memory.dma_mappings.iter().flatten().find(|m| {
+                m.client == client
+                    && m.dma == h_dma
+                    && m.memory == h_mem
+                    && m.cleared_prefix != 0
+                    && m.orig_base() == va_aligned
+            })
+        });
+    let Some(dm) = dm else {
         return None;
     };
-    // Match `Node::unmap_memory_dma` + `take_dma_va`: full `mapped_size` when `req_sz == 0`,
-    // otherwise page-rounded `page_off + req_sz` capped at `mapped_size`. Passing `va_aligned`
-    // ensures `unmap_dma_ga10x_no_flush` sees `page_off == 0` and does not add `page_off` twice.
-    let effective_sz = if req_sz == 0 {
-        dm.mapped_size
+    let aligned_req = if req_sz == 0 {
+        0
     } else {
         page_off
             .saturating_add(req_sz)
             .div_ceil(0x1000)
             .saturating_mul(0x1000)
-            .min(dm.mapped_size)
     };
+    let Some((unmap_va, effective_sz)) = dm.unmap_slice_for(va_aligned, aligned_req) else {
+        return None;
+    };
+    if effective_sz == 0 {
+        return None;
+    }
     match unmap_dma_ga10x_no_flush(
         node,
         g,
@@ -3046,7 +3066,7 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         raw_dev,
         h_dma,
         h_mem,
-        va_aligned,
+        unmap_va,
         effective_sz,
     ) {
         Ok(Some(root)) => {

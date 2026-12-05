@@ -8979,8 +8979,9 @@ fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping()
     assert_eq!(va_c1, va_c0);
 
     // 4. `DropCleared` on a fixed-VA overwrite after modifying + clearing a 64 KiB prefix
-    //    must NOT reinstate the cleared prefix of `0x203`, and must retain only its untouched
-    //    192 KiB suffix (`va_c1 + 0x10000 ..`).
+    //    must NOT reinstate the cleared prefix of `0x203`, and must retain its untouched
+    //    192 KiB suffix (`va_c1 + 0x10000 ..`) while preserving the original `va_c1` cleanup
+    //    identity so a full unmap at `va_c1` clears only the surviving 192 KiB suffix.
     let (st_ov1, _) = do_map_dma(&mut node, 0x202, 0x0002_0000, FLAG_DMA_OFFSET_FIXED, va_c1);
     assert_eq!(st_ov1, 0);
     assert_eq!(
@@ -8997,16 +8998,38 @@ fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping()
             .take_dma_va(client, 0, 0x0070, 0x202, va_c1, 0),
         Ok(None)
     );
+    // Verify the surviving record's slice at `va_c1` starts at `va_c1 + 0x10000` for 192 KiB
+    // (never touching the already-cleared `[va_c1 .. va_c1 + 0x10000)` prefix).
+    let surviving = node
+        .classes
+        .memory
+        .dma_mappings
+        .iter()
+        .flatten()
+        .find(|m| m.client == client && m.memory == 0x203 && m.orig_base() == va_c1)
+        .copied()
+        .expect("surviving 0x203 suffix must remain tracked under orig_base");
+    assert_eq!(surviving.base, va_c1 + 0x0001_0000);
+    assert_eq!(surviving.cleared_prefix, 0x0001_0000);
+    assert_eq!(
+        surviving.unmap_slice_for(va_c1, 0),
+        Some((va_c1 + 0x0001_0000, 0x0003_0000))
+    );
+    assert_eq!(
+        surviving.unmap_slice_for(va_c1, 0x0001_0000),
+        Some((va_c1 + 0x0001_0000, 0))
+    );
+    // Partial unmap of the already-cleared prefix is a no-op; full unmap at `va_c1` removes the tail.
     assert_eq!(
         node.classes
             .memory
-            .take_dma_va(client, 0, 0x0070, 0x203, va_c1, 0),
-        Ok(None)
+            .take_dma_va(client, 0, 0x0070, 0x203, va_c1, 0x0001_0000),
+        Ok(Some(0))
     );
     assert_eq!(
         node.classes
             .memory
-            .take_dma_va(client, 0, 0x0070, 0x203, va_c1 + 0x0001_0000, 0),
+            .take_dma_va(client, 0, 0x0070, 0x203, va_c1, 0),
         Ok(Some(0x0003_0000))
     );
 
@@ -9036,8 +9059,10 @@ fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping()
         Ok(None)
     );
 
-    // 6. Unconfirmed cleanup failure (`retain_dirty_last_map_dma`) keeps the VA reserved so
-    //    the next dynamic allocation cannot reuse it, and widens to cover a larger replaced span.
+    // 6. Unconfirmed cleanup failure (`retain_dirty_last_map_dma`) on a shorter fixed-VA
+    //    replacement of a different handle keeps BOTH ranges reserved against dynamic VA reuse
+    //    AND separates their cleanup identities: unmapping `0x202` covers only `0x202`'s 128 KiB,
+    //    leaving `0x203`'s untouched 128 KiB tail independently unmappable via `va_d0`.
     let (st_d0, va_d0) = do_map_dma(&mut node, 0x203, 0x0004_0000, 0, 0);
     assert_eq!(st_d0, 0);
     let (st_d1, _) = do_map_dma(&mut node, 0x202, 0x0002_0000, FLAG_DMA_OFFSET_FIXED, va_d0);
@@ -9054,7 +9079,13 @@ fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping()
         node.classes
             .memory
             .take_dma_va(client, 0, 0x0070, 0x202, va_d0, 0),
-        Ok(Some(0x0004_0000))
+        Ok(Some(0x0002_0000))
+    );
+    assert_eq!(
+        node.classes
+            .memory
+            .take_dma_va(client, 0, 0x0070, 0x203, va_d0, 0),
+        Ok(Some(0x0002_0000))
     );
     assert_eq!(
         node.classes
