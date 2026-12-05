@@ -3015,28 +3015,19 @@ impl<A: RmAlloc> Table<A> {
         let span = size.max(0x1000);
         let last = base.checked_add(span - 1)?;
         let key = dma_base_key(base);
-        let mut prev = None;
-        loop {
-            let existing = if self.dma_index.is_active() {
-                self.dma_index.find(client, key, |s| {
-                    self.dma_mappings[s]
-                        .is_some_and(|m| m.client == client && m.space == space && m.base == base)
-                })
-            } else {
-                self.dma_mappings.iter().position(|slot| {
-                    slot.is_some_and(|m| m.client == client && m.space == space && m.base == base)
-                })
-            };
-            match existing {
-                Some(slot) => {
-                    let removed = self.remove_dma_mapping_at(slot);
-                    if prev.is_none() {
-                        prev = removed;
-                    }
-                }
-                None => break,
-            }
-        }
+        // Locate at most one existing mapping at `(client, space, base)` and insert
+        // `new_mapping` BEFORE removing it so `dma_mappings` is guaranteed to hold capacity
+        // for both records if a `FailedDirty` rollback later needs to retain both without OOM.
+        let existing = if self.dma_index.is_active() {
+            self.dma_index.find(client, key, |s| {
+                self.dma_mappings[s]
+                    .is_some_and(|m| m.client == client && m.space == space && m.base == base)
+            })
+        } else {
+            self.dma_mappings.iter().position(|slot| {
+                slot.is_some_and(|m| m.client == client && m.space == space && m.base == base)
+            })
+        };
         let new_mapping = DmaMapping {
             client,
             space,
@@ -3047,15 +3038,9 @@ impl<A: RmAlloc> Table<A> {
             mapped_size,
             reserves_va,
         };
-        match self.insert_dma_mapping(new_mapping) {
-            Some(slot) => Some((slot, prev)),
-            None => {
-                if let Some(old) = prev {
-                    let _ = self.insert_dma_mapping(old);
-                }
-                None
-            }
-        }
+        let slot = self.insert_dma_mapping(new_mapping)?;
+        let prev = existing.and_then(|old_slot| self.remove_dma_mapping_at(old_slot));
+        Some((slot, prev))
     }
     /// Rolls back a DMA mapping installed at `slot`, restoring `prev` if it replaced one.
     pub fn rollback_dma_va(&mut self, slot: usize, prev: Option<DmaMapping>) {
@@ -3102,23 +3087,57 @@ impl<A: RmAlloc> Table<A> {
         self.rollback_dma_va(rb.slot, rb.prev);
         Some(rb.prev_top_va)
     }
-    /// Rolls back a fresh (non-overwriting) DMA VA record installed by the most recent
-    /// `NV_ESC_RM_MAP_MEMORY_DMA` after confirmed PTE clear + FB flush + TLB invalidation.
+    /// Rolls back the DMA VA record installed by the most recent `NV_ESC_RM_MAP_MEMORY_DMA`
+    /// after confirmed PTE clear + FB flush + TLB invalidation of the attempted span.
     ///
-    /// Returns `Some(prev_top_va)` when rolled back. When the mapping displaced an existing
-    /// record (`rb.prev.is_some()`), returns `None` and leaves the installed record in place
-    /// so no VA range with surviving displaced PTEs is released and `0x58` unmap can still clear
-    /// it (preserving pre-existing behavior for fixed-VA overwrites).
+    /// For a fresh (non-overwriting) mapping (`rb.prev.is_none()`), removes the VA record so the
+    /// range is immediately reusable. For an overwriting fixed-VA mapping (`rb.prev.is_some()`),
+    /// removes the failed replacement (whose PTEs were confirmed cleared) and reinstates `prev`
+    /// so any untouched upper suffix, backing handle, and DMA handle ownership remain reserved
+    /// and unmappable via `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`).
+    ///
+    /// Returns the caller's original `dmaOffset` (`top[0x30..0x38]`) when rolled back.
     pub fn rollback_last_map_dma_cleaned(&mut self) -> Option<u64> {
         let rb = self.last_map_dma_rollback.take()?;
         if self.dma_mappings.get(rb.slot).copied().flatten() != Some(rb.installed) {
             return None;
         }
-        if rb.prev.is_some() {
-            return None;
-        }
-        let _ = self.remove_dma_mapping_at(rb.slot);
+        self.rollback_dma_va(rb.slot, rb.prev);
         Some(rb.prev_top_va)
+    }
+    /// Retains live cleanup record(s) after a post-hook failure whose PTE clear / FB flush /
+    /// TLB invalidation could not be confirmed (`FailedDirty`).
+    ///
+    /// Keeps `installed` intact so `0x58` unmap can retry clearing the attempted span. If the
+    /// failed fixed-VA call displaced an existing mapping `prev`, also retains `prev` (merging
+    /// into a single record when `(space, dma, memory)` match, or re-inserting `prev` into the
+    /// pre-reserved free slot otherwise) so neither the displaced backing/DMA handle nor any
+    /// surviving upper VA range is lost.
+    pub fn retain_dirty_last_map_dma(&mut self) -> bool {
+        let Some(rb) = self.last_map_dma_rollback.take() else {
+            return false;
+        };
+        if self.dma_mappings.get(rb.slot).copied().flatten() != Some(rb.installed) {
+            return false;
+        }
+        if let Some(old) = rb.prev {
+            if old.space == rb.installed.space
+                && old.dma == rb.installed.dma
+                && old.memory == rb.installed.memory
+            {
+                let mut merged = rb.installed;
+                merged.last = merged.last.max(old.last);
+                merged.mapped_size = merged.mapped_size.max(old.mapped_size);
+                merged.reserves_va = merged.reserves_va || old.reserves_va;
+                if merged != rb.installed {
+                    let _ = self.remove_dma_mapping_at(rb.slot);
+                    let _ = self.insert_dma_mapping(merged);
+                }
+            } else {
+                let _ = self.insert_dma_mapping(old);
+            }
+        }
+        true
     }
     /// Applies the outcome of a post-hook hardware DMA mapping (such as GA10x
     /// `gsp_route::post_map_memory_dma`) to `top` (`NVOS46_PARAMETERS`) and reconciles the
@@ -3148,9 +3167,10 @@ impl<A: RmAlloc> Table<A> {
                 }
                 PostMapDmaOutcome::FailedDirty { status } if status != 0 => {
                     // Deliberate exception: when PTE cleanup/flush/TLB invalidation could not be
-                    // confirmed, keep both the live `DmaMapping` record and the published
+                    // confirmed, retain the live `DmaMapping` record(s) and keep the published
                     // `dmaOffset` in `top[0x30..0x38]` so dynamic VA allocation skips the dirty
                     // span and the caller can retry `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`).
+                    self.retain_dirty_last_map_dma();
                     if top.len() >= 0x3c {
                         top[0x38..0x3c].copy_from_slice(&status.to_le_bytes());
                     }

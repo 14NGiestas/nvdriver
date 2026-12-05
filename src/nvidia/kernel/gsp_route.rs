@@ -2673,13 +2673,13 @@ fn map_dma_ga10x_no_flush(
     if (flags & 0x0008_0008) == 0x0008_0008 {
         return Err(MapDmaErr::Untouched(ST_INVALID_ARGUMENT));
     }
-    let (explicit_vas, dma_pte_kind, dma_sparse) =
+    let (explicit_vas, dma_pte_kind, dma_sparse, dma_range) =
         match node.classes.memory.find(client, h_dma).map(|m| m.backing) {
             Some(nv_rs_core::rmapi::memory::Backing::Virtual {
                 space,
                 pte_kind,
                 sparse,
-                ..
+                range,
             }) => (
                 if space != 0 && objs::vas_root(g, client, space).is_some() {
                     Some(space)
@@ -2688,8 +2688,9 @@ fn map_dma_ga10x_no_flush(
                 },
                 pte_kind,
                 sparse,
+                range,
             ),
-            _ => (None, 0, false),
+            _ => (None, 0, false, None),
         };
     let space = match explicit_vas {
         Some(s) => s,
@@ -2714,7 +2715,24 @@ fn map_dma_ga10x_no_flush(
         return Ok(None);
     };
     let avail = mem.size - mem_offset;
-    let raw_len = if req_len != 0 {
+    let reply_va = va | page_off;
+    // Match `Node::map_memory_dma` clamping when `h_dma` is a ranged virtual object (`0x50a0`):
+    // hardware PTE writes must never exceed the virtual handle's range (even when `req_len == 0`).
+    let raw_len = if let Some(range) = dma_range {
+        if reply_va < range.base || reply_va > range.last {
+            return Err(MapDmaErr::Untouched(ST_INVALID_ARGUMENT));
+        }
+        let range_avail = range.last.saturating_sub(reply_va).saturating_add(1);
+        if req_len != 0 {
+            let requested = req_len.min(avail);
+            if requested > range_avail {
+                return Err(MapDmaErr::Untouched(ST_INVALID_ARGUMENT));
+            }
+            requested
+        } else {
+            avail.min(range_avail)
+        }
+    } else if req_len != 0 {
         req_len.min(avail)
     } else {
         avail
@@ -3029,8 +3047,11 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         effective_sz,
     ) {
         Ok(Some(root)) => {
-            let _ = g.mem.fb_flush();
-            let _ = g.mem.tlb_invalidate(root);
+            let flush_ok = g.mem.fb_flush().is_ok();
+            let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
+            if !flush_ok || !tlb_ok {
+                return Some(ST_INVALID_STATE);
+            }
             None
         }
         Ok(None) => None,
