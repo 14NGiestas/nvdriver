@@ -1462,6 +1462,14 @@ impl Ga10xMem {
     ) -> Result<(), i32> {
         let fill_val = if restore_sparse { SPARSE_PTE } else { 0 };
         let mut done = 0u64;
+        let mut first_err: Option<i32> = None;
+        let mut record_err = |res: Result<(), i32>| {
+            if let Err(e) = res {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        };
         let mut cached_pd0_key = u64::MAX;
         let mut cached_pd0: Option<u64> = None;
         while done < pages_n {
@@ -1486,7 +1494,7 @@ impl Ga10xMem {
                         self.wr64(pd0 + slot_off, fill_val);
                     } else {
                         let small_pt = self.demote_2m_to_4k(pd0, slot_off)?;
-                        self.fill_ptes(small_pt, pt_idx, chunk, fill_val)?;
+                        record_err(self.fill_ptes(small_pt, pt_idx, chunk, fill_val));
                     }
                 } else {
                     let mut created_small = false;
@@ -1508,14 +1516,27 @@ impl Ga10xMem {
                                         self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
                                     created_small = true;
                                     self.demote_64k_to_4k(big_pt, small_pt, bi)?;
-                                    self.fill_ptes(small_pt, u_start, u_end - u_start, fill_val)?;
+                                    record_err(self.fill_ptes(
+                                        small_pt,
+                                        u_start,
+                                        u_end - u_start,
+                                        fill_val,
+                                    ));
                                 } else if entry == SPARSE_PTE && !restore_sparse {
                                     let small_pt =
                                         self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
                                     created_small = true;
-                                    self.fill_ptes(small_pt, b_start, 16, SPARSE_PTE)?;
-                                    self.wr64(big_pt + bi * 8, 0);
-                                    self.zero_ptes(small_pt, u_start, u_end - u_start)?;
+                                    if let Err(e) = self.fill_ptes(small_pt, b_start, 16, SPARSE_PTE)
+                                    {
+                                        record_err(Err(e));
+                                    } else {
+                                        self.wr64(big_pt + bi * 8, 0);
+                                        record_err(self.zero_ptes(
+                                            small_pt,
+                                            u_start,
+                                            u_end - u_start,
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -1529,13 +1550,16 @@ impl Ga10xMem {
                     };
                     if (cur_high >> 1) & 3 != 0 {
                         let small_pt = ((cur_high >> 8) & ((1 << 46) - 1)) << 12;
-                        self.fill_ptes(small_pt, pt_idx, chunk, fill_val)?;
+                        record_err(self.fill_ptes(small_pt, pt_idx, chunk, fill_val));
                     }
                 }
             }
             done += chunk;
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Clears `pages_n` 4 KiB-equivalent VA pages starting at `va` to `0` (`INVALID`).

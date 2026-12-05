@@ -3077,26 +3077,57 @@ impl<A: RmAlloc> Table<A> {
                     prev_top_va,
                 });
     }
+    /// Returns the replaced [`DmaMapping`] (if any) from the pending `NV_ESC_RM_MAP_MEMORY_DMA`
+    /// rollback token when the slot still holds the exact installed record.
+    pub fn last_map_dma_prev(&self) -> Option<DmaMapping> {
+        let rb = self.last_map_dma_rollback?;
+        if self.dma_mappings.get(rb.slot).copied().flatten() != Some(rb.installed) {
+            return None;
+        }
+        rb.prev
+    }
     /// Rolls back the DMA VA record installed by the most recent `NV_ESC_RM_MAP_MEMORY_DMA`,
     /// if the slot still holds the exact installed record.
-    /// - When `allow_restore_prev` is `true` (no GPU PTEs were modified before the error),
-    ///   both fresh mappings and fixed-VA replacements are rolled back (reinstating `prev`).
-    /// - When `allow_restore_prev` is `false` (GPU PTEs were modified and confirmed cleared),
-    ///   only fresh mappings (`prev.is_none()`) are rolled back; fixed-VA replacements retain
-    ///   their installed record rather than reinstating an overwritten mapping whose GPU
-    ///   translations were already cleared.
+    /// - When `restore_prev` is `true` (no GPU PTEs were modified before the error), removes the
+    ///   installed record and reinstates `prev` intact.
+    /// - When `restore_prev` is `false` (all attempted GPU PTEs and any replaced mapping's PTEs
+    ///   have been confirmed cleared, FB-flushed, and TLB-invalidated), removes the installed
+    ///   record without reinstating `prev`.
     ///
     /// Returns the caller's original `dmaOffset` (`top[0x30..0x38]`) when rolled back.
-    pub fn rollback_last_map_dma(&mut self, allow_restore_prev: bool) -> Option<u64> {
+    pub fn rollback_last_map_dma(&mut self, restore_prev: bool) -> Option<u64> {
         let rb = self.last_map_dma_rollback.take()?;
         if self.dma_mappings.get(rb.slot).copied().flatten() != Some(rb.installed) {
             return None;
         }
-        if !allow_restore_prev && rb.prev.is_some() {
-            return None;
-        }
-        self.rollback_dma_va(rb.slot, rb.prev);
+        self.rollback_dma_va(rb.slot, if restore_prev { rb.prev } else { None });
         Some(rb.prev_top_va)
+    }
+    /// Retains the VA reservation after a post-hook failure whose GPU page-table/TLB cleanup
+    /// could not be confirmed, preventing subsequent dynamic allocations from reusing any VA
+    /// with potentially live translations. If a shorter fixed-VA replacement displaced a larger
+    /// mapping, widens only the VA-reservation upper bound (`last` / `reserves_va`) while keeping
+    /// `mapped_size` unchanged so an unmap of the replacement handles cannot extend past its own
+    /// span.
+    pub fn retain_dirty_last_map_dma(&mut self) -> bool {
+        let Some(rb) = self.last_map_dma_rollback.take() else {
+            return false;
+        };
+        if self.dma_mappings.get(rb.slot).copied().flatten() != Some(rb.installed) {
+            return false;
+        }
+        if let Some(old) = rb.prev {
+            if old.last > rb.installed.last || (old.reserves_va && !rb.installed.reserves_va) {
+                let mut retained = rb.installed;
+                retained.last = retained.last.max(old.last);
+                retained.reserves_va = retained.reserves_va || old.reserves_va;
+                let _ = self.remove_dma_mapping_at(rb.slot);
+                if self.insert_dma_mapping(retained).is_none() {
+                    let _ = self.insert_dma_mapping(rb.installed);
+                }
+            }
+        }
+        true
     }
     /// Records an explicit `in_va != 0` DMA mapping so `take_dma_va` knows its exact span.
     /// Pass `reserves_va = true` only for un-ranged virtual handles (`0x70`); ranged `0x50a0`

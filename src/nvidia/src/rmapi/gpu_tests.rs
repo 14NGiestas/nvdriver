@@ -8951,12 +8951,22 @@ fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping()
     assert_eq!(st_c1, 0);
     assert_eq!(va_c1, va_c0);
 
-    // 4. Confirmed cleanup on a fixed-VA overwrite (`allow_restore_prev=false`) must NOT
-    //    reinstate the overwritten `0x203` record whose GPU translations were already cleared;
-    //    it leaves the installed `0x202` slot in place without widening or splitting.
+    // 4. Confirmed cleanup on a fixed-VA overwrite (`restore_prev=false`, after clearing both
+    //    the attempted PTEs and any replaced mapping's tail) drops the installed slot without
+    //    reinstating the overwritten `0x203` record and restores `dmaOffset`.
     let (st_ov1, _) = do_map_dma(&mut node, 0x202, 0x0002_0000, FLAG_DMA_OFFSET_FIXED, va_c1);
     assert_eq!(st_ov1, 0);
-    assert_eq!(node.classes.memory.rollback_last_map_dma(false), None);
+    assert_eq!(
+        node.classes
+            .memory
+            .last_map_dma_prev()
+            .map(|m| (m.memory, m.mapped_size)),
+        Some((0x203, 0x0004_0000))
+    );
+    assert_eq!(
+        node.classes.memory.rollback_last_map_dma(false),
+        Some(va_c1)
+    );
     assert_eq!(
         node.classes
             .memory
@@ -8967,30 +8977,35 @@ fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping()
         node.classes
             .memory
             .take_dma_va(client, 0, 0x0070, 0x202, va_c1, 0),
-        Ok(Some(0x0002_0000))
+        Ok(None)
     );
 
-    // 5. Unconfirmed cleanup failure (`Dirty`: rollback skipped, token cleared) keeps the VA
-    //    reserved so subsequent dynamic allocations cannot reuse it.
-    let (st_d0, va_d0) = do_map_dma(&mut node, 0x201, 0x0002_0000, 0, 0);
+    // 5. Unconfirmed cleanup failure (`retain_dirty_last_map_dma`) on a shorter fixed-VA
+    //    replacement keeps the full replaced 256 KiB span reserved against dynamic VA reuse
+    //    WITHOUT widening `mapped_size` under the replacement handle `0x202`.
+    let (st_d0, va_d0) = do_map_dma(&mut node, 0x203, 0x0004_0000, 0, 0);
     assert_eq!(st_d0, 0);
-    node.classes.memory.clear_last_map_dma_rollback();
-    let (st_d1, va_d1) = do_map_dma(&mut node, 0x202, 0x0002_0000, 0, 0);
+    let (st_d1, _) = do_map_dma(&mut node, 0x202, 0x0002_0000, FLAG_DMA_OFFSET_FIXED, va_d0);
     assert_eq!(st_d1, 0);
-    assert_ne!(
-        va_d1, va_d0,
-        "retained dirty VA must not be reused by the next dynamic allocation"
+    assert!(node.classes.memory.retain_dirty_last_map_dma());
+    assert!(!node.classes.memory.retain_dirty_last_map_dma());
+    let (st_d2, va_d2) = do_map_dma(&mut node, 0x201, 0x0002_0000, 0, 0);
+    assert_eq!(st_d2, 0);
+    assert!(
+        va_d2 >= va_d0 + 0x0004_0000,
+        "retained dirty VA must reserve the full replaced 256 KiB span against dynamic reuse"
     );
+    // Unmapping `0x202` still reports only `0x202`'s own 128 KiB `mapped_size` (never widened).
     assert_eq!(
         node.classes
             .memory
-            .take_dma_va(client, 0, 0x0070, 0x201, va_d0, 0),
+            .take_dma_va(client, 0, 0x0070, 0x202, va_d0, 0),
         Ok(Some(0x0002_0000))
     );
     assert_eq!(
         node.classes
             .memory
-            .take_dma_va(client, 0, 0x0070, 0x202, va_d1, 0),
+            .take_dma_va(client, 0, 0x0070, 0x201, va_d2, 0),
         Ok(Some(0x0002_0000))
     );
 
