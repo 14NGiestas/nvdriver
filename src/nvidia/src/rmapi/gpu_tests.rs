@@ -8733,7 +8733,7 @@ fn gv11b_virtual_pstate_reports_dvfs_clocks_without_borrowed_mclk() {
 }
 
 #[test]
-fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping() {
+fn map_memory_dma_ledger_rollback_and_post_outcome_invariants() {
     use crate::rmapi::channel::NoEngine;
     use crate::rmapi::memory::{MappingContext, OsMemory, OsToken};
     use crate::rmapi::status;
@@ -8874,6 +8874,48 @@ fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping()
         assert_eq!(u32::from_le_bytes(sys[20..24].try_into().unwrap()), 0);
     }
 
+    use crate::rmapi::memory::PostMapDmaOutcome;
+    const FLAG_DMA_OFFSET_FIXED: u32 = 0x0000_8000;
+    const TEST_GPU: u32 = 0;
+    const TEST_ROOT: u64 = 0x2000_0000;
+
+    // 1. Dynamic VA allocation rolled back via `finish_post_map_dma(FailedUntouched)` writes the
+    //    error status, restores caller's original `dmaOffset` (`0`), and frees the VA range
+    //    immediately so the next dynamic allocation reuses the exact same VA (#624).
+    let mut top1 = [0u8; 0x40];
+    top1[0..4].copy_from_slice(&client.to_le_bytes());
+    top1[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    top1[8..12].copy_from_slice(&0x0070u32.to_le_bytes());
+    top1[12..16].copy_from_slice(&0x201u32.to_le_bytes());
+    top1[0x18..0x20].copy_from_slice(&0x0002_0000u64.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        0x57,
+        &mut top1,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(top1[0x38..0x3c].try_into().unwrap()), 0);
+    let va1 = u64::from_le_bytes(top1[0x30..0x38].try_into().unwrap());
+    node.classes.memory.finish_post_map_dma(
+        &mut top1,
+        Some(PostMapDmaOutcome::FailedUntouched { status: 0x40 }),
+    );
+    assert_eq!(
+        u32::from_le_bytes(top1[0x38..0x3c].try_into().unwrap()),
+        0x40
+    );
+    assert_eq!(u64::from_le_bytes(top1[0x30..0x38].try_into().unwrap()), 0);
+    assert_eq!(node.classes.memory.rollback_last_map_dma_untouched(), None);
+    assert_eq!(
+        node.classes
+            .memory
+            .take_dma_va(client, 0, 0x0070, 0x201, va1, 0),
+        Ok(None)
+    );
+
     let mut do_map_dma =
         |node: &mut Node, h_mem: u32, req_len: u64, flags: u32, in_va: u64| -> (u32, u64) {
             let mut top = [0u8; 0x40];
@@ -8899,36 +8941,27 @@ fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping()
             )
         };
 
-    const FLAG_DMA_OFFSET_FIXED: u32 = 0x0000_8000;
-
-    // 1. Dynamic VA allocation rolled back before any GPU PTE was touched (`allow_restore_prev=true`)
-    //    releases the VA range immediately so the next allocation reuses the exact same VA (#624).
-    let (st1, va1) = do_map_dma(&mut node, 0x201, 0x0002_0000, 0, 0);
-    assert_eq!(st1, 0);
-    assert_eq!(node.classes.memory.rollback_last_map_dma(true), Some(0));
-    assert_eq!(node.classes.memory.rollback_last_map_dma(true), None);
-    assert_eq!(
-        node.classes
-            .memory
-            .take_dma_va(client, 0, 0x0070, 0x201, va1, 0),
-        Ok(None)
-    );
-
     let (st2, va2) = do_map_dma(&mut node, 0x201, 0x0002_0000, 0, 0);
     assert_eq!(st2, 0);
     assert_eq!(
         va2, va1,
         "rolled-back dynamic VA must be reusable immediately"
     );
+    node.classes
+        .memory
+        .set_last_map_dma_hw_root(TEST_GPU, TEST_ROOT);
     node.classes.memory.clear_last_map_dma_rollback();
-    assert_eq!(node.classes.memory.rollback_last_map_dma(true), None);
+    assert_eq!(node.classes.memory.rollback_last_map_dma_untouched(), None);
 
-    // 2. Fixed-VA overwrite failing before touching PTEs (`allow_restore_prev=true`) restores
-    //    the previous `DmaMapping` intact and returns the caller's original `dmaOffset`.
+    // 2. Fixed-VA overwrite failing before touching PTEs (`rollback_last_map_dma_untouched`)
+    //    restores the previous `DmaMapping` intact and returns the caller's original `dmaOffset`.
     let (st3, va3) = do_map_dma(&mut node, 0x202, 0x0002_0000, FLAG_DMA_OFFSET_FIXED, va2);
     assert_eq!(st3, 0);
     assert_eq!(va3, va2);
-    assert_eq!(node.classes.memory.rollback_last_map_dma(true), Some(va2));
+    assert_eq!(
+        node.classes.memory.rollback_last_map_dma_untouched(),
+        Some(va2)
+    );
     assert_eq!(
         node.classes
             .memory
@@ -8942,29 +8975,38 @@ fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping()
         Ok(Some(0x0002_0000))
     );
 
-    // 3. Confirmed cleanup on a fresh dynamic VA (`allow_restore_prev=false`) releases the VA
+    // 3. Confirmed cleanup on a fresh dynamic VA (`rollback_last_map_dma_cleaned`) releases the VA
     //    cleanly for immediate reuse.
     let (st_c0, va_c0) = do_map_dma(&mut node, 0x201, 0x0002_0000, 0, 0);
     assert_eq!(st_c0, 0);
-    assert_eq!(node.classes.memory.rollback_last_map_dma(false), Some(0));
+    assert_eq!(
+        node.classes
+            .memory
+            .rollback_last_map_dma_cleaned(TEST_GPU, TEST_ROOT, va_c0 + 0x0002_0000),
+        Some(0)
+    );
     let (st_c1, va_c1) = do_map_dma(&mut node, 0x203, 0x0004_0000, 0, 0);
     assert_eq!(st_c1, 0);
     assert_eq!(va_c1, va_c0);
+    node.classes
+        .memory
+        .set_last_map_dma_hw_root(TEST_GPU, TEST_ROOT);
 
-    // 4. Confirmed cleanup on a fixed-VA overwrite (`restore_prev=false`, after clearing both
-    //    the attempted PTEs and any replaced mapping's tail) drops the installed slot without
-    //    reinstating the overwritten `0x203` record and restores `dmaOffset`.
+    // 4. Confirmed cleanup on a fixed-VA overwrite (`rollback_last_map_dma_cleaned`) drops the
+    //    installed slot without reinstating the overwritten `0x203` record and restores `dmaOffset`.
     let (st_ov1, _) = do_map_dma(&mut node, 0x202, 0x0002_0000, FLAG_DMA_OFFSET_FIXED, va_c1);
     assert_eq!(st_ov1, 0);
     assert_eq!(
         node.classes
             .memory
             .last_map_dma_prev()
-            .map(|m| (m.memory, m.mapped_size)),
-        Some((0x203, 0x0004_0000))
+            .map(|m| (m.memory, m.mapped_size, m.hw_pt_root)),
+        Some((0x203, 0x0004_0000, TEST_ROOT))
     );
     assert_eq!(
-        node.classes.memory.rollback_last_map_dma(false),
+        node.classes
+            .memory
+            .rollback_last_map_dma_cleaned(TEST_GPU, TEST_ROOT, va_c1 + 0x0004_0000),
         Some(va_c1)
     );
     assert_eq!(
@@ -8986,10 +9028,19 @@ fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping()
     //    128 KiB and keeps the unchecked upper 128 KiB quarantined until the client/VAS retires.
     let (st_d0, va_d0) = do_map_dma(&mut node, 0x203, 0x0004_0000, 0, 0);
     assert_eq!(st_d0, 0);
+    node.classes
+        .memory
+        .set_last_map_dma_hw_root(TEST_GPU, TEST_ROOT);
     let (st_d1, _) = do_map_dma(&mut node, 0x202, 0x0002_0000, FLAG_DMA_OFFSET_FIXED, va_d0);
     assert_eq!(st_d1, 0);
-    assert!(node.classes.memory.retain_dirty_last_map_dma());
-    assert!(!node.classes.memory.retain_dirty_last_map_dma());
+    assert!(node
+        .classes
+        .memory
+        .retain_dirty_last_map_dma(TEST_GPU, TEST_ROOT));
+    assert!(!node
+        .classes
+        .memory
+        .retain_dirty_last_map_dma(TEST_GPU, TEST_ROOT));
     let (st_d2, va_d2) = do_map_dma(&mut node, 0x201, 0x0002_0000, 0, 0);
     assert_eq!(st_d2, 0);
     assert!(
@@ -9036,31 +9087,72 @@ fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping()
         "quarantined tail must be released when its owning DMA handle is removed"
     );
 
-    // 6. A later fixed-VA replacement over a record that carries an unverified dirty tail must
-    //    inherit the dirty-tail reservation (both on success and on a Cleaned rollback), while
-    //    ordinary zero-page mappings (`mapped_size == 0`, `is_quarantine == false`) remain
-    //    unmappable and removable.
+    // 6. A later fixed-VA replacement over a record carrying an unverified dirty tail inherits
+    //    the dirty-tail reservation on the installed record itself, and `Cleaned` rollback only
+    //    quarantines the portion NOT already cleared on that same `(gpu, pt_root)`.
     let (st_i0, va_i0) = do_map_dma(&mut node, 0x203, 0x0004_0000, 0, 0);
     assert_eq!(st_i0, 0);
+    node.classes
+        .memory
+        .set_last_map_dma_hw_root(TEST_GPU, TEST_ROOT);
     let (st_i1, _) = do_map_dma(&mut node, 0x202, 0x0002_0000, FLAG_DMA_OFFSET_FIXED, va_i0);
     assert_eq!(st_i1, 0);
-    assert!(node.classes.memory.retain_dirty_last_map_dma());
-    // Replace `0x202` with `0x201` (128 KiB) and then fail with Cleaned rollback (`false`):
-    // the inherited dirty tail `[va_i0 + 0x20000 .. va_i0 + 0x40000)` must be quarantined.
-    let (st_i2, _) = do_map_dma(&mut node, 0x201, 0x0002_0000, FLAG_DMA_OFFSET_FIXED, va_i0);
+    assert!(node
+        .classes
+        .memory
+        .retain_dirty_last_map_dma(TEST_GPU, TEST_ROOT));
+    // Replace `0x202` with a 64 KiB `0x201` map at `va_i0`: assert the newly installed record
+    // itself inherited `last` and `dirty_tail_base` BEFORE invoking rollback.
+    let (st_i2, _) = do_map_dma(&mut node, 0x201, 0x0001_0000, FLAG_DMA_OFFSET_FIXED, va_i0);
     assert_eq!(st_i2, 0);
+    let installed_i2 = node
+        .classes
+        .memory
+        .dma_mappings
+        .iter()
+        .flatten()
+        .find(|m| m.client == client && m.memory == 0x201 && m.base == va_i0 && !m.is_quarantine)
+        .copied()
+        .expect("installed replacement must exist");
+    assert_eq!(installed_i2.last, va_i0 + 0x0004_0000 - 1);
+    assert_eq!(installed_i2.dirty_tail_base, va_i0 + 0x0002_0000);
+    // If `0x201` also fails `Dirty` (where `old.last == installed_i2.last` but `old.mapped_size`
+    // 128 KiB > `0x201`'s 64 KiB), `retain_dirty_last_map_dma` lowers `dirty_tail_base` to
+    // `va_i0 + 0x10000` so `0x202`'s `[va_i0 + 0x10000 .. va_i0 + 0x20000)` remainder is also kept.
+    assert!(node
+        .classes
+        .memory
+        .retain_dirty_last_map_dma(TEST_GPU, TEST_ROOT));
+    let retained_i2 = node
+        .classes
+        .memory
+        .dma_mappings
+        .iter()
+        .flatten()
+        .find(|m| m.client == client && m.memory == 0x201 && m.base == va_i0 && !m.is_quarantine)
+        .copied()
+        .expect("retained replacement must exist");
+    assert_eq!(retained_i2.dirty_tail_base, va_i0 + 0x0001_0000);
+    assert_eq!(retained_i2.last, va_i0 + 0x0004_0000 - 1);
+    // Now replace `0x201` with a 192 KiB map that fails `Cleaned` with `cleared_end = va_i0 + 0x30000`
+    // on the same `(TEST_GPU, TEST_ROOT)`: only the uncleared `[va_i0 + 0x30000 .. va_i0 + 0x40000)`
+    // remains quarantined.
+    let (st_i3, _) = do_map_dma(&mut node, 0x203, 0x0003_0000, FLAG_DMA_OFFSET_FIXED, va_i0);
+    assert_eq!(st_i3, 0);
     assert_eq!(
-        node.classes.memory.rollback_last_map_dma(false),
+        node.classes
+            .memory
+            .rollback_last_map_dma_cleaned(TEST_GPU, TEST_ROOT, va_i0 + 0x0003_0000),
         Some(va_i0)
     );
     assert!(
         node.classes.memory.dma_mappings.iter().flatten().any(|m| {
             m.client == client
                 && m.is_quarantine
-                && m.base == va_i0 + 0x0002_0000
+                && m.base == va_i0 + 0x0003_0000
                 && m.last == va_i0 + 0x0004_0000 - 1
         }),
-        "Cleaned rollback over a dirty-tail record must preserve its dirty tail as a quarantine"
+        "Cleaned rollback must exclude the cleared prefix and quarantine only the uncleared tail"
     );
     let _ = node.classes.memory.remove(client, 0x0070);
 
@@ -9070,7 +9162,7 @@ fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping()
     assert_eq!(st4, 0);
     let (st_missing, _) = do_map_dma(&mut node, 0xdead_beef, 0x0002_0000, 0, 0);
     assert_ne!(st_missing, 0);
-    assert_eq!(node.classes.memory.rollback_last_map_dma(true), None);
+    assert_eq!(node.classes.memory.rollback_last_map_dma_untouched(), None);
     assert_eq!(
         node.classes
             .memory

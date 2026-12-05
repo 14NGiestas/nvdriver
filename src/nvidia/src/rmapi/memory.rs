@@ -2102,6 +2102,28 @@ struct LastMapDmaRollback {
     prev_top_va: u64,
 }
 
+/// Outcome of a post-hook hardware DMA mapping step (e.g. GA10x GSP-RM page-table population
+/// in `gsp_route::post_map_memory_dma`), passed to [`Table::finish_post_map_dma`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostMapDmaOutcome {
+    /// Hardware mapping succeeded on `(gpu, pt_root)`.
+    Mapped { gpu: u32, pt_root: u64 },
+    /// Failed before any GPU PTE was modified (`attempted_pages == 0`).
+    FailedUntouched { status: u32 },
+    /// Failed after modifying GPU PTEs on `(gpu, pt_root)`; `[va .. cleared_end)` and any
+    /// displaced mapping on `(gpu, pt_root)` were confirmed cleared, FB-flushed, and
+    /// TLB-invalidated.
+    FailedCleaned {
+        status: u32,
+        gpu: u32,
+        pt_root: u64,
+        cleared_end: u64,
+    },
+    /// Failed after modifying GPU PTEs on `(gpu, pt_root)` without confirmed cleanup across
+    /// all affected roots.
+    FailedDirty { status: u32, gpu: u32, pt_root: u64 },
+}
+
 /// The memory objects and CPU mappings of a node.
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
@@ -3138,33 +3160,104 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
-    /// Rolls back the DMA VA record installed by the most recent `NV_ESC_RM_MAP_MEMORY_DMA`,
-    /// if the slot still holds the exact installed record.
-    /// - When `restore_prev` is `true` (no GPU PTEs were modified before the error), removes the
-    ///   installed record and reinstates `prev` intact.
-    /// - When `restore_prev` is `false` (all attempted GPU PTEs and any replaced mapping's PTEs
-    ///   have been confirmed cleared, FB-flushed, and TLB-invalidated), removes the installed
-    ///   record without reinstating `prev`, while preserving any pre-existing unverified dirty
-    ///   tail from `prev` as a VA-only quarantine in the freed slot.
+    /// Applies the outcome of a post-hook hardware DMA mapping (such as GA10x
+    /// `gsp_route::post_map_memory_dma`) to `top` (`NVOS46_PARAMETERS`) and reconciles the
+    /// pending rollback token installed by `ControlNode::map_memory_dma`.
+    pub fn finish_post_map_dma(&mut self, top: &mut [u8], outcome: Option<PostMapDmaOutcome>) {
+        if let Some(outcome) = outcome {
+            match outcome {
+                PostMapDmaOutcome::Mapped { gpu, pt_root } => {
+                    self.set_last_map_dma_hw_root(gpu, pt_root);
+                }
+                PostMapDmaOutcome::FailedUntouched { status } if status != 0 => {
+                    if let Some(prev_va) = self.rollback_last_map_dma_untouched() {
+                        if top.len() >= 0x38 {
+                            top[0x30..0x38].copy_from_slice(&prev_va.to_le_bytes());
+                        }
+                    }
+                    if top.len() >= 0x3c {
+                        top[0x38..0x3c].copy_from_slice(&status.to_le_bytes());
+                    }
+                }
+                PostMapDmaOutcome::FailedCleaned {
+                    status,
+                    gpu,
+                    pt_root,
+                    cleared_end,
+                } if status != 0 => {
+                    if let Some(prev_va) =
+                        self.rollback_last_map_dma_cleaned(gpu, pt_root, cleared_end)
+                    {
+                        if top.len() >= 0x38 {
+                            top[0x30..0x38].copy_from_slice(&prev_va.to_le_bytes());
+                        }
+                    }
+                    if top.len() >= 0x3c {
+                        top[0x38..0x3c].copy_from_slice(&status.to_le_bytes());
+                    }
+                }
+                PostMapDmaOutcome::FailedDirty {
+                    status,
+                    gpu,
+                    pt_root,
+                } if status != 0 => {
+                    self.retain_dirty_last_map_dma(gpu, pt_root);
+                    if top.len() >= 0x3c {
+                        top[0x38..0x3c].copy_from_slice(&status.to_le_bytes());
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.clear_last_map_dma_rollback();
+    }
+    /// Rolls back the DMA VA record installed by the most recent `NV_ESC_RM_MAP_MEMORY_DMA`
+    /// when no GPU PTEs were modified before the error, reinstating any displaced mapping intact.
     ///
     /// Returns the caller's original `dmaOffset` (`top[0x30..0x38]`) when rolled back.
-    pub fn rollback_last_map_dma(&mut self, restore_prev: bool) -> Option<u64> {
+    pub fn rollback_last_map_dma_untouched(&mut self) -> Option<u64> {
         let rb = self.last_map_dma_rollback.take()?;
         if self.dma_mappings.get(rb.slot).copied().flatten() != Some(rb.installed) {
             return None;
         }
-        if restore_prev {
-            self.rollback_dma_va(rb.slot, rb.prev);
-        } else {
-            let _ = self.remove_dma_mapping_at(rb.slot);
-            if let Some(old) = rb.prev {
-                if old.dirty_tail_base != 0 && old.dirty_tail_base <= old.last {
+        self.rollback_dma_va(rb.slot, rb.prev);
+        Some(rb.prev_top_va)
+    }
+    /// Rolls back the DMA VA record installed by the most recent `NV_ESC_RM_MAP_MEMORY_DMA`
+    /// after confirmed PTE clear + FB flush + TLB invalidation on `(gpu, pt_root)` through
+    /// `cleared_end`. Does not reinstate `prev`; preserves only any uncleared portion of an
+    /// inherited `dirty_tail_base..=last` as a VA-only quarantine in the freed slot.
+    ///
+    /// Returns the caller's original `dmaOffset` (`top[0x30..0x38]`) when rolled back.
+    pub fn rollback_last_map_dma_cleaned(
+        &mut self,
+        gpu: u32,
+        pt_root: u64,
+        cleared_end: u64,
+    ) -> Option<u64> {
+        let rb = self.last_map_dma_rollback.take()?;
+        if self.dma_mappings.get(rb.slot).copied().flatten() != Some(rb.installed) {
+            return None;
+        }
+        let _ = self.remove_dma_mapping_at(rb.slot);
+        if let Some(old) = rb.prev {
+            if old.dirty_tail_base != 0 && old.dirty_tail_base <= old.last {
+                let same_root = pt_root != 0
+                    && old.hw_pt_root != 0
+                    && old.hw_gpu == gpu
+                    && old.hw_pt_root == pt_root;
+                let q_base = if same_root {
+                    old.dirty_tail_base.max(cleared_end)
+                } else {
+                    old.dirty_tail_base
+                };
+                if q_base <= old.last {
                     let _ = self.insert_dma_mapping(DmaMapping {
                         client: old.client,
                         space: old.space,
                         dma: old.dma,
                         memory: 0,
-                        base: old.dirty_tail_base,
+                        base: q_base,
                         last: old.last,
                         mapped_size: 0,
                         reserves_va: old.reserves_va,
@@ -3179,51 +3272,62 @@ impl<A: RmAlloc> Table<A> {
         Some(rb.prev_top_va)
     }
     /// Retains the VA reservation after a post-hook failure whose GPU page-table/TLB cleanup
-    /// could not be confirmed, preventing subsequent dynamic allocations from reusing any VA
-    /// with potentially live translations. If a shorter fixed-VA replacement displaced a larger
-    /// mapping, widens only the VA-reservation upper bound (`last` / `reserves_va`) while keeping
-    /// `mapped_size` unchanged so an unmap of the replacement handles cannot extend past its own
-    /// span.
-    pub fn retain_dirty_last_map_dma(&mut self) -> bool {
+    /// could not be confirmed, recording `(gpu, pt_root)` (or `0` if multiple roots are
+    /// affected) and protecting any displaced mapped remainder or inherited dirty tail without
+    /// widening `mapped_size`.
+    pub fn retain_dirty_last_map_dma(&mut self, gpu: u32, pt_root: u64) -> bool {
         let Some(rb) = self.last_map_dma_rollback.take() else {
             return false;
         };
         if self.dma_mappings.get(rb.slot).copied().flatten() != Some(rb.installed) {
             return false;
         }
+        let mut retained = rb.installed;
+        // Record the single affected `(gpu, pt_root)`, or leave `hw_pt_root = 0` when a displaced
+        // mapping had live PTEs on a different/unknown root so no single-root cleanup can later
+        // release the reservation.
+        let mut multi_or_unknown_root = false;
         if let Some(old) = rb.prev {
-            let tail_base = rb.installed.base.saturating_add(rb.installed.mapped_size);
-            let combined_last = rb.installed.last.max(old.last);
-            let need_tail = (old.last > rb.installed.last && tail_base <= combined_last)
-                || (old.dirty_tail_base != 0 && old.dirty_tail_base <= old.last);
-            let new_dirty_base = if need_tail {
-                let b = if old.last > rb.installed.last {
-                    tail_base
-                } else {
-                    old.dirty_tail_base
-                };
-                if rb.installed.dirty_tail_base != 0 {
-                    rb.installed.dirty_tail_base.min(b)
-                } else {
-                    b
-                }
-            } else {
-                rb.installed.dirty_tail_base
-            };
-            if combined_last > rb.installed.last
-                || (old.reserves_va && !rb.installed.reserves_va)
-                || new_dirty_base != rb.installed.dirty_tail_base
+            if (old.mapped_size != 0 || old.dirty_tail_base != 0)
+                && (old.hw_pt_root == 0 || old.hw_gpu != gpu || old.hw_pt_root != pt_root)
             {
-                let mut retained = rb.installed;
-                retained.last = combined_last;
-                retained.reserves_va = retained.reserves_va || old.reserves_va;
-                if new_dirty_base != 0 && new_dirty_base <= retained.last {
-                    retained.dirty_tail_base = new_dirty_base;
+                multi_or_unknown_root = true;
+            }
+            let inst_mapped_end = rb.installed.base.saturating_add(rb.installed.mapped_size);
+            let old_mapped_end = old.base.saturating_add(old.mapped_size);
+            let combined_last = rb.installed.last.max(old.last);
+            retained.last = combined_last;
+            retained.reserves_va = retained.reserves_va || old.reserves_va;
+            let mut candidate: Option<u64> = None;
+            let mut take_min = |b: u64| {
+                if b != 0 && b <= combined_last {
+                    candidate = Some(candidate.map_or(b, |cur| cur.min(b)));
                 }
-                let _ = self.remove_dma_mapping_at(rb.slot);
-                if self.insert_dma_mapping(retained).is_none() {
-                    let _ = self.insert_dma_mapping(rb.installed);
-                }
+            };
+            if rb.installed.dirty_tail_base != 0 {
+                take_min(rb.installed.dirty_tail_base);
+            }
+            if old.dirty_tail_base != 0 && old.dirty_tail_base <= old.last {
+                take_min(old.dirty_tail_base);
+            }
+            if old_mapped_end > inst_mapped_end || old.last > rb.installed.last {
+                take_min(inst_mapped_end);
+            }
+            if let Some(b) = candidate {
+                retained.dirty_tail_base = b;
+            }
+        }
+        if multi_or_unknown_root {
+            retained.hw_gpu = 0;
+            retained.hw_pt_root = 0;
+        } else {
+            retained.hw_gpu = gpu;
+            retained.hw_pt_root = pt_root;
+        }
+        if retained != rb.installed {
+            let _ = self.remove_dma_mapping_at(rb.slot);
+            if self.insert_dma_mapping(retained).is_none() {
+                let _ = self.insert_dma_mapping(rb.installed);
             }
         }
         true

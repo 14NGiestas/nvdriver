@@ -249,11 +249,6 @@ fn wr(b: &mut [u8], off: usize, v: u32) {
     let _ = fw::wr32(b, off, v);
 }
 
-fn wr64(b: &mut [u8], off: usize, v: u64) {
-    wr(b, off, v as u32);
-    wr(b, off + 4, (v >> 32) as u32);
-}
-
 /// Host-side `NV_MEMORY_MAPPER` (`0x00fe`) instance state, matching 580.196.07
 /// `memmapperConstruct_IMPL` (`0x250830`), `memmapperCtrlCmdSubmitOperations_IMPL` (`0x250f60`),
 /// `memmapperCtrlCmdResizeQueue_IMPL` (`0x251360`), and `memoryMapperWorker` (`0x24fdf0`).
@@ -2515,43 +2510,12 @@ pub(crate) fn post(
             }
         }
         0x57 if top.len() >= 0x40 => {
-            if rd(top, 0x38) == 0 {
-                match post_map_memory_dma(node, top) {
-                    Some(Ok((gpu, root))) => {
-                        node.classes.memory.set_last_map_dma_hw_root(gpu, root);
-                    }
-                    Some(Err(err)) => {
-                        let st = err.status();
-                        if st != 0 {
-                            match err {
-                                MapDmaErr::Untouched(_) => {
-                                    if let Some(prev_va) =
-                                        node.classes.memory.rollback_last_map_dma(true)
-                                    {
-                                        wr64(top, 0x30, prev_va);
-                                    }
-                                }
-                                MapDmaErr::Cleaned(_) => {
-                                    if let Some(prev_va) =
-                                        node.classes.memory.rollback_last_map_dma(false)
-                                    {
-                                        wr64(top, 0x30, prev_va);
-                                    }
-                                }
-                                // Unconfirmed PTE/TLB cleanup: retain the VA reservation (covering
-                                // any displaced mapping's upper bound without widening `mapped_size`)
-                                // so dynamic allocations cannot reuse a VA with live translations.
-                                MapDmaErr::Dirty(_) => {
-                                    node.classes.memory.retain_dirty_last_map_dma();
-                                }
-                            }
-                            wr(top, 0x38, st);
-                        }
-                    }
-                    None => {}
-                }
-            }
-            node.classes.memory.clear_last_map_dma_rollback();
+            let outcome = if rd(top, 0x38) == 0 {
+                post_map_memory_dma(node, top)
+            } else {
+                None
+            };
+            node.classes.memory.finish_post_map_dma(top, outcome);
         }
         0x58 if top.len() >= 0x30 => {
             // GA10x `NV_ESC_RM_UNMAP_MEMORY_DMA` is handled in `pre` (`pre_unmap_memory_dma`)
@@ -2660,14 +2624,25 @@ fn post_bind_ctxdma(node: &Node, top: &[u8]) -> Option<u32> {
 #[derive(Clone, Copy)]
 enum MapDmaErr {
     Untouched(u32),
-    Cleaned(u32),
-    Dirty(u32),
+    Cleaned {
+        status: u32,
+        gpu: u32,
+        root: u64,
+        cleared_end: u64,
+    },
+    Dirty {
+        status: u32,
+        gpu: u32,
+        root: u64,
+    },
 }
 
 impl MapDmaErr {
     fn status(self) -> u32 {
         match self {
-            Self::Untouched(st) | Self::Cleaned(st) | Self::Dirty(st) => st,
+            Self::Untouched(st)
+            | Self::Cleaned { status: st, .. }
+            | Self::Dirty { status: st, .. } => st,
         }
     }
 }
@@ -2860,18 +2835,21 @@ fn map_dma_ga10x_no_flush(
                 .mem
                 .unmap4k_range_opt(root, va, attempted_pages, dma_sparse)
                 .is_ok();
-            // If this failed fixed-VA replacement already modified PTEs over a larger replaced
-            // GA10x mapping, verify the displaced mapping belongs to this exact `(mem.gpu, root)`
-            // before clearing only the sub-ranges of its tail not overlapped by another live mapping.
+            // If this failed fixed-VA replacement displaced an existing mapping, require cleanup
+            // evidence for the displaced mapping's exact hardware root before reporting `Cleaned`:
+            // - if the displaced mapping has an unrecorded/different root while carrying mapped
+            //   pages, mark `unmap_ok = false` so the reservation is retained as `Dirty`;
+            // - if it shares `(mem.gpu, root)` and extends beyond `attempted_pages`, clear only
+            //   sub-ranges not overlapped by another live mapping on the same root.
+            let mut cleared_end = va.saturating_add(attempted_pages.saturating_mul(0x1000));
             if let Some(prev) = replaced_prev {
-                if prev.pages > attempted_pages && prev.hw_pt_root != 0 {
-                    if prev.hw_gpu != mem.gpu || prev.hw_pt_root != root {
-                        // Displaced mapping lives on a different GPU or page-table root: do not
-                        // clear its tail in `root` and do not report cleanup confirmed.
+                if prev.pages != 0 {
+                    if prev.hw_pt_root == 0 || prev.hw_gpu != mem.gpu || prev.hw_pt_root != root {
                         unmap_ok = false;
-                    } else {
-                        let tail_va = va.saturating_add(attempted_pages.saturating_mul(0x1000));
+                    } else if prev.pages > attempted_pages {
+                        let tail_va = cleared_end;
                         let tail_end = va.saturating_add(prev.pages.saturating_mul(0x1000));
+                        let mut skipped_overlap = false;
                         let mut cur = tail_va;
                         while cur < tail_end {
                             let mut seg_end = tail_end;
@@ -2903,6 +2881,7 @@ fn map_dma_ga10x_no_flush(
                                 }
                             }
                             if let Some(next) = skip_to {
+                                skipped_overlap = true;
                                 cur = next.min(tail_end);
                                 continue;
                             }
@@ -2916,15 +2895,27 @@ fn map_dma_ga10x_no_flush(
                             }
                             cur = seg_end;
                         }
+                        if !skipped_overlap && unmap_ok {
+                            cleared_end = tail_end;
+                        }
                     }
                 }
             }
             let flush_ok = g.mem.fb_flush().is_ok();
             let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
             if unmap_ok && flush_ok && tlb_ok {
-                return Err(MapDmaErr::Cleaned(st));
+                return Err(MapDmaErr::Cleaned {
+                    status: st,
+                    gpu: mem.gpu,
+                    root,
+                    cleared_end,
+                });
             }
-            return Err(MapDmaErr::Dirty(st));
+            return Err(MapDmaErr::Dirty {
+                status: st,
+                gpu: mem.gpu,
+                root,
+            });
         }
         return Err(MapDmaErr::Untouched(st));
     }
@@ -2939,7 +2930,10 @@ fn map_dma_ga10x_no_flush(
 }
 
 #[inline(never)]
-fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<Result<(u32, u64), MapDmaErr>> {
+fn post_map_memory_dma(
+    node: &Node,
+    top: &[u8],
+) -> Option<nv_rs_core::rmapi::memory::PostMapDmaOutcome> {
     let client = rd(top, 0);
     let raw_dev = rd(top, 4);
     let h_dma = rd(top, 8);
@@ -2982,10 +2976,35 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<Result<(u32, u64), Map
         Ok(Some(root)) => {
             let _ = g.mem.fb_flush();
             let _ = g.mem.tlb_invalidate(root);
-            Some(Ok((mem.gpu, root)))
+            Some(nv_rs_core::rmapi::memory::PostMapDmaOutcome::Mapped {
+                gpu: mem.gpu,
+                pt_root: root,
+            })
         }
         Ok(None) => None,
-        Err(err) => Some(Err(err)),
+        Err(MapDmaErr::Untouched(status)) => {
+            Some(nv_rs_core::rmapi::memory::PostMapDmaOutcome::FailedUntouched { status })
+        }
+        Err(MapDmaErr::Cleaned {
+            status,
+            gpu,
+            root,
+            cleared_end,
+        }) => Some(
+            nv_rs_core::rmapi::memory::PostMapDmaOutcome::FailedCleaned {
+                status,
+                gpu,
+                pt_root: root,
+                cleared_end,
+            },
+        ),
+        Err(MapDmaErr::Dirty { status, gpu, root }) => Some(
+            nv_rs_core::rmapi::memory::PostMapDmaOutcome::FailedDirty {
+                status,
+                gpu,
+                pt_root: root,
+            },
+        ),
     }
 }
 
