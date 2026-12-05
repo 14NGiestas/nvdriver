@@ -2088,6 +2088,20 @@ struct LastMapDmaRollback {
     prev_top_va: u64,
 }
 
+/// How [`Table::rollback_last_map_dma`] should reconcile the RMAPI DMA VA table after a
+/// post-hook failure (e.g. GA10x page-table population in `gsp_route::post_map_memory_dma`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapDmaRollback {
+    /// Hardware page tables were not modified before the error (`attempted_pages == 0`):
+    /// remove the new record and reinstate any replaced mapping intact.
+    RestoreAll,
+    /// Hardware page tables for `[base .. base + cleared_bytes)` were modified and then
+    /// confirmed unmapped/sparse with FB flush and TLB invalidation: remove the new record
+    /// without reinstating the overwritten prefix of any replaced mapping (retaining only
+    /// an untouched suffix when `cleared_bytes < prev.mapped_size`).
+    DropCleared { cleared_bytes: u64 },
+}
+
 /// The memory objects and CPU mappings of a node.
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
@@ -3077,16 +3091,64 @@ impl<A: RmAlloc> Table<A> {
                     prev_top_va,
                 });
     }
-    /// Rolls back the DMA VA record installed by the most recent `NV_ESC_RM_MAP_MEMORY_DMA`,
-    /// restoring any replaced mapping if the slot still holds the exact installed record.
+    /// Rolls back the DMA VA record installed by the most recent `NV_ESC_RM_MAP_MEMORY_DMA`
+    /// according to `mode`, if the slot still holds the exact installed record.
     /// Returns the caller's original `dmaOffset` (`top[0x30..0x38]`) when rolled back.
-    pub fn rollback_last_map_dma(&mut self) -> Option<u64> {
+    pub fn rollback_last_map_dma(&mut self, mode: MapDmaRollback) -> Option<u64> {
         let rb = self.last_map_dma_rollback.take()?;
         if self.dma_mappings.get(rb.slot).copied().flatten() != Some(rb.installed) {
             return None;
         }
-        self.rollback_dma_va(rb.slot, rb.prev);
+        match mode {
+            MapDmaRollback::RestoreAll => {
+                self.rollback_dma_va(rb.slot, rb.prev);
+            }
+            MapDmaRollback::DropCleared { cleared_bytes } => {
+                let _ = self.remove_dma_mapping_at(rb.slot);
+                if let Some(old) = rb.prev {
+                    let cleared = cleared_bytes.div_ceil(0x1000).saturating_mul(0x1000);
+                    if cleared < old.mapped_size {
+                        if let Some(new_base) = old.base.checked_add(cleared) {
+                            if new_base <= old.last {
+                                let mut remaining = old;
+                                remaining.base = new_base;
+                                remaining.mapped_size = old.mapped_size - cleared;
+                                let _ = self.insert_dma_mapping(remaining);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Some(rb.prev_top_va)
+    }
+    /// Retains the VA reservation after a post-hook failure whose GPU page-table/TLB cleanup
+    /// could not be confirmed, preventing subsequent dynamic allocations from reusing a VA
+    /// with potentially live translations. If the failed map replaced a larger mapping, widens
+    /// the retained reservation to cover the union of both spans.
+    pub fn retain_dirty_last_map_dma(&mut self) -> bool {
+        let Some(rb) = self.last_map_dma_rollback.take() else {
+            return false;
+        };
+        if self.dma_mappings.get(rb.slot).copied().flatten() != Some(rb.installed) {
+            return false;
+        }
+        if let Some(old) = rb.prev {
+            let need_widen = old.last > rb.installed.last
+                || old.mapped_size > rb.installed.mapped_size
+                || (old.reserves_va && !rb.installed.reserves_va);
+            if need_widen {
+                let mut retained = rb.installed;
+                retained.last = retained.last.max(old.last);
+                retained.mapped_size = retained.mapped_size.max(old.mapped_size);
+                retained.reserves_va = retained.reserves_va || old.reserves_va;
+                let _ = self.remove_dma_mapping_at(rb.slot);
+                if self.insert_dma_mapping(retained).is_none() {
+                    let _ = self.insert_dma_mapping(rb.installed);
+                }
+            }
+        }
+        true
     }
     /// Records an explicit `in_va != 0` DMA mapping so `take_dma_va` knows its exact span.
     /// Pass `reserves_va = true` only for un-ranged virtual handles (`0x70`); ranged `0x50a0`
