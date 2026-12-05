@@ -2624,19 +2624,14 @@ fn post_bind_ctxdma(node: &Node, top: &[u8]) -> Option<u32> {
 #[derive(Clone, Copy)]
 enum MapDmaErr {
     Untouched(u32),
-    Cleaned {
-        status: u32,
-        gpu: u32,
-        root: u64,
-        cleared_end: u64,
-    },
+    Cleaned(u32),
     Dirty(u32),
 }
 
 impl MapDmaErr {
     fn status(self) -> u32 {
         match self {
-            Self::Untouched(st) | Self::Cleaned { status: st, .. } | Self::Dirty(st) => st,
+            Self::Untouched(st) | Self::Cleaned(st) | Self::Dirty(st) => st,
         }
     }
 }
@@ -2814,9 +2809,6 @@ fn map_dma_ga10x_no_flush(
     };
     if let Err(st) = res {
         if attempted_pages != 0 {
-            // Only clean the span this call actually attempted to write (`[va .. cleared_end)`):
-            // never destroy a displaced mapping's untouched pages beyond `attempted_pages`;
-            // `rollback_last_map_dma_cleaned` quarantines any uncleared suffix in the ledger.
             let unmap_ok = g
                 .mem
                 .unmap4k_range_opt(root, va, attempted_pages, dma_sparse)
@@ -2824,13 +2816,7 @@ fn map_dma_ga10x_no_flush(
             let flush_ok = g.mem.fb_flush().is_ok();
             let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
             if unmap_ok && flush_ok && tlb_ok {
-                let cleared_end = va.saturating_add(attempted_pages.saturating_mul(0x1000));
-                return Err(MapDmaErr::Cleaned {
-                    status: st,
-                    gpu: mem.gpu,
-                    root,
-                    cleared_end,
-                });
+                return Err(MapDmaErr::Cleaned(st));
             }
             return Err(MapDmaErr::Dirty(st));
         }
@@ -2879,28 +2865,15 @@ fn post_map_memory_dma(
         Ok(Some(root)) => {
             let _ = g.mem.fb_flush();
             let _ = g.mem.tlb_invalidate(root);
-            Some(nv_rs_core::rmapi::memory::PostMapDmaOutcome::Mapped {
-                gpu: mem.gpu,
-                pt_root: root,
-            })
+            None
         }
         Ok(None) => None,
         Err(MapDmaErr::Untouched(status)) => {
             Some(nv_rs_core::rmapi::memory::PostMapDmaOutcome::FailedUntouched { status })
         }
-        Err(MapDmaErr::Cleaned {
-            status,
-            gpu,
-            root,
-            cleared_end,
-        }) => Some(
-            nv_rs_core::rmapi::memory::PostMapDmaOutcome::FailedCleaned {
-                status,
-                gpu,
-                pt_root: root,
-                cleared_end,
-            },
-        ),
+        Err(MapDmaErr::Cleaned(status)) => {
+            Some(nv_rs_core::rmapi::memory::PostMapDmaOutcome::FailedCleaned { status })
+        }
         Err(MapDmaErr::Dirty(status)) => {
             Some(nv_rs_core::rmapi::memory::PostMapDmaOutcome::FailedDirty { status })
         }
@@ -3029,11 +3002,7 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     // Look up the live `DmaMapping` before `Node` removes it so `req_sz == 0` uses the exact
     // recorded `mapped_size` and interior partial unmaps (which `Node` rejects) do not touch PTEs.
     let Some(dm) = node.classes.memory.dma_mappings.iter().flatten().find(|m| {
-        m.client == client
-            && m.dma == h_dma
-            && m.memory == h_mem
-            && m.base == va_aligned
-            && !m.is_quarantine
+        m.client == client && m.dma == h_dma && m.memory == h_mem && m.base == va_aligned
     }) else {
         return None;
     };

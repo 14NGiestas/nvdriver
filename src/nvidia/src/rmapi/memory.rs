@@ -2075,18 +2075,6 @@ pub struct DmaMapping {
     /// True when this dynamic DMA mapping owns/reserves VA space directly (e.g. un-ranged `0x70`
     /// `NV01_MEMORY_VIRTUAL`); false for sub-mappings inside an already-ranged `Backing::Virtual`.
     pub reserves_va: bool,
-    /// Non-zero when a displaced mapping's untouched or cross-root VA range `[dirty_tail_base ..= last]`
-    /// must stay reserved against dynamic VA reuse after this mapping is unmapped or freed.
-    /// Unmapping or freeing this handle converts this record in-place into a VA-only quarantine
-    /// (`is_quarantine = true`) until the owning DMA/VA space or client is retired.
-    pub dirty_tail_base: u64,
-    /// True for a VA-only quarantine record retaining an untouched/unverified VA span;
-    /// distinguishes quarantines from ordinary zero-page (`mapped_size == 0`) mappings.
-    pub is_quarantine: bool,
-    /// Actual GA10x GPU index and page-table root where this mapping's PTEs were installed
-    /// (`hw_pt_root == 0` when not mapped through a single known GA10x GSP-RM root).
-    pub hw_gpu: u32,
-    pub hw_pt_root: u64,
 }
 
 pub const OBJECTS: usize = 2560;
@@ -2104,19 +2092,11 @@ struct LastMapDmaRollback {
 /// in `gsp_route::post_map_memory_dma`), passed to [`Table::finish_post_map_dma`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PostMapDmaOutcome {
-    /// Hardware mapping succeeded on `(gpu, pt_root)`.
-    Mapped { gpu: u32, pt_root: u64 },
     /// Failed before any GPU PTE was modified (`attempted_pages == 0`).
     FailedUntouched { status: u32 },
-    /// Failed after modifying GPU PTEs on `(gpu, pt_root)`; the attempted span
-    /// `[va .. cleared_end)` on `(gpu, pt_root)` was confirmed cleared, FB-flushed, and
-    /// TLB-invalidated.
-    FailedCleaned {
-        status: u32,
-        gpu: u32,
-        pt_root: u64,
-        cleared_end: u64,
-    },
+    /// Failed after modifying GPU PTEs; the attempted span was confirmed cleared,
+    /// FB-flushed, and TLB-invalidated.
+    FailedCleaned { status: u32 },
     /// Failed after modifying GPU PTEs without confirmed PTE clear + FB flush + TLB invalidation.
     FailedDirty { status: u32 },
 }
@@ -2994,10 +2974,6 @@ impl<A: RmAlloc> Table<A> {
             last,
             mapped_size,
             reserves_va: true,
-            dirty_tail_base: 0,
-            is_quarantine: false,
-            hw_gpu: 0,
-            hw_pt_root: 0,
         })?;
         Some((base, slot))
     }
@@ -3043,15 +3019,12 @@ impl<A: RmAlloc> Table<A> {
         loop {
             let existing = if self.dma_index.is_active() {
                 self.dma_index.find(client, key, |s| {
-                    self.dma_mappings[s].is_some_and(|m| {
-                        m.client == client && m.space == space && m.base == base && !m.is_quarantine
-                    })
+                    self.dma_mappings[s]
+                        .is_some_and(|m| m.client == client && m.space == space && m.base == base)
                 })
             } else {
                 self.dma_mappings.iter().position(|slot| {
-                    slot.is_some_and(|m| {
-                        m.client == client && m.space == space && m.base == base && !m.is_quarantine
-                    })
+                    slot.is_some_and(|m| m.client == client && m.space == space && m.base == base)
                 })
             };
             match existing {
@@ -3064,7 +3037,7 @@ impl<A: RmAlloc> Table<A> {
                 None => break,
             }
         }
-        let mut new_mapping = DmaMapping {
+        let new_mapping = DmaMapping {
             client,
             space,
             dma,
@@ -3073,23 +3046,7 @@ impl<A: RmAlloc> Table<A> {
             last,
             mapped_size,
             reserves_va,
-            dirty_tail_base: 0,
-            is_quarantine: false,
-            hw_gpu: 0,
-            hw_pt_root: 0,
         };
-        // Preserve any unverified dirty-tail reservation inherited from the displaced mapping so
-        // a later shorter replacement (whether it succeeds or fails) can never drop it.
-        if let Some(old) = prev {
-            if old.dirty_tail_base != 0 && old.dirty_tail_base <= old.last {
-                let inherited_base = old.dirty_tail_base.max(base.saturating_add(mapped_size));
-                if inherited_base <= old.last {
-                    new_mapping.last = new_mapping.last.max(old.last);
-                    new_mapping.reserves_va = new_mapping.reserves_va || old.reserves_va;
-                    new_mapping.dirty_tail_base = inherited_base;
-                }
-            }
-        }
         match self.insert_dma_mapping(new_mapping) {
             Some(slot) => Some((slot, prev)),
             None => {
@@ -3114,7 +3071,7 @@ impl<A: RmAlloc> Table<A> {
     /// Records the transactional `(slot, prev)` pair and caller-supplied `prev_top_va`
     /// installed by `map_memory_dma` so a post-hook (e.g. GA10x host-memory DMA mapping in
     /// `gsp_route::post_map_memory_dma`) can roll back the VA record and restore `dmaOffset`
-    /// if hardware mapping fails (#624).
+    /// when hardware mapping fails (#624).
     pub fn set_last_map_dma_rollback(
         &mut self,
         slot: usize,
@@ -3133,138 +3090,6 @@ impl<A: RmAlloc> Table<A> {
                     prev_top_va,
                 });
     }
-    /// Records the GA10x GPU index and page-table root where the most recent
-    /// `NV_ESC_RM_MAP_MEMORY_DMA` installed PTEs.
-    ///
-    /// If the new mapping displaced a previous mapping that carried live PTEs or an inherited
-    /// dirty tail on a different or unknown root (e.g. a second `raw_dev` for an un-ranged DMA
-    /// handle with `space == 0`), this keeps `hw_pt_root == 0` (multi/unknown root) and preserves
-    /// the displaced range in `dirty_tail_base..=last` so no later single-root cleanup on
-    /// `(gpu, pt_root)` can release VA that still has translations on the first root.
-    /// When the displaced mapping lived on the same `(gpu, pt_root)` and extended past the new
-    /// mapping's `mapped_size`, the untouched upper suffix is also recorded in `dirty_tail_base`.
-    pub fn set_last_map_dma_hw_root(&mut self, gpu: u32, pt_root: u64) {
-        let Some(rb) = self.last_map_dma_rollback.as_mut() else {
-            return;
-        };
-        let Some(slot_entry) = self.dma_mappings.get_mut(rb.slot) else {
-            return;
-        };
-        if *slot_entry != Some(rb.installed) {
-            return;
-        }
-        let mut updated = rb.installed;
-        let mut multi_or_unknown_root = false;
-        if let Some(old) = rb.prev {
-            let old_has_live = !old.is_quarantine && old.mapped_size != 0;
-            let old_has_tail = old.dirty_tail_base != 0 && old.dirty_tail_base <= old.last;
-            let same_root = pt_root != 0
-                && old.hw_pt_root != 0
-                && old.hw_gpu == gpu
-                && old.hw_pt_root == pt_root;
-            if (old_has_live || old_has_tail) && !same_root {
-                multi_or_unknown_root = true;
-                let mut preserve_base: Option<u64> = None;
-                let mut preserve_last = updated.last;
-                let mut include = |b: u64, e: u64| {
-                    if b <= e {
-                        preserve_base = Some(preserve_base.map_or(b, |cur| cur.min(b)));
-                        preserve_last = preserve_last.max(e);
-                    }
-                };
-                if old_has_live {
-                    let old_end = old.base.saturating_add(old.mapped_size);
-                    if old_end > old.base {
-                        include(old.base, old_end - 1);
-                    }
-                }
-                if old_has_tail {
-                    include(old.dirty_tail_base, old.last);
-                }
-                if let Some(b) = preserve_base {
-                    updated.last = updated.last.max(preserve_last);
-                    updated.reserves_va = updated.reserves_va || old.reserves_va;
-                    updated.dirty_tail_base = if updated.dirty_tail_base != 0 {
-                        updated.dirty_tail_base.min(b)
-                    } else {
-                        b
-                    };
-                }
-            } else if old_has_live && same_root {
-                let inst_end = updated.base.saturating_add(updated.mapped_size);
-                let old_end = old.base.saturating_add(old.mapped_size);
-                if old_end > inst_end {
-                    updated.last = updated.last.max(old_end - 1);
-                    updated.reserves_va = updated.reserves_va || old.reserves_va;
-                    updated.dirty_tail_base = if updated.dirty_tail_base != 0 {
-                        updated.dirty_tail_base.min(inst_end)
-                    } else {
-                        inst_end
-                    };
-                }
-            }
-        }
-        if multi_or_unknown_root {
-            updated.hw_gpu = 0;
-            updated.hw_pt_root = 0;
-        } else {
-            updated.hw_gpu = gpu;
-            updated.hw_pt_root = pt_root;
-        }
-        rb.installed = updated;
-        *slot_entry = Some(updated);
-    }
-    /// Applies the outcome of a post-hook hardware DMA mapping (such as GA10x
-    /// `gsp_route::post_map_memory_dma`) to `top` (`NVOS46_PARAMETERS`) and reconciles the
-    /// pending rollback token installed by `ControlNode::map_memory_dma`.
-    pub fn finish_post_map_dma(&mut self, top: &mut [u8], outcome: Option<PostMapDmaOutcome>) {
-        if let Some(outcome) = outcome {
-            match outcome {
-                PostMapDmaOutcome::Mapped { gpu, pt_root } => {
-                    self.set_last_map_dma_hw_root(gpu, pt_root);
-                }
-                PostMapDmaOutcome::FailedUntouched { status } if status != 0 => {
-                    if let Some(prev_va) = self.rollback_last_map_dma_untouched() {
-                        if top.len() >= 0x38 {
-                            top[0x30..0x38].copy_from_slice(&prev_va.to_le_bytes());
-                        }
-                    }
-                    if top.len() >= 0x3c {
-                        top[0x38..0x3c].copy_from_slice(&status.to_le_bytes());
-                    }
-                }
-                PostMapDmaOutcome::FailedCleaned {
-                    status,
-                    gpu,
-                    pt_root,
-                    cleared_end,
-                } if status != 0 => {
-                    if let Some(prev_va) =
-                        self.rollback_last_map_dma_cleaned(gpu, pt_root, cleared_end)
-                    {
-                        if top.len() >= 0x38 {
-                            top[0x30..0x38].copy_from_slice(&prev_va.to_le_bytes());
-                        }
-                    }
-                    if top.len() >= 0x3c {
-                        top[0x38..0x3c].copy_from_slice(&status.to_le_bytes());
-                    }
-                }
-                PostMapDmaOutcome::FailedDirty { status } if status != 0 => {
-                    if let Some(prev_va) = self.retain_dirty_last_map_dma() {
-                        if top.len() >= 0x38 {
-                            top[0x30..0x38].copy_from_slice(&prev_va.to_le_bytes());
-                        }
-                    }
-                    if top.len() >= 0x3c {
-                        top[0x38..0x3c].copy_from_slice(&status.to_le_bytes());
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.clear_last_map_dma_rollback();
-    }
     /// Rolls back the DMA VA record installed by the most recent `NV_ESC_RM_MAP_MEMORY_DMA`
     /// when no GPU PTEs were modified before the error, reinstating any displaced mapping intact.
     ///
@@ -3277,106 +3102,63 @@ impl<A: RmAlloc> Table<A> {
         self.rollback_dma_va(rb.slot, rb.prev);
         Some(rb.prev_top_va)
     }
-    /// Rolls back the DMA VA record installed by the most recent `NV_ESC_RM_MAP_MEMORY_DMA`
-    /// after confirmed PTE clear + FB flush + TLB invalidation on `(gpu, pt_root)` through
-    /// `cleared_end`. Does not reinstate `prev`; converts any uncleared live suffix or
-    /// inherited dirty tail of `prev` into a VA-only quarantine in the freed slot.
+    /// Rolls back a fresh (non-overwriting) DMA VA record installed by the most recent
+    /// `NV_ESC_RM_MAP_MEMORY_DMA` after confirmed PTE clear + FB flush + TLB invalidation.
     ///
-    /// Returns the caller's original `dmaOffset` (`top[0x30..0x38]`) when rolled back.
-    pub fn rollback_last_map_dma_cleaned(
-        &mut self,
-        gpu: u32,
-        pt_root: u64,
-        cleared_end: u64,
-    ) -> Option<u64> {
+    /// Returns `Some(prev_top_va)` when rolled back. When the mapping displaced an existing
+    /// record (`rb.prev.is_some()`), returns `None` and leaves the installed record in place
+    /// so no VA range with surviving displaced PTEs is released and `0x58` unmap can still clear
+    /// it (preserving pre-existing behavior for fixed-VA overwrites).
+    pub fn rollback_last_map_dma_cleaned(&mut self) -> Option<u64> {
         let rb = self.last_map_dma_rollback.take()?;
         if self.dma_mappings.get(rb.slot).copied().flatten() != Some(rb.installed) {
             return None;
         }
-        let _ = self.remove_dma_mapping_at(rb.slot);
-        if let Some(old) = rb.prev {
-            let same_root = pt_root != 0
-                && old.hw_pt_root != 0
-                && old.hw_gpu == gpu
-                && old.hw_pt_root == pt_root;
-            let mut q_range: Option<(u64, u64)> = None;
-            let mut include = |b: u64, e: u64| {
-                if b <= e {
-                    q_range = Some(match q_range {
-                        Some((cur_b, cur_e)) => (cur_b.min(b), cur_e.max(e)),
-                        None => (b, e),
-                    });
-                }
-            };
-            if !old.is_quarantine && old.mapped_size != 0 {
-                let old_end = old.base.saturating_add(old.mapped_size);
-                let live_base = if same_root { cleared_end } else { old.base };
-                if live_base < old_end {
-                    include(live_base, old_end - 1);
-                }
-            }
-            if old.dirty_tail_base != 0 && old.dirty_tail_base <= old.last {
-                let tail_base = if same_root {
-                    old.dirty_tail_base.max(cleared_end)
-                } else {
-                    old.dirty_tail_base
-                };
-                include(tail_base, old.last);
-            }
-            if let Some((q_base, q_last)) = q_range {
-                let _ = self.insert_dma_mapping(DmaMapping {
-                    client: old.client,
-                    space: old.space,
-                    dma: old.dma,
-                    memory: 0,
-                    base: q_base,
-                    last: q_last,
-                    mapped_size: 0,
-                    reserves_va: old.reserves_va,
-                    dirty_tail_base: 0,
-                    is_quarantine: true,
-                    hw_gpu: old.hw_gpu,
-                    hw_pt_root: old.hw_pt_root,
-                });
-            }
+        if rb.prev.is_some() {
+            return None;
         }
+        let _ = self.remove_dma_mapping_at(rb.slot);
         Some(rb.prev_top_va)
     }
-    /// Converts the failed DMA mapping slot into an unowned VA-only quarantine after a post-hook
-    /// failure whose GPU page-table/TLB cleanup could not be confirmed, keeping the union of the
-    /// attempted and displaced VA ranges reserved until the owning DMA/VA space or client retires.
-    ///
-    /// Returns the caller's original `dmaOffset` (`top[0x30..0x38]`) so the failed escape reply
-    /// restores the caller's input offset consistently across all post-hook failure paths.
-    pub fn retain_dirty_last_map_dma(&mut self) -> Option<u64> {
-        let rb = self.last_map_dma_rollback.take()?;
-        if self.dma_mappings.get(rb.slot).copied().flatten() != Some(rb.installed) {
-            return None;
+    /// Applies the outcome of a post-hook hardware DMA mapping (such as GA10x
+    /// `gsp_route::post_map_memory_dma`) to `top` (`NVOS46_PARAMETERS`) and reconciles the
+    /// pending rollback token installed by `ControlNode::map_memory_dma`.
+    pub fn finish_post_map_dma(&mut self, top: &mut [u8], outcome: Option<PostMapDmaOutcome>) {
+        if let Some(outcome) = outcome {
+            match outcome {
+                PostMapDmaOutcome::FailedUntouched { status } if status != 0 => {
+                    if let Some(prev_va) = self.rollback_last_map_dma_untouched() {
+                        if top.len() >= 0x38 {
+                            top[0x30..0x38].copy_from_slice(&prev_va.to_le_bytes());
+                        }
+                    }
+                    if top.len() >= 0x3c {
+                        top[0x38..0x3c].copy_from_slice(&status.to_le_bytes());
+                    }
+                }
+                PostMapDmaOutcome::FailedCleaned { status } if status != 0 => {
+                    if let Some(prev_va) = self.rollback_last_map_dma_cleaned() {
+                        if top.len() >= 0x38 {
+                            top[0x30..0x38].copy_from_slice(&prev_va.to_le_bytes());
+                        }
+                    }
+                    if top.len() >= 0x3c {
+                        top[0x38..0x3c].copy_from_slice(&status.to_le_bytes());
+                    }
+                }
+                PostMapDmaOutcome::FailedDirty { status } if status != 0 => {
+                    // Deliberate exception: when PTE cleanup/flush/TLB invalidation could not be
+                    // confirmed, keep both the live `DmaMapping` record and the published
+                    // `dmaOffset` in `top[0x30..0x38]` so dynamic VA allocation skips the dirty
+                    // span and the caller can retry `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`).
+                    if top.len() >= 0x3c {
+                        top[0x38..0x3c].copy_from_slice(&status.to_le_bytes());
+                    }
+                }
+                _ => {}
+            }
         }
-        let mut q_base = rb.installed.base;
-        let mut q_last = rb.installed.last;
-        let mut reserves_va = rb.installed.reserves_va;
-        if let Some(old) = rb.prev {
-            q_base = q_base.min(old.base);
-            q_last = q_last.max(old.last);
-            reserves_va = reserves_va || old.reserves_va;
-        }
-        let _ = self.remove_dma_mapping_at(rb.slot);
-        let _ = self.insert_dma_mapping(DmaMapping {
-            client: rb.installed.client,
-            space: rb.installed.space,
-            dma: rb.installed.dma,
-            memory: 0,
-            base: q_base,
-            last: q_last,
-            mapped_size: 0,
-            reserves_va,
-            dirty_tail_base: 0,
-            is_quarantine: true,
-            hw_gpu: 0,
-            hw_pt_root: 0,
-        });
-        Some(rb.prev_top_va)
+        self.clear_last_map_dma_rollback();
     }
     /// Records an explicit `in_va != 0` DMA mapping so `take_dma_va` knows its exact span.
     /// Pass `reserves_va = true` only for un-ranged virtual handles (`0x70`); ranged `0x50a0`
@@ -3428,7 +3210,6 @@ impl<A: RmAlloc> Table<A> {
                         && m.dma == dma
                         && m.memory == memory
                         && m.base == va
-                        && !m.is_quarantine
                 })
             })
         } else {
@@ -3439,7 +3220,6 @@ impl<A: RmAlloc> Table<A> {
                         && m.dma == dma
                         && m.memory == memory
                         && m.base == va
-                        && !m.is_quarantine
                 })
             })
         };
@@ -3449,7 +3229,6 @@ impl<A: RmAlloc> Table<A> {
                     && m.space == space
                     && m.dma == dma
                     && m.memory == memory
-                    && !m.is_quarantine
                     && m.base < va
                     && va <= m.last
             });
@@ -3471,24 +3250,6 @@ impl<A: RmAlloc> Table<A> {
             let Some(removed) = self.remove_dma_mapping_at(slot) else {
                 return Ok(None);
             };
-            // Preserve any unverified dirty tail as an unowned VA-only quarantine record
-            // (reusing the freed slab slot) until the owning DMA/VA space or client is retired.
-            if removed.dirty_tail_base != 0 && removed.dirty_tail_base <= removed.last {
-                let _ = self.insert_dma_mapping(DmaMapping {
-                    client: removed.client,
-                    space: removed.space,
-                    dma: removed.dma,
-                    memory: 0,
-                    base: removed.dirty_tail_base,
-                    last: removed.last,
-                    mapped_size: 0,
-                    reserves_va: removed.reserves_va,
-                    dirty_tail_base: 0,
-                    is_quarantine: true,
-                    hw_gpu: removed.hw_gpu,
-                    hw_pt_root: removed.hw_pt_root,
-                });
-            }
             self.last_unmap_dma_size = removed.mapped_size;
             return Ok(Some(removed.mapped_size));
         }
@@ -3499,9 +3260,6 @@ impl<A: RmAlloc> Table<A> {
         };
         if new_base > current.last {
             return Err(status::INVALID_ARGUMENT);
-        }
-        if current.dirty_tail_base != 0 && current.dirty_tail_base < new_base {
-            return Err(status::NOT_SUPPORTED);
         }
         let Some(removed) = self.remove_dma_mapping_at(slot) else {
             return Ok(None);
@@ -3572,33 +3330,10 @@ impl<A: RmAlloc> Table<A> {
             || obj_slot.is_none_or(|s| s >= self.dma_refs.len() || self.dma_refs[s] > 0);
         if need_dma_scan {
             for i in 0..self.dma_mappings.len() {
-                let Some(m) = self.dma_mappings[i] else {
-                    continue;
-                };
-                if m.client != client {
-                    continue;
-                }
-                if handle == client || m.space == handle || m.dma == handle {
+                if self.dma_mappings[i]
+                    .is_some_and(|m| m.client == client && (m.dma == handle || m.memory == handle))
+                {
                     let _ = self.remove_dma_mapping_at(i);
-                } else if m.memory == handle {
-                    if let Some(removed) = self.remove_dma_mapping_at(i) {
-                        if removed.dirty_tail_base != 0 && removed.dirty_tail_base <= removed.last {
-                            let _ = self.insert_dma_mapping(DmaMapping {
-                                client: removed.client,
-                                space: removed.space,
-                                dma: removed.dma,
-                                memory: 0,
-                                base: removed.dirty_tail_base,
-                                last: removed.last,
-                                mapped_size: 0,
-                                reserves_va: removed.reserves_va,
-                                dirty_tail_base: 0,
-                                is_quarantine: true,
-                                hw_gpu: removed.hw_gpu,
-                                hw_pt_root: removed.hw_pt_root,
-                            });
-                        }
-                    }
                 }
             }
         }
