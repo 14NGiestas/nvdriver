@@ -2075,6 +2075,12 @@ pub struct DmaMapping {
     /// True when this dynamic DMA mapping owns/reserves VA space directly (e.g. un-ranged `0x70`
     /// `NV01_MEMORY_VIRTUAL`); false for sub-mappings inside an already-ranged `Backing::Virtual`.
     pub reserves_va: bool,
+    /// Non-zero when a failed shorter fixed-VA replacement whose PTE cleanup could not be
+    /// confirmed widened `last` to keep the displaced mapping's tail `[dirty_tail_base ..= last]`
+    /// reserved against dynamic VA reuse. Unmapping or freeing the replacement handle converts
+    /// this record in-place into a VA-only quarantine (`memory = 0, mapped_size = 0`) until the
+    /// owning DMA/VA space or client is retired.
+    pub dirty_tail_base: u64,
 }
 
 pub const OBJECTS: usize = 2560;
@@ -2961,6 +2967,7 @@ impl<A: RmAlloc> Table<A> {
             last,
             mapped_size,
             reserves_va: true,
+            dirty_tail_base: 0,
         })?;
         Some((base, slot))
     }
@@ -3006,12 +3013,21 @@ impl<A: RmAlloc> Table<A> {
         loop {
             let existing = if self.dma_index.is_active() {
                 self.dma_index.find(client, key, |s| {
-                    self.dma_mappings[s]
-                        .is_some_and(|m| m.client == client && m.space == space && m.base == base)
+                    self.dma_mappings[s].is_some_and(|m| {
+                        m.client == client
+                            && m.space == space
+                            && m.base == base
+                            && m.mapped_size != 0
+                    })
                 })
             } else {
                 self.dma_mappings.iter().position(|slot| {
-                    slot.is_some_and(|m| m.client == client && m.space == space && m.base == base)
+                    slot.is_some_and(|m| {
+                        m.client == client
+                            && m.space == space
+                            && m.base == base
+                            && m.mapped_size != 0
+                    })
                 })
             };
             match existing {
@@ -3033,6 +3049,7 @@ impl<A: RmAlloc> Table<A> {
             last,
             mapped_size,
             reserves_va,
+            dirty_tail_base: 0,
         };
         match self.insert_dma_mapping(new_mapping) {
             Some(slot) => Some((slot, prev)),
@@ -3121,6 +3138,10 @@ impl<A: RmAlloc> Table<A> {
                 let mut retained = rb.installed;
                 retained.last = retained.last.max(old.last);
                 retained.reserves_va = retained.reserves_va || old.reserves_va;
+                let tail_base = rb.installed.base.saturating_add(rb.installed.mapped_size);
+                if old.last > rb.installed.last && tail_base <= retained.last {
+                    retained.dirty_tail_base = tail_base;
+                }
                 let _ = self.remove_dma_mapping_at(rb.slot);
                 if self.insert_dma_mapping(retained).is_none() {
                     let _ = self.insert_dma_mapping(rb.installed);
@@ -3179,6 +3200,7 @@ impl<A: RmAlloc> Table<A> {
                         && m.dma == dma
                         && m.memory == memory
                         && m.base == va
+                        && m.mapped_size != 0
                 })
             })
         } else {
@@ -3189,6 +3211,7 @@ impl<A: RmAlloc> Table<A> {
                         && m.dma == dma
                         && m.memory == memory
                         && m.base == va
+                        && m.mapped_size != 0
                 })
             })
         };
@@ -3198,6 +3221,7 @@ impl<A: RmAlloc> Table<A> {
                     && m.space == space
                     && m.dma == dma
                     && m.memory == memory
+                    && m.mapped_size != 0
                     && m.base < va
                     && va <= m.last
             });
@@ -3219,6 +3243,21 @@ impl<A: RmAlloc> Table<A> {
             let Some(removed) = self.remove_dma_mapping_at(slot) else {
                 return Ok(None);
             };
+            // Preserve any unverified dirty tail as an unowned VA-only quarantine record
+            // (reusing the freed slab slot) until the owning DMA/VA space or client is retired.
+            if removed.dirty_tail_base != 0 && removed.dirty_tail_base <= removed.last {
+                let _ = self.insert_dma_mapping(DmaMapping {
+                    client: removed.client,
+                    space: removed.space,
+                    dma: removed.dma,
+                    memory: 0,
+                    base: removed.dirty_tail_base,
+                    last: removed.last,
+                    mapped_size: 0,
+                    reserves_va: removed.reserves_va,
+                    dirty_tail_base: 0,
+                });
+            }
             self.last_unmap_dma_size = removed.mapped_size;
             return Ok(Some(removed.mapped_size));
         }
@@ -3299,10 +3338,30 @@ impl<A: RmAlloc> Table<A> {
             || obj_slot.is_none_or(|s| s >= self.dma_refs.len() || self.dma_refs[s] > 0);
         if need_dma_scan {
             for i in 0..self.dma_mappings.len() {
-                if self.dma_mappings[i]
-                    .is_some_and(|m| m.client == client && (m.dma == handle || m.memory == handle))
-                {
+                let Some(m) = self.dma_mappings[i] else {
+                    continue;
+                };
+                if m.client != client {
+                    continue;
+                }
+                if handle == client || m.space == handle || m.dma == handle {
                     let _ = self.remove_dma_mapping_at(i);
+                } else if m.memory == handle {
+                    if let Some(removed) = self.remove_dma_mapping_at(i) {
+                        if removed.dirty_tail_base != 0 && removed.dirty_tail_base <= removed.last {
+                            let _ = self.insert_dma_mapping(DmaMapping {
+                                client: removed.client,
+                                space: removed.space,
+                                dma: removed.dma,
+                                memory: 0,
+                                base: removed.dirty_tail_base,
+                                last: removed.last,
+                                mapped_size: 0,
+                                reserves_va: removed.reserves_va,
+                                dirty_tail_base: 0,
+                            });
+                        }
+                    }
                 }
             }
         }

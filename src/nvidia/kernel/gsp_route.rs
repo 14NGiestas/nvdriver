@@ -2683,7 +2683,7 @@ fn map_dma_ga10x_no_flush(
     flags: u32,
     kind_override: u32,
     raw_va: u64,
-    replaced_prev: Option<(u64, bool)>,
+    replaced_prev: Option<(u64, bool, u32)>,
 ) -> Result<Option<u64>, MapDmaErr> {
     let (resolved_mem, ctx_off) = node.classes.resolve_memory_with_offset(client, h_mem);
     let Some(mem_offset) = mem_offset.checked_add(ctx_off) else {
@@ -2845,17 +2845,47 @@ fn map_dma_ga10x_no_flush(
                 .unmap4k_range_opt(root, va, attempted_pages, dma_sparse)
                 .is_ok();
             // If this failed fixed-VA replacement already modified PTEs over a larger replaced
-            // mapping, clear the replaced mapping's remaining tail too so a confirmed `Cleaned`
-            // rollback leaves zero live translations in either mapping.
-            if let Some((prev_pages, prev_sparse)) = replaced_prev {
+            // mapping, clear only the sub-ranges of the replaced mapping's remaining tail that
+            // are not overlapped by another live `DmaMapping` in `(client, space)`.
+            if let Some((prev_pages, prev_sparse, prev_space)) = replaced_prev {
                 if prev_pages > attempted_pages {
                     let tail_va = va.saturating_add(attempted_pages.saturating_mul(0x1000));
-                    let tail_pages = prev_pages - attempted_pages;
-                    if g.mem
-                        .unmap4k_range_opt(root, tail_va, tail_pages, prev_sparse)
-                        .is_err()
-                    {
-                        unmap_ok = false;
+                    let tail_end = va.saturating_add(prev_pages.saturating_mul(0x1000));
+                    let mut cur = tail_va;
+                    while cur < tail_end {
+                        let mut seg_end = tail_end;
+                        let mut skip_to: Option<u64> = None;
+                        for m in node.classes.memory.dma_mappings.iter().flatten() {
+                            if m.client != client
+                                || m.space != prev_space
+                                || m.base == va
+                                || m.mapped_size == 0
+                            {
+                                continue;
+                            }
+                            let m_end = m.base.saturating_add(m.mapped_size);
+                            if m_end <= cur || m.base >= tail_end {
+                                continue;
+                            }
+                            if m.base <= cur {
+                                skip_to = Some(skip_to.map_or(m_end, |s| s.max(m_end)));
+                            } else if m.base < seg_end {
+                                seg_end = m.base;
+                            }
+                        }
+                        if let Some(next) = skip_to {
+                            cur = next.min(tail_end);
+                            continue;
+                        }
+                        let pages = (seg_end - cur) >> 12;
+                        if pages != 0
+                            && g.mem
+                                .unmap4k_range_opt(root, cur, pages, prev_sparse)
+                                .is_err()
+                        {
+                            unmap_ok = false;
+                        }
+                        cur = seg_end;
                     }
                 }
             }
@@ -2897,7 +2927,7 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<MapDmaErr> {
             node.classes.memory.find(client, prev.dma).map(|m| m.backing),
             Some(nv_rs_core::rmapi::memory::Backing::Virtual { sparse: true, .. })
         );
-        (prev.mapped_size.div_ceil(0x1000), prev_sparse)
+        (prev.mapped_size.div_ceil(0x1000), prev_sparse, prev.space)
     });
     match map_dma_ga10x_no_flush(
         node,
@@ -3045,7 +3075,11 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     // Look up the live `DmaMapping` before `Node` removes it so `req_sz == 0` uses the exact
     // recorded `mapped_size` and interior partial unmaps (which `Node` rejects) do not touch PTEs.
     let Some(dm) = node.classes.memory.dma_mappings.iter().flatten().find(|m| {
-        m.client == client && m.dma == h_dma && m.memory == h_mem && m.base == va_aligned
+        m.client == client
+            && m.dma == h_dma
+            && m.memory == h_mem
+            && m.base == va_aligned
+            && m.mapped_size != 0
     }) else {
         return None;
     };

@@ -8982,7 +8982,8 @@ fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping()
 
     // 5. Unconfirmed cleanup failure (`retain_dirty_last_map_dma`) on a shorter fixed-VA
     //    replacement keeps the full replaced 256 KiB span reserved against dynamic VA reuse
-    //    WITHOUT widening `mapped_size` under the replacement handle `0x202`.
+    //    WITHOUT widening `mapped_size` under `0x202`. Unmapping `0x202` clears only `0x202`'s
+    //    128 KiB and keeps the unchecked upper 128 KiB quarantined until the client/VAS retires.
     let (st_d0, va_d0) = do_map_dma(&mut node, 0x203, 0x0004_0000, 0, 0);
     assert_eq!(st_d0, 0);
     let (st_d1, _) = do_map_dma(&mut node, 0x202, 0x0002_0000, FLAG_DMA_OFFSET_FIXED, va_d0);
@@ -8995,18 +8996,44 @@ fn map_memory_dma_post_hook_rollback_releases_va_and_restores_replaced_mapping()
         va_d2 >= va_d0 + 0x0004_0000,
         "retained dirty VA must reserve the full replaced 256 KiB span against dynamic reuse"
     );
-    // Unmapping `0x202` still reports only `0x202`'s own 128 KiB `mapped_size` (never widened).
+    // Unmapping `0x202` reports only `0x202`'s own 128 KiB `mapped_size` (never widened).
     assert_eq!(
         node.classes
             .memory
             .take_dma_va(client, 0, 0x0070, 0x202, va_d0, 0),
         Ok(Some(0x0002_0000))
     );
+    // The lower 128 KiB (`va_d0`) is now free for reuse, while the unchecked upper 128 KiB
+    // (`va_d0 + 0x20000 .. va_d0 + 0x40000`) stays quarantined so a 256 KiB dynamic map cannot
+    // overlap it.
+    let (st_d3, va_d3) = do_map_dma(&mut node, 0x203, 0x0004_0000, 0, 0);
+    assert_eq!(st_d3, 0);
+    assert!(
+        va_d3 >= va_d2 + 0x0002_0000 || va_d3 + 0x0004_0000 <= va_d0 + 0x0002_0000,
+        "quarantined unchecked tail must remain reserved after unmapping the replacement"
+    );
+    assert_eq!(
+        node.classes
+            .memory
+            .take_dma_va(client, 0, 0x0070, 0x203, va_d3, 0),
+        Ok(Some(0x0004_0000))
+    );
     assert_eq!(
         node.classes
             .memory
             .take_dma_va(client, 0, 0x0070, 0x201, va_d2, 0),
         Ok(Some(0x0002_0000))
+    );
+    // Retiring the client/DMA handle releases the quarantined tail reservation.
+    let _ = node.classes.memory.remove(client, 0x0070);
+    assert!(
+        node.classes
+            .memory
+            .dma_mappings
+            .iter()
+            .flatten()
+            .all(|m| !(m.client == client && m.base == va_d0 + 0x0002_0000 && m.mapped_size == 0)),
+        "quarantined tail must be released when its owning DMA handle is removed"
     );
 
     // 6. A failing `0x57` clears any pending rollback token so an earlier mapping cannot be
