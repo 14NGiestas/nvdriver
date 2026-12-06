@@ -2636,6 +2636,23 @@ pub(crate) unsafe fn uvm_hw_disable_preempt_ce_channel(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_forget_ce_runlist_channel(gpu_id: u32, runlist: u32, hw_chid: u32) {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .remove_uvm_runlist_channel(gpu_id, runlist, hw_chid);
+        nv_rs_rmapi_node_unlock();
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_forget_ce_runlist_channel(_gpu_id: u32, _runlist: u32, _hw_chid: u32) {}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
     gpu_id: u32,
     hw_chid: u32,

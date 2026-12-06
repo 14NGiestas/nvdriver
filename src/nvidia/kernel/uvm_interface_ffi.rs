@@ -330,7 +330,9 @@ unsafe fn retire_or_defer_root(
     if vas_uses {
         return;
     }
-    if unsafe { crate::rmapi_node::rm_has_live_channel_using_root(gpu_id, root) } {
+    if unsafe { crate::rmapi_node::rm_has_live_channel_using_root(gpu_id, root) }
+        || iface.has_teardown_failed_channel_on_gpu(gpu_id)
+    {
         unsafe {
             crate::rmapi_node::mark_displaced_global_root(gpu_id, root, destroy_engine_vas);
         }
@@ -386,10 +388,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
         }; 64];
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
+        let mut any_channel_failed = false;
         while let Some(ch) = iface.next_channel_in_session(session) {
-            let st = destroy_channel_hw(iface, ch);
-            if st != NvStatus::OK.0 {
-                return st;
+            if destroy_channel_hw(iface, ch) != NvStatus::OK.0 {
+                any_channel_failed = true;
             }
         }
         while let Some((dev1, dev2)) = iface.take_p2p_object_for_session(session) {
@@ -402,6 +404,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
         let st = iface.session_destroy(session);
         if st == NvStatus::OK {
             cleanup_vas_roots(iface, &scratch[..n]);
+            if any_channel_failed {
+                return NvStatus(0x65).0;
+            }
         }
         st.0
     }
@@ -443,10 +448,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) -> u32 {
         }; 64];
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
+        let mut any_channel_failed = false;
         while let Some(ch) = iface.next_channel_in_device(device) {
-            let st = destroy_channel_hw(iface, ch);
-            if st != NvStatus::OK.0 {
-                return st;
+            if destroy_channel_hw(iface, ch) != NvStatus::OK.0 {
+                any_channel_failed = true;
             }
         }
         while let Some((dev1, dev2)) = iface.take_p2p_object_for_device(device) {
@@ -458,7 +463,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) -> u32 {
         });
         iface.device_destroy(device);
         cleanup_vas_roots(iface, &scratch[..n]);
-        NvStatus::OK.0
+        if any_channel_failed {
+            NvStatus(0x65).0
+        } else {
+            NvStatus::OK.0
+        }
     }
 }
 
@@ -755,16 +764,19 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_destroy(va_space: u64) ->
         let roots = iface.vas_roots_for_cleanup_with(va_space, |client, handle| {
             crate::rmapi_node::rm_vaspace_vram_root(client, handle)
         });
+        let mut any_channel_failed = false;
         while let Some(ch) = iface.next_channel_in_va_space(va_space) {
-            let st = destroy_channel_hw(iface, ch);
-            if st != NvStatus::OK.0 {
-                return st;
+            if destroy_channel_hw(iface, ch) != NvStatus::OK.0 {
+                any_channel_failed = true;
             }
         }
         let st = iface.address_space_destroy(va_space);
         if st == NvStatus::OK {
             if let Some(entry) = roots {
                 cleanup_vas_roots(iface, &[entry]);
+            }
+            if any_channel_failed {
+                return NvStatus(0x65).0;
             }
         }
         st.0
@@ -1089,13 +1101,17 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_tsg_destroy(tsg: u64) -> u32 {
     unsafe {
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
+        let mut any_channel_failed = false;
         while let Some(ch) = iface.next_channel_in_tsg(tsg) {
-            let st = destroy_channel_hw(iface, ch);
-            if st != NvStatus::OK.0 {
-                return st;
+            if destroy_channel_hw(iface, ch) != NvStatus::OK.0 {
+                any_channel_failed = true;
             }
         }
-        iface.tsg_destroy(tsg).0
+        let st = iface.tsg_destroy(tsg);
+        if st == NvStatus::OK && any_channel_failed {
+            return NvStatus(0x65).0;
+        }
+        st.0
     }
 }
 
@@ -1217,6 +1233,11 @@ unsafe fn destroy_channel_hw(iface: &mut UvmInterfaceRegistry, channel: u64) -> 
             );
             if st != NvStatus::OK {
                 iface.channel_mark_teardown_failed(channel);
+                crate::rmapi_node::uvm_hw_forget_ce_runlist_channel(
+                    gpu_id,
+                    runlist,
+                    u32::from(hw_chid),
+                );
                 return st.0;
             }
             let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
@@ -1224,11 +1245,21 @@ unsafe fn destroy_channel_hw(iface: &mut UvmInterfaceRegistry, channel: u64) -> 
             let st = crate::rmapi_node::uvm_hw_submit_ce_runlist(gpu_id, runlist, &scratch[..n]);
             if st != NvStatus::OK {
                 iface.channel_mark_teardown_failed(channel);
+                crate::rmapi_node::uvm_hw_forget_ce_runlist_channel(
+                    gpu_id,
+                    runlist,
+                    u32::from(hw_chid),
+                );
                 return st.0;
             }
             let st = crate::rmapi_node::uvm_hw_finish_unbind_ce_channel(gpu_id, u32::from(hw_chid));
             if st != NvStatus::OK {
                 iface.channel_mark_teardown_failed(channel);
+                crate::rmapi_node::uvm_hw_forget_ce_runlist_channel(
+                    gpu_id,
+                    runlist,
+                    u32::from(hw_chid),
+                );
                 return st.0;
             }
         }

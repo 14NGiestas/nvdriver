@@ -1854,6 +1854,16 @@ impl LiveEngine {
         status::OK
     }
 
+    /// Removes `hw_chid` from the cached UVM runlist entries on `runlist` so a channel whose
+    /// teardown failed is never re-emitted by later RM user runlist rebuilds.
+    #[inline(never)]
+    pub fn remove_uvm_runlist_channel(&mut self, runlist: u32, hw_chid: u32) {
+        if (runlist as usize) >= MAX_RUNLISTS {
+            return;
+        }
+        self.uvm_rl_entries[runlist as usize].retain(|&(_, ch, _, _)| u32::from(ch) != hw_chid);
+    }
+
     /// Phase 1 of `_nv028267rm` UVM CE channel teardown: disable channel, preempt TSG, bus flush.
     #[inline(never)]
     pub fn uvm_disable_preempt_ce_channel(&mut self, hw_tsg_id: u32, hw_chid: u32) -> NvStatus {
@@ -6004,60 +6014,70 @@ pub const MAX_LIVE_GPUS: usize = 8;
 /// `LiveEngine` instances.
 pub struct LiveEnginePool {
     engines: [LiveEngine; MAX_LIVE_GPUS],
-    /// GPU IDs whose most recent `deactivate_gpu()` (or confirmed PCI disconnect/DMA drain)
-    /// confirmed full hardware quiescence (cleared on reactivation).
-    quiesced_gpus: [Option<u32>; MAX_LIVE_GPUS],
+    /// Growable set of GPU IDs whose most recent `deactivate_gpu()` (or confirmed PCI
+    /// disconnect/DMA drain) confirmed full hardware quiescence (cleared on reactivation).
+    quiesced_gpus: KernelVec<u32>,
 }
 
 impl LiveEnginePool {
     pub const fn new() -> Self {
         Self {
             engines: [const { LiveEngine::new() }; MAX_LIVE_GPUS],
-            quiesced_gpus: [None; MAX_LIVE_GPUS],
+            quiesced_gpus: KernelVec::new(),
         }
     }
 
     fn clear_quiesced(&mut self, gpu_id: u32) {
-        for slot in self.quiesced_gpus.iter_mut() {
-            if *slot == Some(gpu_id) {
-                *slot = None;
-            }
-        }
+        self.quiesced_gpus.retain(|&id| id != gpu_id);
     }
 
-    fn record_quiesced(&mut self, gpu_id: u32) {
-        if self.quiesced_gpus.contains(&Some(gpu_id)) {
-            return;
+    fn record_quiesced(&mut self, gpu_id: u32) -> bool {
+        if self.quiesced_gpus.as_slice().contains(&gpu_id) {
+            return true;
         }
-        for slot in self.quiesced_gpus.iter_mut() {
-            if slot.is_none() {
-                *slot = Some(gpu_id);
-                return;
-            }
-        }
+        self.quiesced_gpus.push(gpu_id).is_some()
     }
 
-    /// Returns `true` ONLY when `gpu_id` is not active on any live engine AND its most recent
-    /// deactivation or PCI disconnect/drain confirmed full hardware quiescence.
+    /// Returns `true` ONLY when `gpu_id` is not active on any live engine, has no pending
+    /// BAR1/GM107 quarantine, and its most recent deactivation or PCI disconnect/drain
+    /// confirmed full hardware quiescence.
     pub fn is_gpu_confirmed_quiesced(&self, gpu_id: u32) -> bool {
-        self.by_gpu(gpu_id).is_none() && self.quiesced_gpus.contains(&Some(gpu_id))
+        let has_quarantine = self.engines.iter().any(|e| {
+            e.gm107_quarantined_gpu == Some(gpu_id)
+                || (!e.active && e.gpu_id == gpu_id && e.has_pascal_userd_bar1())
+        });
+        self.by_gpu(gpu_id).is_none()
+            && !has_quarantine
+            && self.quiesced_gpus.as_slice().contains(&gpu_id)
     }
 
     /// Marks `gpu_id` confirmed quiesced after permanent PCI disconnect or verified PCI DMA drain
-    /// on removal, provided no live engine is currently active for `gpu_id`.
+    /// on removal, provided no live engine is currently active for `gpu_id` and the confirmation
+    /// can be recorded for deferred UUID-based cleanup.
     pub fn mark_pci_quiesced(&mut self, gpu_id: u32) -> bool {
         if self.by_gpu(gpu_id).is_some() {
             return false;
         }
+        if !self.record_quiesced(gpu_id) {
+            return false;
+        }
         for eng in self.engines.iter_mut() {
-            if !eng.active && eng.gpu_id == gpu_id {
+            if !eng.active && (eng.gpu_id == gpu_id || eng.gm107_quarantined_gpu == Some(gpu_id)) {
                 eng.pci = core::ptr::null_mut();
                 eng.pascal_userd_bar1 = None;
+                eng.gm107_quarantined_gpu = None;
                 eng.gpu_id = 0;
             }
         }
-        self.record_quiesced(gpu_id);
         true
+    }
+
+    /// Removes a teardown-failed UVM channel from the engine's cached runlist entries.
+    #[inline(never)]
+    pub fn remove_uvm_runlist_channel(&mut self, gpu_id: u32, runlist: u32, hw_chid: u32) {
+        if let Some(eng) = self.by_gpu_mut(gpu_id) {
+            eng.remove_uvm_runlist_channel(runlist, hw_chid);
+        }
     }
 
     pub fn by_gpu(&self, gpu_id: u32) -> Option<&LiveEngine> {
@@ -6237,7 +6257,14 @@ impl LiveEnginePool {
                 golden,
             )
         };
-        if res.is_ok() {
+        if res.is_ok()
+            || self.engines.iter().any(|e| {
+                e.gm107_quarantined_gpu == Some(gpu_id)
+                    || (!e.active && e.gpu_id == gpu_id && e.has_pascal_userd_bar1())
+            })
+        {
+            // Clear any earlier stop confirmation once activation succeeds OR leaves an
+            // unconfirmed GM107 PGRAPH reset / Pascal BAR1 rollback behind.
             self.clear_quiesced(gpu_id);
         }
         res
@@ -6345,7 +6372,9 @@ impl LiveEnginePool {
             return self.is_gpu_confirmed_quiesced(gpu_id);
         }
         if all_quiesced {
-            self.record_quiesced(gpu_id);
+            if !self.record_quiesced(gpu_id) {
+                all_quiesced = false;
+            }
         } else {
             self.clear_quiesced(gpu_id);
         }
@@ -7069,6 +7098,7 @@ impl LiveEnginePool {
         for eng in self.engines.iter_mut() {
             eng.clear_and_free();
         }
+        self.quiesced_gpus.clear_and_free();
     }
 
     #[inline(never)]

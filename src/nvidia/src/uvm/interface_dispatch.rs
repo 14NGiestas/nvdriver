@@ -805,13 +805,21 @@ impl UvmInterfaceRegistry {
         if !found {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         }
-        // Cascade-destroy TSGs and channels belonging to this VA space.
+        // Cascade-destroy TSGs and channels belonging to this VA space. Preserve any
+        // `teardown_failed` channels detached (`tsg_handle = 0`) so they stay excluded from
+        // future runlists and get purged/retired once GPU quiescence is confirmed.
         for tsg in self.tsgs.iter_mut() {
             if let Some(t) = *tsg {
                 if t.va_space_handle == va_space {
                     for ch in self.channels.iter_mut() {
-                        if ch.is_some_and(|c| c.tsg_handle == t.handle && c.hw_inst_phys == 0) {
-                            *ch = None;
+                        if let Some(c) = ch.as_mut() {
+                            if c.tsg_handle == t.handle {
+                                if c.hw_inst_phys == 0 && !c.teardown_failed {
+                                    *ch = None;
+                                } else if c.teardown_failed {
+                                    c.tsg_handle = 0;
+                                }
+                            }
                         }
                     }
                     *tsg = None;
@@ -1021,8 +1029,14 @@ impl UvmInterfaceRegistry {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         }
         for ch in self.channels.iter_mut() {
-            if ch.is_some_and(|c| c.tsg_handle == tsg && c.hw_inst_phys == 0) {
-                *ch = None;
+            if let Some(c) = ch.as_mut() {
+                if c.tsg_handle == tsg {
+                    if c.hw_inst_phys == 0 && !c.teardown_failed {
+                        *ch = None;
+                    } else if c.teardown_failed {
+                        c.tsg_handle = 0;
+                    }
+                }
             }
         }
         NvStatus::OK
@@ -2165,12 +2179,21 @@ impl UvmInterfaceRegistry {
         n
     }
 
-    /// Returns the next channel handle belonging to `tsg` (for FFI hardware unbind before destroy).
+    /// Returns `true` if `gpu_id` still retains any channel whose hardware teardown failed.
+    pub fn has_teardown_failed_channel_on_gpu(&self, gpu_id: u32) -> bool {
+        self.channels
+            .iter()
+            .flatten()
+            .any(|c| c.teardown_failed && c.hw_gpu_id == gpu_id)
+    }
+
+    /// Returns the next channel handle belonging to `tsg` (for FFI hardware unbind before destroy),
+    /// skipping channels already marked `teardown_failed` so parent teardown finishes cleanly.
     pub fn next_channel_in_tsg(&self, tsg: u64) -> Option<u64> {
         self.channels
             .iter()
             .flatten()
-            .find(|c| c.tsg_handle == tsg)
+            .find(|c| c.tsg_handle == tsg && !c.teardown_failed)
             .map(|c| c.handle)
     }
 
