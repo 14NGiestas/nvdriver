@@ -173,6 +173,7 @@ struct AddressSpaceSlot {
     page_dir_pasid: u32,
     hw_pde3: u64,
     hw_pde0: u64,
+    engine_owned_root: u64,
     user_client: u32,
     user_va_space: u32,
 }
@@ -735,6 +736,7 @@ impl UvmInterfaceRegistry {
                     page_dir_pasid: 0,
                     hw_pde3: 0,
                     hw_pde0: 0,
+                    engine_owned_root: 0,
                     user_client: 0,
                     user_va_space: 0,
                 });
@@ -794,6 +796,28 @@ impl UvmInterfaceRegistry {
             }
         }
         NvStatus::OK
+    }
+
+    /// Validates `set_page_directory` arguments and handle lookup without mutating registry state.
+    pub fn validate_set_page_directory(
+        &self,
+        va_space: u64,
+        phys_address: u64,
+        num_entries: u32,
+    ) -> NvStatus {
+        if num_entries == 0 || (phys_address & 0xfff) != 0 {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        if self
+            .address_spaces
+            .iter()
+            .flatten()
+            .any(|slot| slot.handle == va_space)
+        {
+            NvStatus::OK
+        } else {
+            NV_ERR_INVALID_OBJECT_HANDLE
+        }
     }
 
     /// `nvUvmInterfaceSetPageDirectory` (`nv_uvm_interface.c:692-712`).
@@ -1730,15 +1754,69 @@ impl UvmInterfaceRegistry {
         Some((g.gpu_id, g.bar0_vaddr))
     }
 
-    /// Associates a live GV100 V2 page directory `(pde3, pde0)` with a UVM VA space.
+    /// Associates a live page directory `(pde3, pde0)` allocated by `LiveEngine` with a UVM VA space.
     pub fn set_vas_hw_pdb(&mut self, va_space: u64, pde3: u64, pde0: u64) {
         for slot in self.address_spaces.iter_mut().flatten() {
             if slot.handle == va_space {
                 slot.hw_pde3 = pde3;
                 slot.hw_pde0 = pde0;
+                slot.engine_owned_root = pde3;
                 return;
             }
         }
+    }
+
+    /// Returns `(gpu_id, hw_pde3, committed_vidmem_root, engine_owned_root)` for a VA space.
+    pub fn vas_roots_for_cleanup(&self, va_space: u64) -> Option<(u32, u64, u64, u64)> {
+        let vas = self
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == va_space)?;
+        let (gpu_id, _) = self.device_hw_ids(vas.device_handle)?;
+        let committed = if vas.page_dir_vidmem {
+            vas.page_dir_phys.unwrap_or(0)
+        } else {
+            0
+        };
+        Some((gpu_id, vas.hw_pde3, committed, vas.engine_owned_root))
+    }
+
+    /// Collects `(gpu_id, hw_pde3, committed_vidmem_root, engine_owned_root)` for all VA spaces
+    /// owned by `device`, prior to cascade removal.
+    pub fn collect_device_vas_roots(&self, device: u64, out: &mut [(u32, u64, u64, u64)]) -> usize {
+        let Some((gpu_id, _)) = self.device_hw_ids(device) else {
+            return 0;
+        };
+        let mut n = 0usize;
+        for vas in self.address_spaces.iter().flatten() {
+            if vas.device_handle == device && n < out.len() {
+                let committed = if vas.page_dir_vidmem {
+                    vas.page_dir_phys.unwrap_or(0)
+                } else {
+                    0
+                };
+                out[n] = (gpu_id, vas.hw_pde3, committed, vas.engine_owned_root);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Collects `(gpu_id, hw_pde3, committed_vidmem_root, engine_owned_root)` for all VA spaces
+    /// across all devices in `session`, prior to cascade removal.
+    pub fn collect_session_vas_roots(
+        &self,
+        session: u64,
+        out: &mut [(u32, u64, u64, u64)],
+    ) -> usize {
+        let mut n = 0usize;
+        for d in self.devices.iter().flatten() {
+            if d.session_handle == session && n < out.len() {
+                n += self.collect_device_vas_roots(d.handle, &mut out[n..]);
+            }
+        }
+        n
     }
 
     /// Returns `(gpu_id, bar0_vaddr, hw_pde3, hw_pde0)` for a UVM VA space.

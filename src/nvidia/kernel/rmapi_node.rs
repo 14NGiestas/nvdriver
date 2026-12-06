@@ -1661,6 +1661,25 @@ pub(crate) unsafe fn channel_gpu_id(client: u32, handle: u32) -> Result<u32, nv_
     }
 }
 
+/// Resolves the active RM page directory for the channel's shared address space (`space_id`),
+/// so aliased UVM handles always observe the latest committed directory.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_vaspace_page_dir(
+    client: u32,
+    handle: u32,
+) -> Result<Option<nv_rs_core::rmapi::channel::PageDir>, nv_rs_abi::NvStatus> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        }
+        let Some(info) = (&*ptr).classes.channels.channel_info(client, handle) else {
+            return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
+        };
+        Ok((&*ptr).classes.page_directory(client, info.space))
+    }
+}
+
 /// Marks a channel context-bound (`bIsContextBound`) and promotes its virtual context
 /// buffers (`0x210`/`0x214` in the instance block) when the GPU's `LiveEngine` is active.
 /// Returns `(status, gpu_id)`.
@@ -2237,6 +2256,17 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) use crate::rmapi_engine::UvmMapOutcome;
+
+#[cfg(nv_rs_edu_guest)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UvmMapOutcome {
+    Ok,
+    FailedRolledBack,
+    FailedUnconfirmedRollback,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_create_vas(gpu_id: u32) -> Option<(u64, u64)> {
     unsafe {
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
@@ -2251,6 +2281,18 @@ pub(crate) unsafe fn uvm_hw_create_vas(_gpu_id: u32) -> Option<(u64, u64)> {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_destroy_vas(gpu_id: u32, engine_owned_root: u64) {
+    unsafe {
+        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            eng.uvm_destroy_vas(engine_owned_root);
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_destroy_vas(_gpu_id: u32, _engine_owned_root: u64) {}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_map_range(
     gpu_id: u32,
     pde3: u64,
@@ -2259,11 +2301,12 @@ pub(crate) unsafe fn uvm_hw_map_range(
     phys_base: u64,
     bytes: u64,
     is_video: bool,
-) -> Option<()> {
+) -> UvmMapOutcome {
     unsafe {
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(gpu_id)?
-            .uvm_map_range(pde3, pde0, va_base, phys_base, bytes, is_video)
+        let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
+            return UvmMapOutcome::FailedRolledBack;
+        };
+        eng.uvm_map_range(pde3, pde0, va_base, phys_base, bytes, is_video)
     }
 }
 
@@ -2276,8 +2319,8 @@ pub(crate) unsafe fn uvm_hw_map_range(
     _phys_base: u64,
     _bytes: u64,
     _is_video: bool,
-) -> Option<()> {
-    None
+) -> UvmMapOutcome {
+    UvmMapOutcome::Ok
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2482,18 +2525,19 @@ pub(crate) unsafe fn uvm_hw_forget_global_ctx_root(_gpu_id: u32, _pde3: u64) {}
 
 #[cfg(not(nv_rs_edu_guest))]
 #[must_use]
-pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(gpu_id: u32, pde3: u64) -> bool {
+pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(gpu_id: u32, pde3: u64) -> UvmMapOutcome {
     unsafe {
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(gpu_id)
-            .is_some_and(|eng| eng.uvm_map_global_ctx_in_pde3(pde3))
+        let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
+            return UvmMapOutcome::FailedRolledBack;
+        };
+        eng.uvm_map_global_ctx_in_pde3(pde3)
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
 #[must_use]
-pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(_gpu_id: u32, _pde3: u64) -> bool {
-    true
+pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(_gpu_id: u32, _pde3: u64) -> UvmMapOutcome {
+    UvmMapOutcome::Ok
 }
 
 #[cfg(not(nv_rs_edu_guest))]

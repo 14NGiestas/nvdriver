@@ -1983,7 +1983,11 @@ fn boot_gm107_gr_nonsecure(
     //    enable GRFIFO (`0x400500 = 0x10001`), load/boot FECS & GPCCS (`_nv033633rm`, NO
     //    `0x409614 = 0x70` after init!), then arm GR interrupts/HWW ESRs and `_nv033426rm`
     //    (`0x400054 = 0x2c35_0f63`).
-    let pmc_post_fifo = guard.read(0x200)?;
+    //    Start cleanup scope here before taking PGRAPH out of reset or enabling GRFIFO so any
+    //    pre-start or post-start Falcon failure (e.g. GPCCS IMEM read error after FECS upload)
+    //    halts both Falcons, disables GRFIFO, and holds PGRAPH in reset.
+    let boot_res: Result<u64, i32> = (|| {
+        let pmc_post_fifo = guard.read(0x200)?;
     guard.write(0x200, pmc_post_fifo & !(1u32 << 12))?;
     let _ = guard.read(0x200);
     unsafe { nv_rs_os_busy_us(20) };
@@ -2107,8 +2111,7 @@ fn boot_gm107_gr_nonsecure(
     guard.write(0x41_a104, 0)?;
     guard.write(0x40_910c, 0)?;
     guard.write(0x41_a10c, 0)?;
-    guard.write(0x41_a100, 2)?;
-    let post_boot: Result<u64, i32> = (|| {
+        guard.write(0x41_a100, 2)?;
         guard.write(0x40_9100, 2)?;
 
         // Wait for FECS boot handshake (`_nv027644rm`: poll `0x409800 == 1`).
@@ -2225,25 +2228,30 @@ fn boot_gm107_gr_nonsecure(
         guard.write(0x40_0054, 0x2c35_0f63)?;
         Ok(main_ctx_size)
     })();
-    match post_boot {
+    match boot_res {
         Ok(main_ctx_size) => Ok((main_ctx_size, alloc)),
         Err(err) => {
-            // Halt FECS & GPCCS and hold PGRAPH in reset (`NV_PMC_ENABLE` bit 12 = 0) before
-            // returning so neither Falcon remains active across teardown or a later open.
-            let _ = guard.write(0x40_9614, 0x70);
-            if let Ok(ctl) = guard.read(0x40_0500) {
-                if ctl != u32::MAX && (ctl & 0xfff0_0000) != 0xbad0_0000 {
-                    let _ = guard.write(0x40_0500, ctl & !0x0001_0001);
-                }
-            }
-            if let Ok(pmc_cur) = guard.read(0x200) {
-                if pmc_cur != u32::MAX && (pmc_cur & 0xfff0_0000) != 0xbad0_0000 {
-                    let _ = guard.write(0x200, pmc_cur & !(1u32 << 12));
-                    let _ = guard.read(0x200);
-                    unsafe { nv_rs_os_busy_us(20) };
-                }
-            }
+            halt_gm107_gr_engines(guard);
             Err(err)
+        }
+    }
+}
+
+/// Halts GM107 FECS/GPCCS, disables GRFIFO, and holds PGRAPH in reset (`NV_PMC_ENABLE` bit 12 = 0)
+/// on any failure path after PGRAPH programming/boot begins so neither Falcon stays running.
+#[inline(never)]
+fn halt_gm107_gr_engines(guard: &mut LockedGpuRegisters) {
+    let _ = guard.write(0x40_9614, 0x70);
+    if let Ok(ctl) = guard.read(0x40_0500) {
+        if ctl != u32::MAX && (ctl & 0xfff0_0000) != 0xbad0_0000 {
+            let _ = guard.write(0x40_0500, ctl & !0x0001_0001);
+        }
+    }
+    if let Ok(pmc_cur) = guard.read(0x200) {
+        if pmc_cur != u32::MAX && (pmc_cur & 0xfff0_0000) != 0xbad0_0000 {
+            let _ = guard.write(0x200, pmc_cur & !(1u32 << 12));
+            let _ = guard.read(0x200);
+            unsafe { nv_rs_os_busy_us(20) };
         }
     }
 }
@@ -3056,14 +3064,21 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 let golden = gm107_netlist
                     .as_ref()
                     .and_then(|alloc| alloc.golden_regions());
-                crate::rmapi_node::activate_legacy_runtime(
+                if let Err(err) = crate::rmapi_node::activate_legacy_runtime(
                     pci,
                     profile,
                     main_ctx_size,
                     vram_bytes,
                     probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
                     golden.as_ref(),
-                )?;
+                ) {
+                    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
+                        if let Ok(mut g) = lease.lock_register_io() {
+                            halt_gm107_gr_engines(&mut g);
+                        }
+                    }
+                    return Err(err);
+                }
             }
             drop(gm107_netlist);
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);

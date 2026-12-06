@@ -42,6 +42,8 @@ DEFAULT_OBJECT = next(
 )
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 MAGIC = b"NVRSFW01"
+GM107_NETLIST_DESCRIPTOR = 0x1147E08
+GM107_NETLIST_MAX_BYTES = 0x14000
 # Tagged bundles selected for GV100 by the recovered ACR and SEC2 getters.
 BUNDLES = (0x11430c8, 0x1141ea0, 0x1141350, 0x1141058, 0x1140830, 0x11407a0, 0x11401d8)
 # Descriptors selected directly: netlist, LSF signatures and metadata for FECS
@@ -217,6 +219,10 @@ def pack_has_descriptor(path: Path, target_descriptor: int) -> bool:
         if (flags & 1) == 0 and decoded_size != stored_bytes:
             return False
         if desc == target_descriptor:
+            if target_descriptor == GM107_NETLIST_DESCRIPTOR and not (
+                0 < decoded_size <= GM107_NETLIST_MAX_BYTES
+            ):
+                return False
             expected_sha = data[base + 32:base + 64]
             if hashlib.sha256(data[offset:offset + stored_bytes]).digest() != expected_sha:
                 return False

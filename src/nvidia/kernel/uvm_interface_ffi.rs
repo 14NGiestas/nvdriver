@@ -193,10 +193,36 @@ unsafe fn teardown_p2p_devices(iface: &UvmInterfaceRegistry, dev1: u64, dev2: u6
     }
 }
 
+/// Forgets cached global-context roots and reclaims engine-owned Maxwell roots after
+/// a VA space, device, or session teardown completes.
+#[inline(never)]
+unsafe fn cleanup_vas_roots(roots: &[(u32, u64, u64, u64)]) {
+    unsafe {
+        for &(gpu_id, hw_pde3, committed_root, engine_owned_root) in roots {
+            if gpu_id == 0 {
+                continue;
+            }
+            if hw_pde3 != 0 {
+                crate::rmapi_node::uvm_hw_forget_global_ctx_root(gpu_id, hw_pde3);
+            }
+            if committed_root != 0 && committed_root != hw_pde3 {
+                crate::rmapi_node::uvm_hw_forget_global_ctx_root(gpu_id, committed_root);
+            }
+            if engine_owned_root != 0 {
+                if engine_owned_root != hw_pde3 && engine_owned_root != committed_root {
+                    crate::rmapi_node::uvm_hw_forget_global_ctx_root(gpu_id, engine_owned_root);
+                }
+                crate::rmapi_node::uvm_hw_destroy_vas(gpu_id, engine_owned_root);
+            }
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
     unsafe {
+        static mut SESSION_VAS_ROOTS: [(u32, u64, u64, u64); 64] = [(0, 0, 0, 0); 64];
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         while let Some(ch) = iface.next_channel_in_session(session) {
@@ -208,7 +234,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
         while let Some((dev1, dev2)) = iface.take_p2p_object_for_session(session) {
             teardown_p2p_devices(iface, dev1, dev2);
         }
-        iface.session_destroy(session).0
+        let scratch = &mut *ptr::addr_of_mut!(SESSION_VAS_ROOTS);
+        let n = iface.collect_session_vas_roots(session, scratch);
+        let st = iface.session_destroy(session);
+        if st == NvStatus::OK {
+            cleanup_vas_roots(&scratch[..n]);
+        }
+        st.0
     }
 }
 
@@ -238,6 +270,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_create(
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) {
     unsafe {
+        static mut DEVICE_VAS_ROOTS: [(u32, u64, u64, u64); 64] = [(0, 0, 0, 0); 64];
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         while let Some(ch) = iface.next_channel_in_device(device) {
@@ -248,7 +281,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) {
         while let Some((dev1, dev2)) = iface.take_p2p_object_for_device(device) {
             teardown_p2p_devices(iface, dev1, dev2);
         }
+        let scratch = &mut *ptr::addr_of_mut!(DEVICE_VAS_ROOTS);
+        let n = iface.collect_device_vas_roots(device, scratch);
         iface.device_destroy(device);
+        cleanup_vas_roots(&scratch[..n]);
     }
 }
 
@@ -518,8 +554,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_destroy(va_space: u64) ->
     unsafe {
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
-        let prev_hw = iface.vas_hw_info(va_space);
-        let prev_dir = iface.vas_page_dir_info(va_space);
+        let roots = iface.vas_roots_for_cleanup(va_space);
         while let Some(ch) = iface.next_channel_in_va_space(va_space) {
             let st = destroy_channel_hw(iface, ch);
             if st != NvStatus::OK.0 {
@@ -528,15 +563,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_destroy(va_space: u64) ->
         }
         let st = iface.address_space_destroy(va_space);
         if st == NvStatus::OK {
-            if let Some((gpu_id, _, hw_pde3, _)) = prev_hw {
-                if gpu_id != 0 {
-                    if hw_pde3 != 0 {
-                        crate::rmapi_node::uvm_hw_forget_global_ctx_root(gpu_id, hw_pde3);
-                    }
-                    if let Some((Some(root), _, true)) = prev_dir {
-                        crate::rmapi_node::uvm_hw_forget_global_ctx_root(gpu_id, root);
-                    }
-                }
+            if let Some(entry) = roots {
+                cleanup_vas_roots(&[entry]);
             }
         }
         st.0
@@ -560,31 +588,47 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
         }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
+        let valid_st = iface.validate_set_page_directory(va_space, phys_address, num_entries);
+        if valid_st != NvStatus::OK {
+            return valid_st.0;
+        }
         let prev_hw = iface.vas_hw_info(va_space);
         let prev_dir = iface.vas_page_dir_info(va_space);
         let user_vas = iface.vas_user_handles(va_space);
+        if let Some((user_client, user_va_space)) = user_vas {
+            // Update RM first so the UVM registry and `hw_pde3` only commit when RM accepts
+            // the new page directory (never diverging if GSP-RM or RM rejects it).
+            let rm_st = crate::rmapi_node::set_vaspace_page_directory_full(
+                user_client,
+                user_va_space,
+                Some(phys_address),
+                num_entries,
+                !vidmem_aperture,
+            );
+            if rm_st != NvStatus::OK {
+                return rm_st.0;
+            }
+        }
         match iface.set_page_directory(va_space, phys_address, num_entries, vidmem_aperture, pasid)
         {
             Ok(addr) => {
-                if let Some((gpu_id, _, _, _)) = prev_hw {
+                if let Some((gpu_id, _, prev_pde3, _)) = prev_hw {
                     if gpu_id != 0 {
                         if let Some((Some(prev_root), _, true)) = prev_dir {
                             if !vidmem_aperture || prev_root != phys_address {
                                 crate::rmapi_node::uvm_hw_forget_global_ctx_root(gpu_id, prev_root);
                             }
                         }
+                        if prev_pde3 != 0 && (!vidmem_aperture || prev_pde3 != phys_address) {
+                            crate::rmapi_node::uvm_hw_forget_global_ctx_root(gpu_id, prev_pde3);
+                        }
                     }
                 }
-                if let Some((user_client, user_va_space)) = user_vas {
-                    let _ = crate::rmapi_node::set_vaspace_page_directory_full(
-                        user_client,
-                        user_va_space,
-                        Some(phys_address),
-                        num_entries,
-                        !vidmem_aperture,
-                    );
+                if user_vas.is_some() {
                     if vidmem_aperture {
                         iface.set_vas_hw_pde3(va_space, phys_address);
+                    } else {
+                        iface.set_vas_hw_pde3(va_space, 0);
                     }
                     #[cfg(not(nv_rs_edu_guest))]
                     if let Some((gpu_id, _, _, _)) = prev_hw {
@@ -605,6 +649,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                         );
                         if vidmem_aperture {
                             iface.set_vas_hw_pde3(va_space, phys_address);
+                        } else {
+                            iface.set_vas_hw_pde3(va_space, 0);
                         }
                     }
                 }
@@ -625,20 +671,31 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
         let prev_hw = iface.vas_hw_info(va_space);
         let prev_dir = iface.vas_page_dir_info(va_space);
         if let Some((user_client, user_va_space)) = iface.vas_user_handles(va_space) {
-            let _ = crate::rmapi_node::set_vaspace_page_directory_full(
+            let rm_st = crate::rmapi_node::set_vaspace_page_directory_full(
                 user_client,
                 user_va_space,
                 None,
                 0,
                 false,
             );
+            if rm_st != NvStatus::OK {
+                return rm_st.0;
+            }
         }
         let st = iface.unset_page_directory(va_space);
         if st == NvStatus::OK {
-            if let Some((gpu_id, _, _, _)) = prev_hw {
+            // Clear `hw_pde3` so a later bind cannot write global-context mappings into the
+            // detached (and potentially freed) caller page directory.
+            iface.set_vas_hw_pde3(va_space, 0);
+            if let Some((gpu_id, _, prev_pde3, _)) = prev_hw {
                 if gpu_id != 0 {
+                    if prev_pde3 != 0 {
+                        crate::rmapi_node::uvm_hw_forget_global_ctx_root(gpu_id, prev_pde3);
+                    }
                     if let Some((Some(prev_root), _, true)) = prev_dir {
-                        crate::rmapi_node::uvm_hw_forget_global_ctx_root(gpu_id, prev_root);
+                        if prev_root != prev_pde3 {
+                            crate::rmapi_node::uvm_hw_forget_global_ctx_root(gpu_id, prev_root);
+                        }
                     }
                 }
             }
@@ -774,7 +831,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                 iface.alloc_internal_gpu_va(gpfifo_bytes, 0x1000),
                                 iface.channel_hw_chid(h),
                             ) {
-                                let _ = crate::rmapi_node::uvm_hw_map_range(
+                                match crate::rmapi_node::uvm_hw_map_range(
                                     gpu_id,
                                     pde3,
                                     pde0,
@@ -782,7 +839,17 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                     gpfifo_phys,
                                     gpfifo_bytes,
                                     false,
-                                );
+                                ) {
+                                    crate::rmapi_node::UvmMapOutcome::Ok => {}
+                                    crate::rmapi_node::UvmMapOutcome::FailedRolledBack => {
+                                        iface.channel_destroy(h);
+                                        return nv_rs_core::rmapi::status::NO_MEMORY.0;
+                                    }
+                                    crate::rmapi_node::UvmMapOutcome::FailedUnconfirmedRollback => {
+                                        iface.channel_destroy(h);
+                                        return 0x65;
+                                    }
+                                }
                                 if let Some(inst_phys) = crate::rmapi_node::uvm_hw_bind_ce_channel(
                                     gpu_id,
                                     u32::from(hw_chid),
@@ -1285,23 +1352,37 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
                 if let Ok(gpu_id) = crate::rmapi_node::channel_gpu_id(user_client, user_channel) {
                     if gpu_id != 0 && crate::rmapi_node::uvm_hw_has_global_ctx_buffers(gpu_id) {
                         let hw_pde3 = iface.vas_hw_info(va_space).map_or(0, |(_, _, p, _)| p);
-                        let (committed_phys, committed_vidmem) = iface
-                            .vas_page_dir_info(va_space)
-                            .map_or((None, true), |(phys, _, vid)| (phys, vid));
-                        if let Some(root) = committed_phys {
-                            if !committed_vidmem {
+                        let is_external = iface.vas_user_handles(va_space).is_some();
+                        // Resolve the committed page directory from RM's shared VA space
+                        // (`space_id`) so aliased UVM handles always target the channel's actual
+                        // root rather than a stale per-handle registry copy.
+                        let rm_dir = match crate::rmapi_node::channel_vaspace_page_dir(
+                            user_client,
+                            user_channel,
+                        ) {
+                            Ok(dir) => dir,
+                            Err(st) => return st.0,
+                        };
+                        let target_root = if let Some(dir) = rm_dir {
+                            if dir.sysmem {
                                 // VRAM-only PRAMIN global-buffer mapper cannot write a sysmem root.
                                 return nv_rs_core::rmapi::status::NOT_SUPPORTED.0;
                             }
-                            if !crate::rmapi_node::uvm_hw_map_global_ctx_in_pde3(gpu_id, root) {
-                                return nv_rs_core::rmapi::status::NO_MEMORY.0;
-                            }
-                        } else if hw_pde3 != 0 {
-                            if !crate::rmapi_node::uvm_hw_map_global_ctx_in_pde3(gpu_id, hw_pde3) {
-                                return nv_rs_core::rmapi::status::NO_MEMORY.0;
-                            }
+                            dir.address
+                        } else if !is_external && hw_pde3 != 0 {
+                            hw_pde3
                         } else {
                             return nv_rs_core::rmapi::status::INVALID_STATE.0;
+                        };
+                        match crate::rmapi_node::uvm_hw_map_global_ctx_in_pde3(gpu_id, target_root)
+                        {
+                            crate::rmapi_node::UvmMapOutcome::Ok => {}
+                            crate::rmapi_node::UvmMapOutcome::FailedRolledBack => {
+                                return nv_rs_core::rmapi::status::NO_MEMORY.0;
+                            }
+                            crate::rmapi_node::UvmMapOutcome::FailedUnconfirmedRollback => {
+                                return 0x65;
+                            }
                         }
                     }
                 }
