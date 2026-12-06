@@ -851,14 +851,24 @@ pub(crate) fn gp104_runtime_vram(
     vbios_devinit::gp104_posted_vram_bytes(guard).map(Some).ok_or(-5)
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn gm108_readiness_ok(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
+    let fb = guard.read(0x0010_f20c)?;
+    let devinit = guard.read(0x0002_240c)?;
+    if devinit == u32::MAX || (devinit >> 20) == 0xbad {
+        return Err(-5);
+    }
+    let devinit_done = (devinit & 0x2) != 0;
+    let fb_valid = (fb >> 20) != 0xbad && fb != u32::MAX && fb != 0;
+    Ok(devinit_done && fb_valid)
+}
+
 /// Read ACPI `_ROM` and run `GM108` `BIT 'I'` cold-boot devinit when needed.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
     const MAX_POST_DELAY_US: u32 = 5_000_000;
-    let fb_before = guard.read(0x0010_f20c)?;
-    let devinit_done = (guard.read(0x0002_240c)? & 0x2) != 0;
-    if devinit_done && (fb_before >> 20) != 0xbad && fb_before != u32::MAX && fb_before != 0 {
+    if gm108_readiness_ok(guard)? {
         return Ok(true);
     }
 
@@ -913,13 +923,17 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
             if us == 0 {
                 return Ok(());
             }
-            let next = self.total_delay_us.saturating_add(us);
-            if next > MAX_POST_DELAY_US {
-                return Err(-110);
-            }
-            self.total_delay_us = next;
+            self.check_delay_us(us)?;
+            self.total_delay_us = self.total_delay_us.saturating_add(us);
             unsafe { nv_rs_os_sleep_us(us) };
             Ok(())
+        }
+        fn check_delay_us(&self, us: u32) -> Result<(), i32> {
+            if self.total_delay_us.saturating_add(us) > MAX_POST_DELAY_US {
+                Err(-110)
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -958,5 +972,8 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
             guard.read(0x0010_f20c).unwrap_or(0xdead_beef),
         );
     }
-    Ok(res.is_ok())
+    if res.is_err() {
+        return Ok(false);
+    }
+    gm108_readiness_ok(guard)
 }

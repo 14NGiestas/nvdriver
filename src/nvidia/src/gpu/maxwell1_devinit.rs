@@ -9,6 +9,9 @@ pub trait Io {
     fn read32(&mut self, reg: u32) -> Result<u32, i32>;
     fn write32(&mut self, reg: u32, val: u32) -> Result<(), i32>;
     fn delay_us(&mut self, us: u32) -> Result<(), i32>;
+    fn check_delay_us(&self, _us: u32) -> Result<(), i32> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,9 +118,9 @@ pub fn init_script_ptr(rom: &[u8], tables: &InitTables, index: usize) -> Result<
     rd16(rom, off).ok_or(ExecError::Truncated(off as u16))
 }
 
-pub fn ramcfg_index(rom: &[u8], strap: u8) -> u8 {
+pub fn ramcfg_index(rom: &[u8], strap: u8) -> Result<u8, ExecError> {
     let Some(bit_m) = find_bit_entry(rom, b'M') else {
-        return strap;
+        return Ok(strap);
     };
     let off = usize::from(bit_m.offset);
     let mut xlat = 0u16;
@@ -136,10 +139,11 @@ pub fn ramcfg_index(rom: &[u8], strap: u8) -> u8 {
             if tbl_type == 0x00 && len >= 2 {
                 for idx in 0..cnt {
                     let e = base + hdr + idx * len;
-                    let b0 = rd8(rom, e).unwrap_or(0);
+                    let b0 = rd8(rom, e).ok_or(ExecError::Truncated(e as u16))?;
                     let e_strap = (b0 & 0xf0) >> 4;
                     if e_strap == strap {
-                        return rd8(rom, e + 1).unwrap_or(0) & 0x0f;
+                        let b1 = rd8(rom, e + 1).ok_or(ExecError::Truncated((e + 1) as u16))?;
+                        return Ok(b1 & 0x0f);
                     }
                 }
             }
@@ -147,9 +151,10 @@ pub fn ramcfg_index(rom: &[u8], strap: u8) -> u8 {
         xlat = rd16(rom, off + 1).unwrap_or(0);
     }
     if xlat != 0 {
-        rd8(rom, usize::from(xlat) + usize::from(strap)).unwrap_or(strap)
+        let idx_off = usize::from(xlat) + usize::from(strap);
+        rd8(rom, idx_off).ok_or(ExecError::Truncated(idx_off as u16))
     } else {
-        strap
+        Ok(strap)
     }
 }
 
@@ -268,20 +273,16 @@ impl<'a, I: Io> ExecCtx<'a, I> {
             return Ok(false);
         }
         let base = tbl + usize::from(cond) * 12;
-        let (Some(reg), Some(msk), Some(val)) = (
-            rd32(self.rom, base),
-            rd32(self.rom, base + 4),
-            rd32(self.rom, base + 8),
-        ) else {
-            return Ok(false);
-        };
+        let reg = rd32(self.rom, base).ok_or(ExecError::Truncated(base as u16))?;
+        let msk = rd32(self.rom, base + 4).ok_or(ExecError::Truncated((base + 4) as u16))?;
+        let val = rd32(self.rom, base + 8).ok_or(ExecError::Truncated((base + 8) as u16))?;
         Ok((self.rd32_reg(reg)? & msk) == val)
     }
 
     fn ram_restrict(&mut self) -> Result<u8, ExecError> {
         if self.ramcfg == 0 {
             let strap = ((self.io.read32(0x0010_1000).map_err(ExecError::Io)? & 0x3c) >> 2) as u8;
-            let idx = ramcfg_index(self.rom, strap);
+            let idx = ramcfg_index(self.rom, strap)?;
             self.ramcfg = 0x8000_0000 | u32::from(idx);
         }
         Ok((self.ramcfg & 0x7fff_ffff) as u8)
@@ -303,18 +304,18 @@ impl<'a, I: Io> ExecCtx<'a, I> {
         }
     }
 
-    fn xlat_lookup(&self, index: u8, offset: u8) -> u8 {
+    fn xlat_lookup(&self, index: u8, offset: u8) -> Result<u8, ExecError> {
         let tbl = usize::from(self.tables.xlat_table);
         if tbl == 0 {
-            return 0;
+            return Ok(0);
         }
-        let Some(data) = rd16(self.rom, tbl + usize::from(index) * 2) else {
-            return 0;
-        };
+        let entry_off = tbl + usize::from(index) * 2;
+        let data = rd16(self.rom, entry_off).ok_or(ExecError::Truncated(entry_off as u16))?;
         if data == 0 {
-            return 0;
+            return Ok(0);
         }
-        rd8(self.rom, usize::from(data) + usize::from(offset)).unwrap_or(0)
+        let val_off = usize::from(data) + usize::from(offset);
+        rd8(self.rom, val_off).ok_or(ExecError::Truncated(val_off as u16))
     }
 
     fn exec_script(&mut self, start: u16, depth: u8) -> Result<(), ExecError> {
@@ -445,6 +446,7 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let data1 = rd32(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     let data2 = rd32(self.rom, off + 9).ok_or(ExecError::Truncated(off as u16))?;
                     off += 13;
+                    self.io.check_delay_us(10).map_err(ExecError::Io)?;
                     self.force_exec(true);
                     let savepci19 = match self.mask_reg(0x0000_184c, 0x0000_0f00, 0) {
                         Ok(val) => val,
@@ -557,18 +559,23 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let num = rd8(self.rom, off + 6).ok_or(ExecError::Truncated(off as u16))?;
                     off += 7;
                     let count = ramcfg_count(self.rom);
-                    let index = self.ram_restrict()?;
-                    if self.is_exec() && index >= count {
-                        return Err(ExecError::InvalidOperand {
-                            opcode: op,
-                            offset: op_off,
-                        });
-                    }
+                    let index = if self.is_exec() {
+                        let idx = self.ram_restrict()?;
+                        if idx >= count {
+                            return Err(ExecError::InvalidOperand {
+                                opcode: op,
+                                offset: op_off,
+                            });
+                        }
+                        Some(idx)
+                    } else {
+                        None
+                    };
                     for _ in 0..num {
                         for j in 0..count {
                             let data = rd32(self.rom, off).ok_or(ExecError::Truncated(off as u16))?;
                             off += 4;
-                            if j == index {
+                            if index == Some(j) {
                                 self.wr32_reg(addr, data)?;
                             }
                         }
@@ -607,7 +614,8 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let raw = self.rd32_reg(saddr)?;
                     let idx_off =
                         (Self::shift_val(raw, sshift, op, op_off)? & u32::from(smask)) as u8;
-                    let data = u32::from(self.xlat_lookup(index, idx_off))
+                    let xlat_val = self.xlat_lookup(index, idx_off)?;
+                    let data = u32::from(xlat_val)
                         .checked_shl(u32::from(shift))
                         .unwrap_or(0);
                     self.mask_reg(daddr, !dmask, data)?;
@@ -817,8 +825,9 @@ mod tests {
         rom[0x88] = 0x02;
 
         assert_eq!(ramcfg_count(&rom), 8);
-        assert_eq!(ramcfg_index(&rom, 5), 2);
-        assert_eq!(ramcfg_index(&rom, 3), 1);
+        assert_eq!(ramcfg_index(&rom, 5), Ok(2));
+        assert_eq!(ramcfg_index(&rom, 3), Ok(1));
+        assert_eq!(ramcfg_index(&rom[..0x88], 5), Err(ExecError::Truncated(0x88)));
     }
 
     fn make_bit_i_rom(script_off: u16) -> [u8; 256] {
@@ -1003,5 +1012,85 @@ mod tests {
         assert_eq!(io.writes[1], (0x0010_0000, 1));
         assert_eq!(io.writes[2], (0x0000_184c, 0x1234_0500));
         assert_eq!(io.writes[3], (0x0000_1850, 0));
+    }
+
+    #[test]
+    fn truncated_condition_and_xlat_return_error() {
+        let mut rom = make_bit_i_rom(0x90);
+        // Set condition_table at BIT 'I' + 0x06 -> 0xfe (only 2 bytes left in 256-byte rom)
+        rom[0x60 + 0x06..0x60 + 0x08].copy_from_slice(&0x00feu16.to_le_bytes());
+        rom[0x90] = 0x75; // INIT_CONDITION 0
+        rom[0x91] = 0;
+        rom[0x92] = 0x71;
+        let mut io = MockIo {
+            writes: [(0, 0); 8],
+            nwrites: 0,
+            strap: 0,
+        };
+        assert_eq!(exec_post(&rom, &mut io), Err(ExecError::Truncated(0x00fe)));
+
+        // Now test truncated xlat_lookup before write
+        let mut rom2 = make_bit_i_rom(0x90);
+        rom2[0x60 + 0x10..0x60 + 0x12].copy_from_slice(&0x00ffu16.to_le_bytes()); // xlat_table at 0xff (1 byte left)
+        rom2[0x90] = 0x96; // INIT_XLAT
+        rom2[0x91..0x95].copy_from_slice(&0x0010_1000u32.to_le_bytes());
+        rom2[0x95] = 0;
+        rom2[0x96] = 0x0f;
+        rom2[0x97] = 0;
+        rom2[0x98..0x9c].copy_from_slice(&0x0010_0004u32.to_le_bytes());
+        rom2[0x9c..0xa0].copy_from_slice(&0xffff_00ffu32.to_le_bytes());
+        rom2[0xa0] = 8;
+        rom2[0xa1] = 0x71;
+        assert_eq!(exec_post(&rom2, &mut io), Err(ExecError::Truncated(0x00ff)));
+        assert_eq!(io.nwrites, 0);
+    }
+
+    #[test]
+    fn reset_checks_delay_budget_before_writing_and_disabled_ram_restrict_skips_strap() {
+        struct BudgetIo {
+            writes: usize,
+            reads: usize,
+        }
+        impl Io for BudgetIo {
+            fn read32(&mut self, _reg: u32) -> Result<u32, i32> {
+                self.reads += 1;
+                Err(-5)
+            }
+            fn write32(&mut self, _reg: u32, _val: u32) -> Result<(), i32> {
+                self.writes += 1;
+                Ok(())
+            }
+            fn delay_us(&mut self, _us: u32) -> Result<(), i32> {
+                Ok(())
+            }
+            fn check_delay_us(&self, _us: u32) -> Result<(), i32> {
+                Err(-110)
+            }
+        }
+
+        let mut rom = make_bit_i_rom(0x90);
+        rom[0x90] = 0x65; // INIT_RESET
+        rom[0x91..0x95].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        rom[0x9d] = 0x71;
+        let mut io = BudgetIo { writes: 0, reads: 0 };
+        assert_eq!(exec_post(&rom, &mut io), Err(ExecError::Io(-110)));
+        assert_eq!(io.writes, 0);
+        assert_eq!(io.reads, 0);
+
+        // Disabled INIT_RAM_RESTRICT_ZM_REG_GROUP must not read strap
+        let mut rom2 = make_bit_i_rom(0x90);
+        rom2[0x90] = 0x73; // INIT_STRAP_CONDITION (disabled when strap=0)
+        // Wait: INIT_STRAP_CONDITION reads 0x101000 when is_exec() is true! Use INIT_CONDITION on cond_table=0 instead:
+        rom2[0x90] = 0x75; // INIT_CONDITION 0 (table=0 -> false, no MMIO read)
+        rom2[0x91] = 0;
+        rom2[0x92] = 0x8f; // INIT_RAM_RESTRICT_ZM_REG_GROUP (count=0, num=1)
+        rom2[0x93..0x97].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        rom2[0x97] = 4;
+        rom2[0x98] = 1;
+        rom2[0x99] = 0x72; // INIT_RESUME
+        rom2[0x9a] = 0x71; // INIT_DONE
+        let mut io2 = BudgetIo { writes: 0, reads: 0 };
+        assert!(exec_post(&rom2, &mut io2).is_ok());
+        assert_eq!(io2.reads, 0);
     }
 }

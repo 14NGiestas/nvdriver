@@ -2295,15 +2295,17 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
     };
-    let mut gm108_post_ok = true;
     #[cfg(nv_rs_edu_guest)]
     let posted_vram = None;
     #[cfg(not(nv_rs_edu_guest))]
     let posted_vram = if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
         crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?
     } else {
-        if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm108 {
-            gm108_post_ok = crate::devinit_bringup::gm108_probe_bit_i(&mut guard)?;
+        if runtime
+            && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm108
+            && !crate::devinit_bringup::gm108_probe_bit_i(&mut guard)?
+        {
+            return Err(-5);
         }
         None
     };
@@ -2484,7 +2486,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 profile,
                 main_ctx_size,
                 vram_bytes,
-                gm108_post_ok && probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
+                probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
