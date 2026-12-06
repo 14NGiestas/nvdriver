@@ -5818,7 +5818,7 @@ fn reserve_secondary_roots_succeeds_on_fresh_displaced_table_and_handles_oom() {
     assert!(table.has_channel_using_root(GPU, 0x00a0_0000));
 
     // Marking the pre-reserved displaced root reuses the vacant slot cleanly.
-    table.mark_displaced_global_root(GPU, 0x00a0_0000, false);
+    assert!(table.mark_displaced_global_root(GPU, 0x00a0_0000, false));
 
     // Scratch capacity exhaustion rolls back partial reservations cleanly.
     let mut tiny = [0u64; 1];
@@ -5850,7 +5850,7 @@ fn external_uvm_channel_initial_root_survives_sibling_eviction_until_retired() {
     assert!(table.has_channel_using_root(GPU, root_r));
 
     // Parent VA space is destroyed while channel A failed teardown: root R is deferred.
-    table.mark_displaced_global_root(GPU, root_r, true);
+    assert!(table.mark_displaced_global_root(GPU, root_r, true));
 
     // An unrelated channel B on the same GPU retires and triggers `evict_retired_displaced_roots`.
     // Root R must NOT be forgotten or reclaimed while channel A's record remains live.
@@ -5881,7 +5881,7 @@ fn replace_external_channel_roots_retires_superseded_root_after_unset_and_keeps_
     table.commit_external_channel_root(s1, GPU, inst_live, root_r2);
     let s2 = table.reserve_external_channel_root(GPU, root_r2).unwrap();
     table.commit_external_channel_root(s2, GPU, inst_failed, root_r2);
-    table.mark_displaced_global_root(GPU, root_r2, false);
+    assert!(table.mark_displaced_global_root(GPU, root_r2, false));
 
     // Record an unconfirmed rollback root on inst_live and mark it displaced.
     let mut scratch = [0u64; 2];
@@ -5895,7 +5895,7 @@ fn replace_external_channel_roots_retires_superseded_root_after_unset_and_keeps_
         Some(1)
     );
     table.mark_secondary_roots_unconfirmed(GPU, &[inst_live], root_unconfirmed);
-    table.mark_displaced_global_root(GPU, root_unconfirmed, false);
+    assert!(table.mark_displaced_global_root(GPU, root_unconfirmed, false));
 
     // SET(R3) following UNSET rewrites only `inst_live` (skipping `inst_failed`).
     assert_eq!(

@@ -141,20 +141,23 @@ impl LegacyGrTopology {
         }
     }
 
-    /// Uses live probed counts when valid (all counts positive and active counts within
-    /// architectural maxima), falling back to [`Self::for_chip`] otherwise.
+    /// Uses live probed counts when valid (all counts positive and active/maximum counts within
+    /// per-chip architectural maxima), falling back to [`Self::for_chip`] otherwise.
     pub const fn resolve(id: LegacyChipId, probed: Option<Self>) -> Self {
+        let chip_max = Self::for_chip(id);
         match probed {
             Some(t)
                 if t.gpc_count > 0
                     && t.max_gpc_count >= t.gpc_count
+                    && t.max_gpc_count <= chip_max.max_gpc_count
                     && t.tpc_count > 0
                     && t.max_tpc_per_gpc_count > 0
+                    && t.max_tpc_per_gpc_count <= chip_max.max_tpc_per_gpc_count
                     && t.tpc_count <= t.gpc_count.saturating_mul(t.max_tpc_per_gpc_count) =>
             {
                 t
             }
-            _ => Self::for_chip(id),
+            _ => chip_max,
         }
     }
 }
@@ -528,9 +531,13 @@ struct ChannelSlot {
     hw_chid: u16,
     hw_inst_phys: u64,
     hw_userd_phys: u64,
+    hw_gpfifo_va: u64,
+    hw_gpfifo_bytes: u64,
+    hw_gpfifo_pde3: u64,
+    hw_gpfifo_pde0: u64,
     /// Set when hardware channel teardown failed: excludes the channel from all
-    /// subsequent runlist submissions while retaining its `hw_inst_phys` until
-    /// teardown succeeds or GPU quiescence purges it.
+    /// subsequent runlist submissions while retaining its `hw_inst_phys` and GPFIFO VA
+    /// until teardown succeeds or GPU quiescence purges it.
     teardown_failed: bool,
 }
 
@@ -551,6 +558,7 @@ struct MemoryAllocSlot {
     is_vidmem: bool,
     phys_handle: u32,
     hw_mapped: bool,
+    free_pending: bool,
     hw_mapped_gpu_id: u32,
     hw_mapped_pde3: u64,
     hw_mapped_pde0: u64,
@@ -641,7 +649,7 @@ const GPFIFO_VA_BASE: u64 = 0x1_0000_0000;
 const GPFIFO_VA_LIMIT: u64 = 0x1_2000_0000;
 const ORDINARY_GPU_VA_BASE: u64 = 0x1_2000_0000;
 const ORDINARY_GPU_VA_LIMIT: u64 = 1u64 << 47;
-const MAX_PENDING_ENGINE_VAS_DESTROYS: usize = MAX_UVM_ADDRESS_SPACES * 2;
+pub const MAX_PENDING_ENGINE_VAS_DESTROYS: usize = MAX_UVM_ADDRESS_SPACES * 2;
 
 /// RM-side state backing all `nvUvmInterface*` exports.
 pub struct UvmInterfaceRegistry {
@@ -653,6 +661,8 @@ pub struct UvmInterfaceRegistry {
     p2p_objects: [Option<P2pObjectSlot>; MAX_UVM_P2P_OBJECTS],
     tsgs: [Option<TsgSlot>; MAX_UVM_TSGS],
     channels: [Option<ChannelSlot>; MAX_UVM_CHANNELS],
+    gpfifo_va_free: [Option<(u64, u64)>; MAX_UVM_CHANNELS],
+    unconfirmed_gpfifo_vas: [Option<(u32, u64, u64)>; MAX_UVM_CHANNELS],
     paging_channels: [Option<PagingChannelSlot>; MAX_UVM_PAGING_CHANNELS],
     allocs: [Option<MemoryAllocSlot>; MAX_UVM_ALLOCS],
     access_cntrs: [Option<AccessCntrSlot>; MAX_UVM_ACCESS_CNTRS],
@@ -690,6 +700,8 @@ impl UvmInterfaceRegistry {
             p2p_objects: [None; MAX_UVM_P2P_OBJECTS],
             tsgs: [None; MAX_UVM_TSGS],
             channels: [None; MAX_UVM_CHANNELS],
+            gpfifo_va_free: [None; MAX_UVM_CHANNELS],
+            unconfirmed_gpfifo_vas: [None; MAX_UVM_CHANNELS],
             paging_channels: [None; MAX_UVM_PAGING_CHANNELS],
             allocs: [None; MAX_UVM_ALLOCS],
             access_cntrs: [None; MAX_UVM_ACCESS_CNTRS],
@@ -1626,6 +1638,10 @@ impl UvmInterfaceRegistry {
                     hw_chid: 0,
                     hw_inst_phys: 0,
                     hw_userd_phys: 0,
+                    hw_gpfifo_va: 0,
+                    hw_gpfifo_bytes: 0,
+                    hw_gpfifo_pde3: 0,
+                    hw_gpfifo_pde0: 0,
                     teardown_failed: false,
                 });
                 return Ok(handle);
@@ -1635,11 +1651,27 @@ impl UvmInterfaceRegistry {
     }
 
     /// `nvUvmInterfaceChannelDestroy` (`nv_uvm_interface.c:611-617`).
+    /// Returns a channel's GPFIFO VA range to the reusable free-extent list ONLY when
+    /// `!teardown_failed`; channels whose hardware teardown was not confirmed keep their
+    /// GPFIFO VA reserved until GPU quiescence purges it.
     pub fn channel_destroy(&mut self, channel: u64) -> NvStatus {
-        for slot in self.channels.iter_mut() {
-            if slot.is_some_and(|c| c.handle == channel) {
-                *slot = None;
-                return NvStatus::OK;
+        for idx in 0..self.channels.len() {
+            if let Some(c) = self.channels[idx] {
+                if c.handle == channel {
+                    self.channels[idx] = None;
+                    if c.hw_gpfifo_va != 0 && c.hw_gpfifo_bytes != 0 {
+                        if !c.teardown_failed {
+                            let _ = self.free_internal_gpu_va(c.hw_gpfifo_va, c.hw_gpfifo_bytes);
+                        } else {
+                            self.retain_unconfirmed_gpfifo_va(
+                                c.hw_gpu_id,
+                                c.hw_gpfifo_va,
+                                c.hw_gpfifo_bytes,
+                            );
+                        }
+                    }
+                    return NvStatus::OK;
+                }
             }
         }
         NV_ERR_INVALID_OBJECT_HANDLE
@@ -1827,6 +1859,7 @@ impl UvmInterfaceRegistry {
                     is_vidmem,
                     phys_handle,
                     hw_mapped: false,
+                    free_pending: false,
                     hw_mapped_gpu_id: 0,
                     hw_mapped_pde3: 0,
                     hw_mapped_pde0: 0,
@@ -1901,6 +1934,32 @@ impl UvmInterfaceRegistry {
                 None
             }
         })
+    }
+
+    /// Marks `(va_space, gpu_va)` as having a pending hardware unmap after `memory_free` could
+    /// not confirm PTE unmap/TLB flush on a non-quiesced GPU, keeping the slot for retry or
+    /// reclamation on confirmed GPU quiescence via [`Self::purge_quiesced_hw_allocs`].
+    pub fn mark_alloc_free_pending(&mut self, va_space: u64, gpu_va: u64) {
+        for slot in self.allocs.iter_mut().flatten() {
+            if slot.va_space_handle == va_space && slot.gpu_va == gpu_va {
+                slot.free_pending = true;
+                return;
+            }
+        }
+    }
+
+    /// Purges all `free_pending` hardware-mapped allocation records belonging to `gpu_id` once
+    /// GPU quiescence is confirmed, preventing retained unconfirmed frees from exhausting
+    /// `MAX_UVM_ALLOCS` while leaving live allocations (`!free_pending`) intact.
+    pub fn purge_quiesced_hw_allocs(&mut self, gpu_id: u32) -> usize {
+        let mut purged = 0usize;
+        for slot in self.allocs.iter_mut() {
+            if slot.is_some_and(|a| a.hw_mapped && a.free_pending && a.hw_mapped_gpu_id == gpu_id) {
+                *slot = None;
+                purged += 1;
+            }
+        }
+        purged
     }
 
     /// `nvUvmInterfaceMemoryFree` (`nv_uvm_interface.c:497-506`).
@@ -2095,13 +2154,17 @@ impl UvmInterfaceRegistry {
         self.device_gpu(device).ok().map(|g| g.uuid)
     }
 
-    /// Returns the 16-byte GPU UUID for the current binding of `gpu_id`, preferring an active
-    /// (non-removing) registration and highest monotonic `bind_epoch` when a PCI location is
-    /// reused, while leaving removed entries addressable by UUID via [`Self::gpu_id_by_uuid`].
+    /// Returns the 16-byte GPU UUID for the current hardware binding of `gpu_id`, excluding
+    /// unprobed synthetic descriptors (`!live_probe && gpu_id == 0`) so they never shadow a live
+    /// GPU ID `0`, preferring an active (non-removing) registration and highest monotonic
+    /// `bind_epoch` when a PCI location is reused, while leaving removed entries addressable by
+    /// UUID via [`Self::gpu_id_by_uuid`].
     pub fn gpu_uuid_by_id(&self, gpu_id: u32) -> Option<[u8; 16]> {
         self.gpus
             .iter()
-            .filter(|g| g.present && g.desc.gpu_id == gpu_id)
+            .filter(|g| {
+                g.present && (g.desc.live_probe || g.desc.gpu_id != 0) && g.desc.gpu_id == gpu_id
+            })
             .max_by_key(|g| (!g.removing, g.bind_epoch))
             .map(|g| g.desc.uuid)
     }
@@ -2126,7 +2189,9 @@ impl UvmInterfaceRegistry {
             .allocs
             .iter()
             .flatten()
-            .find(|a| a.va_space_handle == src_va_space && a.gpu_va == src_address)
+            .find(|a| {
+                !a.free_pending && a.va_space_handle == src_va_space && a.gpu_va == src_address
+            })
             .copied()
             .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
         let mut info = UvmGpuAllocInfo {
@@ -2188,7 +2253,7 @@ impl UvmInterfaceRegistry {
             .allocs
             .iter()
             .flatten()
-            .find(|a| a.va_space_handle == va_space && a.gpu_va == gpu_va)
+            .find(|a| !a.free_pending && a.va_space_handle == va_space && a.gpu_va == gpu_va)
             .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
         if length > alloc.length {
             return Err(NvStatus::INVALID_ARGUMENT);
@@ -2685,6 +2750,38 @@ impl UvmInterfaceRegistry {
         }
     }
 
+    /// Returns `true` without consuming if `(gpu_id, root)` has a pending engine-owned VAS
+    /// destroy obligation recorded from an earlier owner-first teardown.
+    pub fn has_pending_engine_vas_destroy(&self, gpu_id: u32, root: u64) -> bool {
+        root != 0
+            && self
+                .pending_engine_vas_destroys
+                .iter()
+                .flatten()
+                .any(|&slot| slot == (gpu_id, root))
+    }
+
+    /// Collects all roots with pending engine-owned VAS destroy obligations on `gpu_id`
+    /// (without consuming them) so callers can retry reclamation on channel retirement or
+    /// GPU quiescence.
+    pub fn collect_pending_engine_vas_destroys_for_gpu(
+        &self,
+        gpu_id: u32,
+        out: &mut [u64],
+    ) -> usize {
+        let mut n = 0usize;
+        for &(gid, root) in self.pending_engine_vas_destroys.iter().flatten() {
+            if gid == gpu_id && root != 0 {
+                if n >= out.len() {
+                    break;
+                }
+                out[n] = root;
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// Consumes and returns `true` if `(gpu_id, root)` has a pending engine-owned VAS destroy
     /// obligation recorded from an earlier owner-first teardown.
     pub fn take_pending_engine_vas_destroy(&mut self, gpu_id: u32, root: u64) -> bool {
@@ -2701,20 +2798,158 @@ impl UvmInterfaceRegistry {
     }
 
     /// Allocates an aligned internal GPU VA inside `[0x1_0000_0000, 0x1_2000_0000)` for GPFIFO,
-    /// using a dedicated cursor separate from ordinary allocations (`>= 0x1_2000_0000`).
+    /// reusing coalesced extents freed after confirmed channel retirement before advancing the
+    /// dedicated cursor (separate from ordinary allocations `>= 0x1_2000_0000`).
     pub fn alloc_internal_gpu_va(&mut self, bytes: u64, align: u64) -> Option<u64> {
+        if bytes == 0 {
+            return None;
+        }
         let align = align.max(0x1000);
         if !align.is_power_of_two() {
             return None;
         }
-        let va = self.next_gpfifo_va.checked_add(align - 1)? & !(align - 1);
         let aligned_bytes = bytes.checked_add(0xfff)? & !0xfff;
+        let mut best: Option<(usize, u64, u64, u64, u64)> = None;
+        let has_empty_slot = self.gpfifo_va_free.iter().any(|s| s.is_none());
+        for (idx, slot) in self.gpfifo_va_free.iter().enumerate() {
+            let Some((start, end)) = *slot else {
+                continue;
+            };
+            let Some(aligned_start) = start.checked_add(align - 1).map(|v| v & !(align - 1)) else {
+                continue;
+            };
+            let Some(alloc_end) = aligned_start.checked_add(aligned_bytes) else {
+                continue;
+            };
+            if alloc_end > end {
+                continue;
+            }
+            if aligned_start > start && alloc_end < end && !has_empty_slot {
+                continue;
+            }
+            if best.is_none_or(|(_, _, _, prev_va, _)| aligned_start < prev_va) {
+                best = Some((idx, start, end, aligned_start, alloc_end));
+            }
+        }
+        if let Some((idx, start, end, aligned_start, alloc_end)) = best {
+            match (aligned_start > start, alloc_end < end) {
+                (false, false) => self.gpfifo_va_free[idx] = None,
+                (false, true) => self.gpfifo_va_free[idx] = Some((alloc_end, end)),
+                (true, false) => self.gpfifo_va_free[idx] = Some((start, aligned_start)),
+                (true, true) => {
+                    self.gpfifo_va_free[idx] = Some((start, aligned_start));
+                    if let Some(empty) = self.gpfifo_va_free.iter_mut().find(|s| s.is_none()) {
+                        *empty = Some((alloc_end, end));
+                    }
+                }
+            }
+            return Some(aligned_start);
+        }
+        let va = self.next_gpfifo_va.checked_add(align - 1)? & !(align - 1);
         let next = va.checked_add(aligned_bytes)?;
         if next > GPFIFO_VA_LIMIT {
             return None;
         }
         self.next_gpfifo_va = next;
         Some(va)
+    }
+
+    /// Returns a retired GPFIFO VA range `[va, va + align_up(bytes, 4K))` to the coalescing
+    /// free-extent list (retracting `next_gpfifo_va` when adjacent to the top of the window).
+    /// Callers MUST only invoke this after the mapping is confirmed unmapped/rolled-back or GPU
+    /// quiescence is confirmed.
+    pub fn free_internal_gpu_va(&mut self, va: u64, bytes: u64) -> bool {
+        if va == 0 || bytes == 0 || (va & 0xfff) != 0 {
+            return false;
+        }
+        let Some(aligned_bytes) = bytes.checked_add(0xfff).map(|v| v & !0xfff) else {
+            return false;
+        };
+        let mut start = va;
+        let Some(mut end) = va.checked_add(aligned_bytes) else {
+            return false;
+        };
+        if start < GPFIFO_VA_BASE || end > self.next_gpfifo_va {
+            return false;
+        }
+        // Reject overlapping / duplicate frees.
+        if self
+            .gpfifo_va_free
+            .iter()
+            .flatten()
+            .any(|&(s, e)| s < end && start < e)
+        {
+            return false;
+        }
+        loop {
+            let mut merged = false;
+            for slot in self.gpfifo_va_free.iter_mut() {
+                if let Some((s, e)) = *slot {
+                    if e == start || s == end {
+                        start = start.min(s);
+                        end = end.max(e);
+                        *slot = None;
+                        merged = true;
+                    }
+                }
+            }
+            if !merged {
+                break;
+            }
+        }
+        if end == self.next_gpfifo_va {
+            self.next_gpfifo_va = start;
+            return true;
+        }
+        for slot in self.gpfifo_va_free.iter_mut() {
+            if slot.is_none() {
+                *slot = Some((start, end));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Records a GPFIFO VA extent whose unmap/rollback could not be confirmed on `gpu_id`,
+    /// keeping it reserved until GPU quiescence confirms retirement via
+    /// [`Self::purge_unconfirmed_gpfifo_vas`].
+    pub fn retain_unconfirmed_gpfifo_va(&mut self, gpu_id: u32, va: u64, bytes: u64) {
+        if va == 0 || bytes == 0 {
+            return;
+        }
+        let Some(aligned_bytes) = bytes.checked_add(0xfff).map(|v| v & !0xfff) else {
+            return;
+        };
+        if self
+            .unconfirmed_gpfifo_vas
+            .iter()
+            .flatten()
+            .any(|&(gid, s, len)| gid == gpu_id && s == va && len == aligned_bytes)
+        {
+            return;
+        }
+        for slot in self.unconfirmed_gpfifo_vas.iter_mut() {
+            if slot.is_none() {
+                *slot = Some((gpu_id, va, aligned_bytes));
+                return;
+            }
+        }
+    }
+
+    /// Releases every unconfirmed GPFIFO VA extent owned by `gpu_id` back into the reusable
+    /// free-extent list once GPU quiescence is confirmed.
+    pub fn purge_unconfirmed_gpfifo_vas(&mut self, gpu_id: u32) -> usize {
+        let mut purged = 0usize;
+        for idx in 0..self.unconfirmed_gpfifo_vas.len() {
+            if let Some((gid, va, bytes)) = self.unconfirmed_gpfifo_vas[idx] {
+                if gid == gpu_id {
+                    self.unconfirmed_gpfifo_vas[idx] = None;
+                    let _ = self.free_internal_gpu_va(va, bytes);
+                    purged += 1;
+                }
+            }
+        }
+        purged
     }
 
     /// Returns the architecture-appropriate GPFIFO host class (e.g. `0xa16f` GM10x, `0xb06f`
@@ -2834,9 +3069,77 @@ impl UvmInterfaceRegistry {
         })
     }
 
+    /// Records the hardware GPFIFO VA range and mapping page-table roots for `channel` so
+    /// confirmed teardown or quiescence purge can unmap and return the VA range for reuse.
+    pub fn channel_set_hw_gpfifo(
+        &mut self,
+        channel: u64,
+        gpfifo_va: u64,
+        gpfifo_bytes: u64,
+        pde3: u64,
+        pde0: u64,
+    ) {
+        for slot in self.channels.iter_mut().flatten() {
+            if slot.handle == channel {
+                slot.hw_gpfifo_va = gpfifo_va;
+                slot.hw_gpfifo_bytes = gpfifo_bytes;
+                slot.hw_gpfifo_pde3 = pde3;
+                slot.hw_gpfifo_pde0 = pde0;
+                return;
+            }
+        }
+    }
+
+    /// Returns `(hw_gpu_id, hw_gpfifo_va, hw_gpfifo_bytes, hw_gpfifo_pde3, hw_gpfifo_pde0)`
+    /// for a channel whose GPFIFO VA was mapped in hardware.
+    pub fn channel_hw_gpfifo(&self, channel: u64) -> Option<(u32, u64, u64, u64, u64)> {
+        self.channels.iter().flatten().find_map(|c| {
+            if c.handle == channel && c.hw_gpfifo_va != 0 && c.hw_gpfifo_bytes != 0 {
+                Some((
+                    c.hw_gpu_id,
+                    c.hw_gpfifo_va,
+                    c.hw_gpfifo_bytes,
+                    c.hw_gpfifo_pde3,
+                    c.hw_gpfifo_pde0,
+                ))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Returns the active VRAM `PDE3` root of `channel`'s parent VA space (`0` if detached or
+    /// non-VRAM), so GPFIFO teardown flushes TLB on both the bind-time and migrated roots.
+    pub fn channel_vas_cur_vram_pde3(&self, channel: u64) -> u64 {
+        let Some(tsg_handle) = self
+            .channels
+            .iter()
+            .flatten()
+            .find(|c| c.handle == channel)
+            .map(|c| c.tsg_handle)
+        else {
+            return 0;
+        };
+        let Some(vas_handle) = self
+            .tsgs
+            .iter()
+            .flatten()
+            .find(|t| t.handle == tsg_handle)
+            .map(|t| t.va_space_handle)
+        else {
+            return 0;
+        };
+        if self.vas_hw_root_is_vidmem(vas_handle) {
+            self.vas_hw_info(vas_handle)
+                .map_or(0, |(_, _, pde3, _)| pde3)
+        } else {
+            0
+        }
+    }
+
     /// Marks `channel` as having failed hardware teardown so it is immediately excluded from
-    /// all later runlist submissions while keeping its `hw_inst_phys` tracked until teardown
-    /// succeeds or GPU quiescence purges it.
+    /// all later runlist submissions while keeping its `hw_inst_phys` and GPFIFO VA tracked
+    /// until teardown succeeds or GPU quiescence purges it.
     pub fn channel_mark_teardown_failed(&mut self, channel: u64) {
         for slot in self.channels.iter_mut() {
             if let Some(c) = slot.as_mut() {
@@ -2848,12 +3151,26 @@ impl UvmInterfaceRegistry {
         }
     }
 
+    /// Clears `teardown_failed` on `channel` once a retry confirms full hardware unbind and
+    /// GPFIFO unmap, allowing [`Self::channel_destroy`] to return its GPFIFO VA for reuse.
+    pub fn channel_clear_teardown_failed(&mut self, channel: u64) {
+        for slot in self.channels.iter_mut() {
+            if let Some(c) = slot.as_mut() {
+                if c.handle == channel {
+                    c.teardown_failed = false;
+                    break;
+                }
+            }
+        }
+    }
+
     /// Purges every `teardown_failed` channel belonging to `gpu_id` after GPU quiescence is
-    /// confirmed, returning the number of `hw_inst_phys` entries written to `inst_out`.
+    /// confirmed, returning the number of `hw_inst_phys` entries written to `inst_out` and
+    /// releasing each purged channel's GPFIFO VA range back into the reusable pool.
     pub fn purge_teardown_failed_channels(&mut self, gpu_id: u32, inst_out: &mut [u64]) -> usize {
         let mut n = 0usize;
-        for slot in self.channels.iter_mut() {
-            if let Some(c) = *slot {
+        for idx in 0..self.channels.len() {
+            if let Some(c) = self.channels[idx] {
                 if c.teardown_failed && c.hw_gpu_id == gpu_id {
                     if c.hw_inst_phys != 0 {
                         if n >= inst_out.len() {
@@ -2862,7 +3179,10 @@ impl UvmInterfaceRegistry {
                         inst_out[n] = c.hw_inst_phys;
                         n += 1;
                     }
-                    *slot = None;
+                    self.channels[idx] = None;
+                    if c.hw_gpfifo_va != 0 && c.hw_gpfifo_bytes != 0 {
+                        let _ = self.free_internal_gpu_va(c.hw_gpfifo_va, c.hw_gpfifo_bytes);
+                    }
                 }
             }
         }
@@ -5241,7 +5561,239 @@ mod tests {
         let mut reg = UvmInterfaceRegistry::new(false, false);
         reg.record_pending_engine_vas_destroy(7, 0xaa_0000);
         reg.record_pending_engine_vas_destroy(7, 0xaa_0000); // deduplicated
+        reg.record_pending_engine_vas_destroy(8, 0xbb_0000);
+        // Non-destructive peek and per-GPU collection preserve obligations until explicitly taken.
+        assert!(reg.has_pending_engine_vas_destroy(7, 0xaa_0000));
+        assert!(!reg.has_pending_engine_vas_destroy(7, 0xbb_0000));
+        let mut roots = [0u64; 4];
+        assert_eq!(
+            reg.collect_pending_engine_vas_destroys_for_gpu(7, &mut roots),
+            1
+        );
+        assert_eq!(roots[0], 0xaa_0000);
+        assert!(reg.has_pending_engine_vas_destroy(7, 0xaa_0000));
         assert!(reg.take_pending_engine_vas_destroy(7, 0xaa_0000));
+        assert!(!reg.has_pending_engine_vas_destroy(7, 0xaa_0000));
         assert!(!reg.take_pending_engine_vas_destroy(7, 0xaa_0000));
+        assert!(reg.has_pending_engine_vas_destroy(8, 0xbb_0000));
+    }
+
+    #[test]
+    fn gpfifo_va_reuses_confirmed_retired_ranges_and_reserves_unconfirmed_until_quiescence() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0xe1u8; 16];
+        reg.register_live_gv100_gpu(
+            9,
+            uuid,
+            0x1db5 << 16,
+            32 * 1024 * 1024 * 1024,
+            0x1000,
+            0xaa00_0000,
+            0,
+            0,
+            None,
+        )
+        .unwrap();
+        let (s, _) = reg.session_create().unwrap();
+        let d = reg.device_create(s, &uuid).unwrap();
+        let (vas, _) = reg
+            .address_space_create(d, 0x1000_0000, 0x10_0000_0000, false)
+            .unwrap();
+        reg.set_vas_hw_pdb(vas, 0x5000_0000, 0x5001_0000);
+        let tsg = reg
+            .tsg_allocate(
+                vas,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+        let ch_params = UvmGpuChannelAllocParams {
+            num_gp_fifo_entries: 1024,
+            gp_fifo_loc: 0,
+            gp_put_loc: 0,
+        };
+
+        // 600 create/destroy cycles of 1 MiB each = 600 MiB (> 512 MiB window) must reuse
+        // freed GPFIFO ranges cleanly without exhausting the window.
+        for _ in 0..600 {
+            let ch = reg.channel_allocate(tsg, ch_params).unwrap();
+            let va = reg
+                .alloc_internal_gpu_va(0x10_0000, 0x1000)
+                .expect("retired GPFIFO VA must be reusable past 512 MiB cumulative");
+            assert_eq!(va, GPFIFO_VA_BASE);
+            reg.channel_set_hw(ch, 9, 6, 32, 0x7000_0000, 0x7001_0000);
+            reg.channel_set_hw_gpfifo(ch, va, 0x10_0000, 0x5000_0000, 0x5001_0000);
+            assert_eq!(reg.channel_destroy(ch), NvStatus::OK);
+        }
+
+        // Unconfirmed/teardown_failed channels keep their GPFIFO VA reserved while other
+        // confirmed-retired channels reuse freed extents around them.
+        let ch_a = reg.channel_allocate(tsg, ch_params).unwrap();
+        let va_a = reg.alloc_internal_gpu_va(0x10_0000, 0x1000).unwrap();
+        reg.channel_set_hw(ch_a, 9, 6, 32, 0x7100_0000, 0x7101_0000);
+        reg.channel_set_hw_gpfifo(ch_a, va_a, 0x10_0000, 0x5000_0000, 0x5001_0000);
+
+        let ch_b = reg.channel_allocate(tsg, ch_params).unwrap();
+        let va_b = reg.alloc_internal_gpu_va(0x10_0000, 0x1000).unwrap();
+        reg.channel_set_hw(ch_b, 9, 6, 32, 0x7200_0000, 0x7201_0000);
+        reg.channel_set_hw_gpfifo(ch_b, va_b, 0x10_0000, 0x5000_0000, 0x5001_0000);
+        assert_eq!(va_a, GPFIFO_VA_BASE);
+        assert_eq!(va_b, GPFIFO_VA_BASE + 0x10_0000);
+
+        // Mark ch_b teardown_failed and destroy ch_a (confirmed): ch_a's range is reusable
+        // immediately while ch_b's range remains reserved.
+        reg.channel_mark_teardown_failed(ch_b);
+        assert_eq!(reg.channel_destroy(ch_a), NvStatus::OK);
+        let va_c = reg.alloc_internal_gpu_va(0x10_0000, 0x1000).unwrap();
+        assert_eq!(va_c, va_a);
+        let va_d = reg.alloc_internal_gpu_va(0x10_0000, 0x1000).unwrap();
+        assert_eq!(va_d, GPFIFO_VA_BASE + 0x20_0000);
+        assert_ne!(va_d, va_b);
+
+        // Pre-bind unconfirmed GPFIFO VA also stays reserved until GPU quiescence purge.
+        let va_unconf = reg.alloc_internal_gpu_va(0x10_0000, 0x1000).unwrap();
+        reg.retain_unconfirmed_gpfifo_va(9, va_unconf, 0x10_0000);
+        assert!(reg.free_internal_gpu_va(va_c, 0x10_0000));
+        assert!(reg.free_internal_gpu_va(va_d, 0x10_0000));
+
+        // Confirmed GPU quiescence purges ch_b and unconfirmed extents, coalescing the full window.
+        let mut insts = [0u64; 4];
+        assert_eq!(reg.purge_teardown_failed_channels(9, &mut insts), 1);
+        assert_eq!(insts[0], 0x7200_0000);
+        assert_eq!(reg.purge_unconfirmed_gpfifo_vas(9), 1);
+        // Entire 512 MiB window is available again as one contiguous extent from GPFIFO_VA_BASE.
+        assert_eq!(
+            reg.alloc_internal_gpu_va(GPFIFO_VA_LIMIT - GPFIFO_VA_BASE, 0x1000),
+            Some(GPFIFO_VA_BASE)
+        );
+    }
+
+    #[test]
+    fn legacy_gr_topology_resolve_rejects_out_of_profile_maxima() {
+        use crate::gpu::legacy_hal::chip::ChipId;
+
+        let gp104_default = LegacyGrTopology::for_chip(ChipId::Gp104);
+        assert_eq!(gp104_default.max_gpc_count, 4);
+        assert_eq!(gp104_default.max_tpc_per_gpc_count, 5);
+
+        // Out-of-profile max_gpc_count (5 > 4) falls back to per-chip table.
+        let too_many_gpcs = LegacyGrTopology {
+            gpc_count: 4,
+            max_gpc_count: 5,
+            tpc_count: 20,
+            max_tpc_per_gpc_count: 5,
+        };
+        assert_eq!(
+            LegacyGrTopology::resolve(ChipId::Gp104, Some(too_many_gpcs)),
+            gp104_default
+        );
+
+        // Out-of-profile max_tpc_per_gpc_count (6 > 5) falls back to per-chip table.
+        let too_many_tpcs = LegacyGrTopology {
+            gpc_count: 4,
+            max_gpc_count: 4,
+            tpc_count: 20,
+            max_tpc_per_gpc_count: 6,
+        };
+        assert_eq!(
+            LegacyGrTopology::resolve(ChipId::Gp104, Some(too_many_tpcs)),
+            gp104_default
+        );
+
+        // Valid floorswept GP104 (3/4 GPCs, 15 TPCs, max 5 TPC/GPC) is accepted.
+        let valid_floorswept = LegacyGrTopology {
+            gpc_count: 3,
+            max_gpc_count: 4,
+            tpc_count: 15,
+            max_tpc_per_gpc_count: 5,
+        };
+        assert_eq!(
+            LegacyGrTopology::resolve(ChipId::Gp104, Some(valid_floorswept)),
+            valid_floorswept
+        );
+    }
+
+    #[test]
+    fn purge_quiesced_hw_allocs_reclaims_free_pending_slots_without_clobbering_live() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0xe2u8; 16];
+        reg.register_live_gv100_gpu(
+            11,
+            uuid,
+            0x1db5 << 16,
+            32 * 1024 * 1024 * 1024,
+            0x1000,
+            0xaa00_0000,
+            0,
+            0,
+            None,
+        )
+        .unwrap();
+        let (s, _) = reg.session_create().unwrap();
+        let d = reg.device_create(s, &uuid).unwrap();
+        let (vas, _) = reg
+            .address_space_create(d, 0x1000_0000, 0x10_0000_0000, false)
+            .unwrap();
+        let mut info = UvmGpuAllocInfo {
+            gpu_phys_offset: 0,
+            page_size: 4096,
+            alignment: 4096,
+            b_contiguous_phys_alloc: 0,
+            b_mem_grows_down: 0,
+            b_persistent_vidmem: 0,
+            h_phys_handle: 0,
+            b_unprotected: 0,
+        };
+        let va_live = reg.memory_alloc_sys(vas, 0x1000, &mut info).unwrap();
+        reg.set_alloc_hw_mapped(vas, va_live, 11, 0x5000_0000, 0x5001_0000, 1);
+        let va_pending = reg.memory_alloc_sys(vas, 0x1000, &mut info).unwrap();
+        reg.set_alloc_hw_mapped(vas, va_pending, 11, 0x5000_0000, 0x5001_0000, 1);
+
+        // Unconfirmed free marks slot free_pending: keeps hw mapping for retry, hides from
+        // cpu_map/dup, and survives purges for unrelated GPUs.
+        reg.mark_alloc_free_pending(vas, va_pending);
+        assert!(reg.alloc_hw_mapping(vas, va_pending).is_some());
+        assert_eq!(
+            reg.memory_cpu_map(vas, va_pending, 0x1000),
+            Err(NV_ERR_INVALID_OBJECT_HANDLE)
+        );
+        assert_eq!(
+            reg.dup_allocation(vas, va_pending, vas, 4096),
+            Err(NV_ERR_INVALID_OBJECT_HANDLE)
+        );
+        assert_eq!(reg.purge_quiesced_hw_allocs(12), 0);
+        assert!(reg.alloc_hw_mapping(vas, va_pending).is_some());
+
+        // Confirmed quiescence purge for GPU 11 reclaims only free_pending, keeping live intact.
+        assert_eq!(reg.purge_quiesced_hw_allocs(11), 1);
+        assert!(reg.alloc_hw_mapping(vas, va_pending).is_none());
+        assert!(reg.alloc_hw_mapping(vas, va_live).is_some());
+        assert_eq!(reg.memory_cpu_map(vas, va_live, 0x1000), Ok(va_live));
+    }
+
+    #[test]
+    fn gpu_uuid_by_id_excludes_synthetic_descriptors_from_live_gpu_zero() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let live_uuid = [0xf1u8; 16];
+        let synth_uuid = [0xf2u8; 16];
+        reg.register_live_gv100_gpu(
+            0,
+            live_uuid,
+            0x1db5 << 16,
+            32 * 1024 * 1024 * 1024,
+            0x1000,
+            0xaa00_0000,
+            0,
+            0,
+            None,
+        )
+        .unwrap();
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(synth_uuid))
+            .unwrap();
+        assert_eq!(reg.gpu_id_by_uuid(&live_uuid), Some(0));
+        assert_eq!(reg.gpu_id_by_uuid(&synth_uuid), None);
+        assert_eq!(reg.gpu_uuid_by_id(0), Some(live_uuid));
     }
 }

@@ -147,7 +147,7 @@ pub const fn method_class_kind(class_id: u16) -> u32 {
 
 /// Returns true for PCIe bus-loss (`0xffff_ffff`) or PRI error (`0xbad0_xxxx`) readbacks.
 #[inline]
-pub(crate) const fn is_pri_error(v: u32) -> bool {
+pub const fn is_pri_error(v: u32) -> bool {
     v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000
 }
 
@@ -356,6 +356,9 @@ pub fn fecs_unload_ctx<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
     }
     let st = fecs_save(io, inst_block_phys, FECS_METHOD_SAVE);
     let cur = io.read32(GR_CUR_CTX);
+    if is_pri_error(cur) {
+        return if st != NvStatus::OK { st } else { TIMEOUT };
+    }
     io.write32(GR_CUR_CTX, cur & 0x7fff_ffff);
     st
 }
@@ -369,8 +372,16 @@ pub fn program_global_ctx_buffers<I: Io>(
     regions: &GoldenRegions<'_>,
     cb: &GlobalCtxBuffers,
 ) {
+    let _ = program_global_ctx_buffers_checked(io, regions, cb);
+}
+
+fn program_global_ctx_buffers_checked<I: Io>(
+    io: &mut I,
+    regions: &GoldenRegions<'_>,
+    cb: &GlobalCtxBuffers,
+) -> NvStatus {
     if cb.bundle_cb_va == 0 || cb.pagepool_va == 0 || cb.attrib_cb_va == 0 {
-        return;
+        return NvStatus::OK;
     }
     let pagepool_base = (cb.pagepool_va >> 8) as u32;
     let bundle_base = (cb.bundle_cb_va >> 8) as u32;
@@ -422,9 +433,16 @@ pub fn program_global_ctx_buffers<I: Io>(
     io.write32(0x41_81e4, 0x100);
     io.write32(0x41_befc, 0x100);
     let v = io.read32(0x41_980c);
+    if is_pri_error(v) {
+        return TIMEOUT;
+    }
     io.write32(0x41_980c, v | 0x10);
     let v = io.read32(0x41_be08);
+    if is_pri_error(v) {
+        return TIMEOUT;
+    }
     io.write32(0x41_be08, v | 0x4);
+    NvStatus::OK
 }
 
 /// GM107 global circular buffers (`_nv031693rm`, `_nv031695rm`, `_nv031690rm`, `_nv031684rm`,
@@ -438,8 +456,16 @@ pub fn program_global_ctx_buffers_gm107<I: Io>(
     regions: &GoldenRegions<'_>,
     cb: &GlobalCtxBuffers,
 ) {
+    let _ = program_global_ctx_buffers_gm107_checked(io, regions, cb);
+}
+
+fn program_global_ctx_buffers_gm107_checked<I: Io>(
+    io: &mut I,
+    regions: &GoldenRegions<'_>,
+    cb: &GlobalCtxBuffers,
+) -> NvStatus {
     if cb.bundle_cb_va == 0 || cb.pagepool_va == 0 || cb.attrib_cb_va == 0 {
-        return;
+        return NvStatus::OK;
     }
     const ATTRIB_DEFAULT: u32 = 0xaa0;
     const ATTRIB_MAX: u32 = 0xff0;
@@ -507,18 +533,21 @@ pub fn program_global_ctx_buffers_gm107<I: Io>(
 
     // `_nv031687rm` (GM107 OBJGR slot `+0xd48`, called by `_nv033275rm`): enable global
     // circular buffers across PE, WWDX, PD, DS, SETUP, and MPC broadcast registers.
-    let v = io.read32(0x41_980c);
-    io.write32(0x41_980c, v | 0x10);
-    let v = io.read32(0x41_be08);
-    io.write32(0x41_be08, v | 0x4);
-    let v = io.read32(0x40_64c0);
-    io.write32(0x40_64c0, v | 0x8000_0000);
-    let v = io.read32(0x40_5800);
-    io.write32(0x40_5800, v | 0x0800_0000);
-    let v = io.read32(0x41_8c6c);
-    io.write32(0x41_8c6c, v | 0x1);
-    let v = io.read32(0x41_9c00);
-    io.write32(0x41_9c00, v | 0x8);
+    for (reg, mask) in [
+        (0x41_980c, 0x10),
+        (0x41_be08, 0x4),
+        (0x40_64c0, 0x8000_0000),
+        (0x40_5800, 0x0800_0000),
+        (0x41_8c6c, 0x1),
+        (0x41_9c00, 0x8),
+    ] {
+        let v = io.read32(reg);
+        if is_pri_error(v) {
+            return TIMEOUT;
+        }
+        io.write32(reg, v | mask);
+    }
+    NvStatus::OK
 }
 
 /// `_nv033196rm` (`_nv033195rm` + `_nv033400rm`/`_nv033409rm` + `_nv033310rm`):
@@ -589,7 +618,11 @@ pub fn program_cwd_floorsweep<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) {
 
 fn wait_fe_bundle_ready<I: Io>(io: &mut I) -> NvStatus {
     for _ in 0..MAX_POLLS {
-        if (io.read32(GR_STATUS) & 4) == 0 {
+        let st = io.read32(GR_STATUS);
+        if is_pri_error(st) {
+            return TIMEOUT;
+        }
+        if (st & 4) == 0 {
             return NvStatus::OK;
         }
         io.delay_us(1);
@@ -676,6 +709,9 @@ pub fn replay_init_lists<I: Io>(
 
     // Slot +0xbb0 (_nv033574rm).
     let r = io.read32(0x41_9bd8);
+    if is_pri_error(r) {
+        return TIMEOUT;
+    }
     io.write32(0x41_9bd8, (r & 0xffff_f8ff) | 0x300);
 
     let st = wait_gr_idle(io);
@@ -683,25 +719,36 @@ pub fn replay_init_lists<I: Io>(
         return st;
     }
 
-    // Save & clear 0x404154.
+    // Save & clear 0x404154; abort before modifying or restoring on failed read.
     let saved_404154 = io.read32(FE_CTXSW_HALT_REG);
-    let _ = io.read32(FE_CTXSW_HALT_REG);
+    if is_pri_error(saved_404154) || is_pri_error(io.read32(FE_CTXSW_HALT_REG)) {
+        return TIMEOUT;
+    }
     io.write32(FE_CTXSW_HALT_REG, 0);
 
     // Row 9 & 10: `_nv033774rm(..., 0)` global CBs + `_nv031689rm` per-PPC CBs.
-    program_global_ctx_buffers(io, regions, global_cbs);
+    let st = program_global_ctx_buffers_checked(io, regions, global_cbs);
+    if st != NvStatus::OK {
+        io.write32(FE_CTXSW_HALT_REG, saved_404154);
+        return st;
+    }
 
     // Slot +0xa48 (_nv033196rm -> _nv033195rm): CWD/PD floorsweep + SM ID tables.
     program_cwd_floorsweep(io, regions);
 
     let st = wait_gr_idle(io);
     if st != NvStatus::OK {
+        io.write32(FE_CTXSW_HALT_REG, saved_404154);
         return st;
     }
 
     // Slot +0x1248(0) (_nv033490rm): clear bits 18:17 of 0x400088.
-    let clk = io.read32(GR_CLK_GATE_CTRL);
-    io.write32(GR_CLK_GATE_CTRL, clk & 0xfff9_ffff);
+    let saved_clk = io.read32(GR_CLK_GATE_CTRL);
+    if is_pri_error(saved_clk) {
+        io.write32(FE_CTXSW_HALT_REG, saved_404154);
+        return TIMEOUT;
+    }
+    io.write32(GR_CLK_GATE_CTRL, saved_clk & 0xfff9_ffff);
 
     // Enable bundle broadcast and replay sw_bundle_init + sw_veid_bundle_init.
     io.write32(FE_BUNDLE_CONFIG, 0x8000_0000);
@@ -709,7 +756,8 @@ pub fn replay_init_lists<I: Io>(
     if st != NvStatus::OK {
         io.write32(FE_BUNDLE_CONFIG, 0);
         let clk = io.read32(GR_CLK_GATE_CTRL);
-        io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+        let restore_clk = if is_pri_error(clk) { saved_clk } else { clk };
+        io.write32(GR_CLK_GATE_CTRL, restore_clk | 0x6_0000);
         io.write32(FE_CTXSW_HALT_REG, saved_404154);
         return st;
     }
@@ -717,7 +765,8 @@ pub fn replay_init_lists<I: Io>(
     io.write32(FE_BUNDLE_CONFIG, 0);
     if st != NvStatus::OK {
         let clk = io.read32(GR_CLK_GATE_CTRL);
-        io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+        let restore_clk = if is_pri_error(clk) { saved_clk } else { clk };
+        io.write32(GR_CLK_GATE_CTRL, restore_clk | 0x6_0000);
         io.write32(FE_CTXSW_HALT_REG, saved_404154);
         return st;
     }
@@ -725,13 +774,19 @@ pub fn replay_init_lists<I: Io>(
     let st = wait_gr_idle(io);
     if st != NvStatus::OK {
         let clk = io.read32(GR_CLK_GATE_CTRL);
-        io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+        let restore_clk = if is_pri_error(clk) { saved_clk } else { clk };
+        io.write32(GR_CLK_GATE_CTRL, restore_clk | 0x6_0000);
         io.write32(FE_CTXSW_HALT_REG, saved_404154);
         return st;
     }
 
     // Slot +0x1248(1) (_nv033490rm) & restore 0x404154.
     let clk = io.read32(GR_CLK_GATE_CTRL);
+    if is_pri_error(clk) {
+        io.write32(GR_CLK_GATE_CTRL, saved_clk | 0x6_0000);
+        io.write32(FE_CTXSW_HALT_REG, saved_404154);
+        return TIMEOUT;
+    }
     io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
     io.write32(FE_CTXSW_HALT_REG, saved_404154);
 
@@ -753,12 +808,17 @@ pub fn replay_init_lists<I: Io>(
     }
 
     // Slot +0x1008 (_nv031591rm) post-init enables observed in GV100 transcript.
-    let r = io.read32(0x41_8800);
-    io.write32(0x41_8800, r | 0x20_0000);
-    let r = io.read32(0x41_be10);
-    io.write32(0x41_be10, r | 0x80_0000);
-    let r = io.read32(0x40_8804);
-    io.write32(0x40_8804, r | 0x400_0000);
+    for (reg, mask) in [
+        (0x41_8800, 0x20_0000),
+        (0x41_be10, 0x80_0000),
+        (0x40_8804, 0x400_0000),
+    ] {
+        let r = io.read32(reg);
+        if is_pri_error(r) {
+            return TIMEOUT;
+        }
+        io.write32(reg, r | mask);
+    }
 
     wait_gr_idle(io)
 }
@@ -960,10 +1020,16 @@ pub fn replay_init_lists_gm107<I: Io>(
         return st;
     }
     let saved_404154 = io.read32(FE_CTXSW_HALT_REG);
-    let _ = io.read32(FE_CTXSW_HALT_REG);
+    if is_pri_error(saved_404154) || is_pri_error(io.read32(FE_CTXSW_HALT_REG)) {
+        return TIMEOUT;
+    }
     io.write32(FE_CTXSW_HALT_REG, 0);
 
-    program_global_ctx_buffers_gm107(io, regions, global_cbs);
+    let st = program_global_ctx_buffers_gm107_checked(io, regions, global_cbs);
+    if st != NvStatus::OK {
+        io.write32(FE_CTXSW_HALT_REG, saved_404154);
+        return st;
+    }
     program_cwd_floorsweep_gm107(io, regions);
 
     let st = wait_gr_idle(io);
@@ -999,10 +1065,13 @@ pub fn replay_init_lists_gm107<I: Io>(
         io.write32(FE_METHOD_ADDR, addr | 0x8000_0000);
     }
     // GM107 slot `+0x1008` (`_nv031590rm`): GPC/PPC post-init enables.
-    let r = io.read32(0x41_8800);
-    io.write32(0x41_8800, r | 0x20_0000);
-    let r = io.read32(0x41_be10);
-    io.write32(0x41_be10, r | 0x80_0000);
+    for (reg, mask) in [(0x41_8800, 0x20_0000), (0x41_be10, 0x80_0000)] {
+        let r = io.read32(reg);
+        if is_pri_error(r) {
+            return TIMEOUT;
+        }
+        io.write32(reg, r | mask);
+    }
     wait_gr_idle(io)
 }
 
@@ -1985,5 +2054,153 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fecs_unload_ctx_rejects_failed_cur_ctx_read_without_writing_cur_ctx() {
+        for sentinel in [u32::MAX, 0xbad0_0001] {
+            struct FailCurCtxRead {
+                inner: FakeGr,
+                sentinel: u32,
+            }
+            impl Io for FailCurCtxRead {
+                fn read32(&mut self, reg: u32) -> u32 {
+                    if reg == GR_CUR_CTX {
+                        return self.sentinel;
+                    }
+                    self.inner.read32(reg)
+                }
+                fn write32(&mut self, reg: u32, val: u32) {
+                    self.inner.write32(reg, val);
+                }
+                fn delay_us(&mut self, us: u32) {
+                    self.inner.delay_us(us);
+                }
+            }
+            let mut io = FailCurCtxRead {
+                inner: FakeGr::new(),
+                sentinel,
+            };
+            assert_eq!(fecs_unload_ctx(&mut io, 0x3f80_0000), TIMEOUT);
+            assert!(
+                !io.inner.writes.iter().any(|&(r, _)| r == GR_CUR_CTX),
+                "must not write masked sentinel back to GR_CUR_CTX when read failed ({sentinel:#x})"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_init_lists_gm107_rejects_failed_reads_without_restoring_sentinel() {
+        let ctx_load = [0u8; 12];
+        let bundle = [0u8; 8];
+        let methods = [0u8; 8];
+        let mut gpc_tpc_counts = [0u8; 32];
+        gpc_tpc_counts[0] = 4;
+        let regions = GoldenRegions {
+            sw_bundle_init: &bundle,
+            sw_ctx_load: &ctx_load,
+            sw_method_init: &methods,
+            sw_veid_bundle_init: &[],
+            gpc_tpc_counts,
+            gpc_count: 1,
+            tpc_count: 4,
+        };
+        let global_cbs = GlobalCtxBuffers {
+            bundle_cb_va: 0x1_0000_6000,
+            bundle_cb_size: 0x3000,
+            pagepool_va: 0x1_0020_0000,
+            attrib_cb_va: 0x1_0100_0000,
+            attrib_cb_size: 0x20_0000,
+        };
+
+        for (fail_on_read, sentinel) in [
+            (1u32, u32::MAX),
+            (1u32, 0xbad0_0001),
+            (2u32, u32::MAX),
+            (2u32, 0xbad0_0002),
+        ] {
+            struct FailHaltReg {
+                inner: FakeGr,
+                reads: u32,
+                fail_on_read: u32,
+                sentinel: u32,
+            }
+            impl Io for FailHaltReg {
+                fn read32(&mut self, reg: u32) -> u32 {
+                    if reg == FE_CTXSW_HALT_REG {
+                        self.reads += 1;
+                        if self.reads == self.fail_on_read {
+                            return self.sentinel;
+                        }
+                    }
+                    self.inner.read32(reg)
+                }
+                fn write32(&mut self, reg: u32, val: u32) {
+                    self.inner.write32(reg, val);
+                }
+                fn delay_us(&mut self, us: u32) {
+                    self.inner.delay_us(us);
+                }
+            }
+            let mut io = FailHaltReg {
+                inner: FakeGr::new(),
+                reads: 0,
+                fail_on_read,
+                sentinel,
+            };
+            assert_eq!(
+                replay_init_lists_gm107(&mut io, &regions, &global_cbs),
+                TIMEOUT
+            );
+            assert!(
+                !io.inner.writes.iter().any(|&(r, _)| r == FE_CTXSW_HALT_REG),
+                "must not clear or restore FE_CTXSW_HALT_REG after failed read #{fail_on_read} ({sentinel:#x})"
+            );
+
+            // GV100 replay must also reject failed FE_CTXSW_HALT_REG read without restoring sentinel.
+            let mut io_v = FailHaltReg {
+                inner: FakeGr::new(),
+                reads: 0,
+                fail_on_read,
+                sentinel,
+            };
+            assert_eq!(replay_init_lists(&mut io_v, &regions, &global_cbs), TIMEOUT);
+            assert!(!io_v
+                .inner
+                .writes
+                .iter()
+                .any(|&(r, _)| r == FE_CTXSW_HALT_REG));
+        }
+
+        // Global CB RMW read failure must abort replay and restore the valid saved FE_CTXSW_HALT_REG.
+        struct FailGlobalCbRmw {
+            inner: FakeGr,
+        }
+        impl Io for FailGlobalCbRmw {
+            fn read32(&mut self, reg: u32) -> u32 {
+                if reg == 0x41_980c {
+                    return u32::MAX;
+                }
+                self.inner.read32(reg)
+            }
+            fn write32(&mut self, reg: u32, val: u32) {
+                self.inner.write32(reg, val);
+            }
+            fn delay_us(&mut self, us: u32) {
+                self.inner.delay_us(us);
+            }
+        }
+        let mut io = FailGlobalCbRmw {
+            inner: FakeGr::new(),
+        };
+        assert_eq!(
+            replay_init_lists_gm107(&mut io, &regions, &global_cbs),
+            TIMEOUT
+        );
+        assert!(!io.inner.writes.iter().any(|&(r, _)| r == 0x41_980c));
+        assert_eq!(
+            io.inner.writes.last().copied(),
+            Some((FE_CTXSW_HALT_REG, 0x1800))
+        );
     }
 }

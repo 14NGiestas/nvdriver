@@ -1565,6 +1565,57 @@ impl LiveEngine {
         UvmMapOutcome::Ok
     }
 
+    /// Unmaps a contiguous GPFIFO VA range previously mapped via [`Self::uvm_map_range`]
+    /// (Maxwell MMU v1 or Pascal/Volta MMU v2), flushes the bus, and invalidates TLB for both
+    /// mapping-time `pde3` and any active migrated `cur_vram_pde3`. Returns `true` only when
+    /// every PTE clear, bus flush, and TLB invalidation succeeded (or `bytes == 0`).
+    #[inline(never)]
+    #[must_use]
+    pub fn uvm_unmap_range(
+        &mut self,
+        pde3: u64,
+        cur_vram_pde3: u64,
+        pde0: u64,
+        va_base: u64,
+        bytes: u64,
+    ) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        if !self.active || self.pci.is_null() || pde3 == 0 {
+            return false;
+        }
+        if self.arch_mode.is_maxwell() {
+            let unmapped_orig = self.uvm_unmap_v1_range(pde3, va_base, bytes);
+            let flushed_orig = self.flush_tlb(pde3);
+            let (unmapped_cur, flushed_cur) = if cur_vram_pde3 != 0 && cur_vram_pde3 != pde3 {
+                (
+                    self.uvm_unmap_v1_range(cur_vram_pde3, va_base, bytes),
+                    self.flush_tlb(cur_vram_pde3),
+                )
+            } else {
+                (true, true)
+            };
+            return unmapped_orig && flushed_orig && unmapped_cur && flushed_cur;
+        }
+        if pde0 == 0
+            || va_base < 0x1_0000_0000
+            || va_base
+                .checked_add(bytes)
+                .is_none_or(|end| end > 0x1_2000_0000)
+        {
+            return false;
+        }
+        let total_pages = bytes.div_ceil(0x1000);
+        let all_ok = self.clear_v2_range_ptes(pde0, va_base, total_pages);
+        let bus_ok = self.flush_bus_checked();
+        let flushed_orig = self.flush_tlb(pde3);
+        let flushed_cur = cur_vram_pde3 == 0
+            || cur_vram_pde3 == pde3
+            || self.flush_tlb(cur_vram_pde3);
+        all_ok && bus_ok && flushed_orig && flushed_cur
+    }
+
     #[inline(never)]
     fn clear_v2_range_ptes(&mut self, pde0: u64, va_base: u64, mapped_pages: u64) -> bool {
         let mut all_ok = true;
@@ -4302,11 +4353,22 @@ impl LiveEngine {
             self.flush_bus();
             struct CheckedGrIo<'a> {
                 eng: &'a LiveEngine,
+                read_err: bool,
                 write_err: bool,
             }
             impl nv_rs_core::gpu::gr_golden::Io for CheckedGrIo<'_> {
                 fn read32(&mut self, reg: u32) -> u32 {
-                    self.eng.read_pci_checked(u64::from(reg)).unwrap_or(u32::MAX)
+                    match self.eng.read_pci_checked(u64::from(reg)) {
+                        Some(val) if !nv_rs_core::gpu::gr_golden::is_pri_error(val) => val,
+                        Some(val) => {
+                            self.read_err = true;
+                            val
+                        }
+                        None => {
+                            self.read_err = true;
+                            u32::MAX
+                        }
+                    }
                 }
                 fn write32(&mut self, reg: u32, val: u32) {
                     if self.eng.write_pascal_register(u64::from(reg), val).is_err() {
@@ -4320,6 +4382,7 @@ impl LiveEngine {
             if self.golden_work_pending {
                 let mut gr_io = CheckedGrIo {
                     eng: self,
+                    read_err: false,
                     write_err: false,
                 };
                 let unload_ok = if self.golden_scratch_inst != 0 {
@@ -4332,7 +4395,8 @@ impl LiveEngine {
                 };
                 let ctxsw_ok = nv_rs_core::gpu::gr_golden::ctxsw_reset(&mut gr_io) == status::OK;
                 let idle_ok = nv_rs_core::gpu::gr_golden::wait_gr_idle(&mut gr_io) == status::OK;
-                let soft_retired = !gr_io.write_err
+                let soft_retired = !gr_io.read_err
+                    && !gr_io.write_err
                     && idle_ok
                     && if self.golden_scratch_inst != 0 {
                         unload_ok
@@ -4340,9 +4404,10 @@ impl LiveEngine {
                         ctxsw_ok
                     };
                 // `wait_gr_idle` returning OK alone does NOT retire a bound scratch context
-                // when `fecs_unload_ctx` failed: require either confirmed unload + idle or a
-                // confirmed hard PGRAPH reset (`NV_PMC_ENABLE` bit 12 = 0) before clearing
-                // `golden_work_pending` / `golden_scratch_inst`.
+                // when `fecs_unload_ctx` or any register read/write failed: require either
+                // confirmed unload + idle (with zero I/O errors) or a confirmed hard PGRAPH
+                // reset (`NV_PMC_ENABLE` bit 12 = 0) before clearing `golden_work_pending`
+                // / `golden_scratch_inst`.
                 if soft_retired || self.confirm_pgraph_in_reset() {
                     self.golden_work_pending = false;
                     self.golden_scratch_inst = 0;
@@ -4352,9 +4417,12 @@ impl LiveEngine {
             } else {
                 let mut gr_io = CheckedGrIo {
                     eng: self,
+                    read_err: false,
                     write_err: false,
                 };
-                if nv_rs_core::gpu::gr_golden::wait_gr_idle(&mut gr_io) != status::OK {
+                if nv_rs_core::gpu::gr_golden::wait_gr_idle(&mut gr_io) != status::OK
+                    || gr_io.read_err
+                {
                     quiesced = false;
                 }
             }
@@ -5171,18 +5239,30 @@ impl LiveEngine {
             };
             struct LatchingGrIo<'a> {
                 eng: &'a LiveEngine,
-                first_write_err: Option<i32>,
+                first_io_err: Option<i32>,
             }
             impl nv_rs_core::gpu::gr_golden::Io for LatchingGrIo<'_> {
                 fn read32(&mut self, offset: u32) -> u32 {
-                    self.eng
-                        .read_pci_checked(u64::from(offset))
-                        .unwrap_or(u32::MAX)
+                    match self.eng.read_pci_checked(u64::from(offset)) {
+                        Some(val) if !nv_rs_core::gpu::gr_golden::is_pri_error(val) => val,
+                        Some(val) => {
+                            if self.first_io_err.is_none() {
+                                self.first_io_err = Some(-5);
+                            }
+                            val
+                        }
+                        None => {
+                            if self.first_io_err.is_none() {
+                                self.first_io_err = Some(-5);
+                            }
+                            u32::MAX
+                        }
+                    }
                 }
                 fn write32(&mut self, offset: u32, value: u32) {
                     if let Err(err) = self.eng.write_pascal_register(u64::from(offset), value) {
-                        if self.first_write_err.is_none() {
-                            self.first_write_err = Some(err);
+                        if self.first_io_err.is_none() {
+                            self.first_io_err = Some(err);
                         }
                     }
                 }
@@ -5192,7 +5272,7 @@ impl LiveEngine {
             }
             let mut golden_io = LatchingGrIo {
                 eng: self,
-                first_write_err: None,
+                first_io_err: None,
             };
             let out = nv_rs_core::gpu::gr_golden::create_golden_diag_gm107(
                 &mut golden_io,
@@ -5200,7 +5280,7 @@ impl LiveEngine {
                 regions,
                 &global_cbs,
             );
-            let io_err = golden_io.first_write_err;
+            let io_err = golden_io.first_io_err;
             let step_note = if out.unload_failed {
                 out.step | 0x8000_0000
             } else {

@@ -1898,44 +1898,51 @@ pub(crate) unsafe fn update_channel_installed_directories(
 
 /// Marks a displaced VRAM root for deferred eviction (and optional engine-owned Maxwell root
 /// reclamation) once the last live RM channel referencing `root` retires.
-/// Caller MUST already hold `nv_rs_rmapi_lock`.
+/// Returns `true` when tracked (or `root == 0`), or `false` if allocation failed or the RM node
+/// is unavailable. Caller MUST already hold `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
+#[must_use]
 pub(crate) unsafe fn mark_displaced_global_root_locked(
     gpu_id: u32,
     root: u64,
     destroy_engine_vas: bool,
-) {
+) -> bool {
     unsafe {
         if root == 0 {
-            return;
+            return true;
         }
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr)
                 .classes
                 .channels
-                .mark_displaced_global_root(gpu_id, root, destroy_engine_vas);
+                .mark_displaced_global_root(gpu_id, root, destroy_engine_vas)
+        } else {
+            false
         }
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
+#[must_use]
 pub(crate) unsafe fn mark_displaced_global_root_locked(
     _gpu_id: u32,
-    _root: u64,
+    root: u64,
     _destroy_engine_vas: bool,
-) {
+) -> bool {
+    root == 0
 }
 
 /// Marks a displaced VRAM root for deferred eviction (and optional engine-owned Maxwell root
 /// reclamation) once the last live RM channel referencing `root` retires.
 #[cfg(not(nv_rs_edu_guest))]
 #[allow(dead_code)]
+#[must_use]
 pub(crate) unsafe fn mark_displaced_global_root(
     gpu_id: u32,
     root: u64,
     destroy_engine_vas: bool,
-) {
+) -> bool {
     unsafe {
         with_rmapi_node_lock(|| mark_displaced_global_root_locked(gpu_id, root, destroy_engine_vas))
     }
@@ -1943,12 +1950,48 @@ pub(crate) unsafe fn mark_displaced_global_root(
 
 #[cfg(nv_rs_edu_guest)]
 #[allow(dead_code)]
+#[must_use]
 pub(crate) unsafe fn mark_displaced_global_root(
     _gpu_id: u32,
-    _root: u64,
+    root: u64,
     _destroy_engine_vas: bool,
-) {
+) -> bool {
+    root == 0
 }
+
+/// Finalizes all `retire_pending` RM channels on `gpu_id` after GPU hardware quiescence is
+/// confirmed. Caller MUST already hold `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn purge_quiesced_retired_rm_channels_locked(gpu_id: u32) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            let node = &mut *ptr;
+            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            let mut os = KernelOs;
+            node.classes
+                .channels
+                .purge_quiesced_retired_channels_with_memory(
+                    engines,
+                    &mut node.classes.memory,
+                    &mut os,
+                    gpu_id,
+                );
+        }
+    }
+}
+
+/// Finalizes all `retire_pending` RM channels on `gpu_id` after GPU hardware quiescence is
+/// confirmed, acquiring `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn purge_quiesced_retired_rm_channels(gpu_id: u32) {
+    unsafe {
+        with_rmapi_node_lock(|| purge_quiesced_retired_rm_channels_locked(gpu_id));
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn purge_quiesced_retired_rm_channels(_gpu_id: u32) {}
 
 /// Clears any deferred displaced-root marker for `(gpu_id, root)` if `root` is actively used again.
 /// Returns `true` if the cleared marker carried a `destroy_engine_vas` obligation so the caller can
@@ -2040,6 +2083,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_mark_gpu_quiesced(gpu_id: u32, disconnected
         }
         nv_rs_rmapi_node_lock();
         let marked = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).mark_pci_quiesced(gpu_id, disconnected);
+        if marked {
+            purge_quiesced_retired_rm_channels_locked(gpu_id);
+        }
         nv_rs_rmapi_node_unlock();
         marked
     }
@@ -2085,7 +2131,12 @@ pub(crate) unsafe fn retry_incomplete_teardown(pci: *mut core::ffi::c_void) -> b
             return false;
         }
         with_rmapi_node_lock(|| {
-            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).retry_incomplete_teardown(gpu_id, pci)
+            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            let ok = engines.retry_incomplete_teardown(gpu_id, pci);
+            if ok && engines.is_gpu_confirmed_quiesced(gpu_id) {
+                purge_quiesced_retired_rm_channels_locked(gpu_id);
+            }
+            ok
         })
     }
 }
@@ -2135,6 +2186,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_retry_incomplete_teardown(
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             let gm107_ok = engines.clear_gm107_quarantine(gpu_id, pci).is_ok();
             let teardown_ok = engines.retry_incomplete_teardown(gpu_id, pci);
+            if teardown_ok && engines.is_gpu_confirmed_quiesced(gpu_id) {
+                purge_quiesced_retired_rm_channels_locked(gpu_id);
+            }
             teardown_ok && gm107_ok
         })
     }
@@ -2775,6 +2829,9 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
                     facts.video = None;
                 }
             }
+            if quiesced {
+                purge_quiesced_retired_rm_channels_locked(gpu_id);
+            }
             nv_rs_rmapi_node_unlock();
             if quiesced {
                 if let Some(uuid) = gpu_uuid {
@@ -2932,6 +2989,45 @@ pub(crate) unsafe fn uvm_hw_map_range(
     _is_video: bool,
 ) -> UvmMapOutcome {
     UvmMapOutcome::Ok
+}
+
+/// Unmaps a GPFIFO range previously mapped via [`uvm_hw_map_range`], returning `true` only
+/// when PTE clearing, bus flush, and TLB invalidation on both `pde3` and `cur_vram_pde3`
+/// succeed (or when `bytes == 0`).
+#[cfg(not(nv_rs_edu_guest))]
+#[must_use]
+pub(crate) unsafe fn uvm_hw_unmap_range(
+    gpu_id: u32,
+    pde3: u64,
+    cur_vram_pde3: u64,
+    pde0: u64,
+    va_base: u64,
+    bytes: u64,
+) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    unsafe {
+        with_rmapi_node_lock(|| {
+            let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
+                return false;
+            };
+            eng.uvm_unmap_range(pde3, cur_vram_pde3, pde0, va_base, bytes)
+        })
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[must_use]
+pub(crate) unsafe fn uvm_hw_unmap_range(
+    _gpu_id: u32,
+    _pde3: u64,
+    _cur_vram_pde3: u64,
+    _pde0: u64,
+    _va_base: u64,
+    _bytes: u64,
+) -> bool {
+    true
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3114,6 +3210,23 @@ pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
     _hw_chid: u32,
 ) -> nv_rs_abi::NvStatus {
     nv_rs_core::rmapi::status::OK
+}
+
+/// Returns `true` when `pci`'s GPU has an unresolved GM107 reset quarantine (or `pci` has no
+/// resolvable GPU ID, failing closed so callers do not retire live DMA mappings).
+/// Caller holds `nv_rs_rm_api_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn is_gm107_quarantined(pci: *mut core::ffi::c_void) -> bool {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return true;
+        }
+        with_rmapi_node_lock(|| (&*ptr::addr_of!(LIVE_ENGINES)).is_gm107_quarantined(gpu_id))
+    }
 }
 
 /// Records a GM107 PGRAPH-reset quarantine on `pci`'s GPU when a pre-activation boot/halt or
