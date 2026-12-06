@@ -230,6 +230,33 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels(uuid: *const [
     }
 }
 
+/// Returns `true` if `channel` is still tracked in `UVM_IFACE` (live or `teardown_failed`),
+/// requiring the C bridge to quarantine its USERD/GPFIFO backing rather than freeing it.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_channel_is_retained(channel: u64) -> bool {
+    unsafe {
+        if channel == 0 {
+            return false;
+        }
+        let _guard = LockGuard::acquire();
+        iface_mut().channel_exists(channel)
+    }
+}
+
+/// Returns `true` if `channel` is still live (not `teardown_failed`) under `tsg`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_channel_is_live(channel: u64, tsg: u64) -> bool {
+    unsafe {
+        if channel == 0 || tsg == 0 {
+            return false;
+        }
+        let _guard = LockGuard::acquire();
+        iface_mut().channel_is_live(channel, tsg)
+    }
+}
+
 /// Resolves the authoritative 16-byte GPU UUID owning `va_space` in the Rust UVM registry.
 #[unsafe(no_mangle)]
 #[inline(never)]
@@ -870,11 +897,19 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                     &scratch[..n],
                 ) {
                     crate::rmapi_node::SetPageDirOutcome::Ok => {
-                        if reserved_n > 0 {
+                        // Keep the newly reserved `(gpu_id, inst, phys_address)` records in
+                        // `channel_secondary_roots` for vidmem roots so deferred root eviction
+                        // always sees active/failed channels using `phys_address`, and drop
+                        // only the superseded `old_pde3` records once migration succeeded.
+                        if prev_hw_vidmem
+                            && old_pde3 != 0
+                            && (!vidmem_aperture || old_pde3 != phys_address)
+                            && n > 0
+                        {
                             crate::rmapi_node::release_channel_unconfirmed_root(
                                 gpu_id,
-                                &reserved_scratch[..reserved_n],
-                                phys_address,
+                                &scratch[..n],
+                                old_pde3,
                             );
                         }
                     }
@@ -1161,6 +1196,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                 let _ = iface.channel_destroy(h);
                                 return nv_rs_core::rmapi::status::NO_MEMORY.0;
                             };
+                            if !crate::rmapi_node::reserve_uvm_channel_initial_root_slot(
+                                gpu_id, pde3,
+                            ) {
+                                let _ = iface.channel_destroy(h);
+                                return nv_rs_core::rmapi::status::NO_MEMORY.0;
+                            }
                             match crate::rmapi_node::uvm_hw_map_range(
                                 gpu_id,
                                 pde3,
@@ -1194,6 +1235,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                 let _ = iface.channel_destroy(h);
                                 return 0x65;
                             };
+                            crate::rmapi_node::commit_uvm_channel_initial_root(
+                                gpu_id, inst_phys, pde3,
+                            );
                             let _ = iface.channel_set_hw(
                                 h, gpu_id, runlist, hw_tsg_id, inst_phys, userd_phys,
                             );

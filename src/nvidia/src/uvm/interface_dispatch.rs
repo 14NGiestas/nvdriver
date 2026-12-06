@@ -992,25 +992,44 @@ impl UvmInterfaceRegistry {
         va_space: u64,
         params: UvmGpuTsgAllocParams,
     ) -> Result<u64, NvStatus> {
-        if !self
+        let Some(vas_slot) = self
             .address_spaces
             .iter()
             .flatten()
-            .any(|s| s.handle == va_space)
-        {
+            .find(|s| s.handle == va_space)
+            .copied()
+        else {
             return Err(NV_ERR_INVALID_OBJECT_HANDLE);
-        }
+        };
+        let gpu_id = self
+            .devices
+            .iter()
+            .flatten()
+            .find(|d| d.handle == vas_slot.device_handle)
+            .and_then(|d| self.gpus[d.gpu_index])
+            .map(|g| g.desc.gpu_id);
         let handle = self.alloc_handle();
-        for slot in self.tsgs.iter_mut() {
-            if slot.is_none() {
-                *slot = Some(TsgSlot {
-                    handle,
-                    va_space_handle: va_space,
-                    engine_type: params.engine_type,
-                    engine_index: params.engine_index,
-                });
-                return Ok(handle);
+        for idx in 0..self.tsgs.len() {
+            if self.tsgs[idx].is_some() {
+                continue;
             }
+            let hw_tsg_id = (32 + idx) as u16;
+            let reserved_by_failed_ch = gpu_id.is_some_and(|gid| {
+                self.channels
+                    .iter()
+                    .flatten()
+                    .any(|c| c.teardown_failed && c.hw_gpu_id == gid && c.hw_tsg_id == hw_tsg_id)
+            });
+            if reserved_by_failed_ch {
+                continue;
+            }
+            self.tsgs[idx] = Some(TsgSlot {
+                handle,
+                va_space_handle: va_space,
+                engine_type: params.engine_type,
+                engine_index: params.engine_index,
+            });
+            return Ok(handle);
         }
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
     }
@@ -2179,6 +2198,23 @@ impl UvmInterfaceRegistry {
         n
     }
 
+    /// Returns `true` if `channel` is still tracked in the registry (either live or
+    /// `teardown_failed`), so the C bridge must quarantine rather than free its backing.
+    pub fn channel_exists(&self, channel: u64) -> bool {
+        channel != 0 && self.channels.iter().flatten().any(|c| c.handle == channel)
+    }
+
+    /// Returns `true` if `channel` is still live (not `teardown_failed`) under `tsg`.
+    pub fn channel_is_live(&self, channel: u64, tsg: u64) -> bool {
+        channel != 0
+            && tsg != 0
+            && self
+                .channels
+                .iter()
+                .flatten()
+                .any(|c| c.handle == channel && c.tsg_handle == tsg && !c.teardown_failed)
+    }
+
     /// Returns `true` if `gpu_id` still retains any channel whose hardware teardown failed.
     pub fn has_teardown_failed_channel_on_gpu(&self, gpu_id: u32) -> bool {
         self.channels
@@ -2267,7 +2303,7 @@ impl UvmInterfaceRegistry {
         let mut n = 0usize;
         let mut complete = true;
         for c in self.channels.iter().flatten() {
-            if c.hw_inst_phys == 0 {
+            if c.hw_inst_phys == 0 || c.teardown_failed {
                 continue;
             }
             let in_vas = self
@@ -3642,20 +3678,56 @@ mod tests {
         reg.channel_set_hw(ch1, 0, 6, 32, 0x20_0000, 0x90_0000);
         reg.channel_set_hw(ch2, 0, 6, 32, 0x21_0000, 0x91_0000);
 
-        // Once ch1 teardown fails, later runlist collections must never include ch1's USERD.
+        // Once ch1 teardown fails, later runlist collections must never include ch1's USERD,
+        // and destroying the TSG must NOT allow a newly allocated TSG on the same GPU to reuse
+        // hardware TSG ID 32 while ch1 remains unconfirmed.
+        assert!(reg.channel_is_live(ch1, tsg));
+        assert!(reg.channel_exists(ch1));
         reg.channel_mark_teardown_failed(ch1);
+        assert!(!reg.channel_is_live(ch1, tsg));
+        assert!(reg.channel_exists(ch1));
         let mut rl = [(0u16, 0u16, 0u64, 0u64); 8];
         let n = reg.collect_runlist_channels(0, 6, &mut rl);
         assert_eq!(n, 1);
         assert_eq!(rl[0].2, 0x21_0000);
         assert_eq!(rl[0].3, 0x91_0000);
 
-        // Quiescence purge drops ch1 and returns its instance address for root retirement.
+        assert_eq!(reg.channel_destroy(ch2), NvStatus::OK);
+        assert!(!reg.channel_exists(ch2));
+        assert_eq!(reg.tsg_destroy(tsg), NvStatus::OK);
+        assert!(reg.channel_exists(ch1));
+
+        let tsg2 = reg
+            .tsg_allocate(
+                vas,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+        let (_, _, _, _, _, _, hw_tsg_id2) = reg.tsg_hw_info(tsg2).unwrap();
+        assert_eq!(hw_tsg_id2, 33);
+
+        // Quiescence purge drops ch1, returns its instance address for root retirement,
+        // and frees hardware TSG ID 32 for subsequent reuse.
         let mut insts = [0u64; 8];
         let purged = reg.purge_teardown_failed_channels(0, &mut insts);
         assert_eq!(purged, 1);
         assert_eq!(insts[0], 0x20_0000);
         assert_eq!(reg.channel_hw_inst_phys(ch1), None);
-        assert_eq!(reg.channel_hw_inst_phys(ch2), Some((0, 0x21_0000)));
+        assert!(!reg.channel_exists(ch1));
+
+        let tsg3 = reg
+            .tsg_allocate(
+                vas,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+        let (_, _, _, _, _, _, hw_tsg_id3) = reg.tsg_hw_info(tsg3).unwrap();
+        assert_eq!(hw_tsg_id3, 32);
     }
 }

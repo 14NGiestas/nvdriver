@@ -14,6 +14,7 @@
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/vmalloc.h>
+#include "pci_driver.h"
 
 extern u32 nv_rs_uvm_iface_register_uvm_callbacks(size_t ops_cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_ops(void);
@@ -21,6 +22,8 @@ extern u32 nv_rs_uvm_iface_register_gpu(const u8 *uuid, void *out_info);
 extern void nv_rs_uvm_iface_unregister_gpu(const u8 *uuid);
 extern bool nv_rs_uvm_bridge_gpu_is_quiesced(const u8 *uuid);
 extern bool nv_rs_uvm_bridge_purge_quiesced_channels(const u8 *uuid);
+extern bool nv_rs_uvm_bridge_channel_is_retained(u64 channel);
+extern bool nv_rs_uvm_bridge_channel_is_live(u64 channel, u64 tsg);
 extern bool nv_rs_uvm_bridge_vas_gpu_uuid(u64 va_space, u8 *uuid_out);
 extern bool nv_rs_uvm_bridge_tsg_gpu_uuid(u64 tsg, u8 *uuid_out);
 extern u32 nv_rs_uvm_iface_session_create(u64 *session_out, void *platform_out);
@@ -107,6 +110,8 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_register_gpu);
 EXPORT_SYMBOL(nv_rs_uvm_iface_unregister_gpu);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_gpu_is_quiesced);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_purge_quiesced_channels);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_channel_is_retained);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_channel_is_live);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_vas_gpu_uuid);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_tsg_gpu_uuid);
 EXPORT_SYMBOL(nv_rs_uvm_iface_session_create);
@@ -276,8 +281,44 @@ static void nv_rs_uvm_release_retained_list_uuid(const u8 *uuid)
 				kvfree(entry->cpu_ptr);
 		}
 		kfree(entry);
-		module_put(THIS_MODULE);
+		nv_rs_retained_pin_put();
 	}
+}
+
+bool nv_rs_uvm_has_retained_backing_uuid(const u8 *uuid);
+bool nv_rs_uvm_has_retained_backing_uuid(const u8 *uuid)
+{
+	struct nv_rs_retained_uvm_backing *entry;
+	bool found = false;
+
+	if (!uuid)
+		return false;
+	mutex_lock(&nv_rs_retained_uvm_lock);
+	list_for_each_entry(entry, &nv_rs_retained_uvm_list, node) {
+		if (entry->has_uuid && memcmp(entry->uuid, uuid, sizeof(entry->uuid)) == 0) {
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&nv_rs_retained_uvm_lock);
+	return found;
+}
+
+bool nv_rs_uvm_has_unscoped_retained_backing(void);
+bool nv_rs_uvm_has_unscoped_retained_backing(void)
+{
+	struct nv_rs_retained_uvm_backing *entry;
+	bool found = false;
+
+	mutex_lock(&nv_rs_retained_uvm_lock);
+	list_for_each_entry(entry, &nv_rs_retained_uvm_list, node) {
+		if (!entry->has_uuid) {
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&nv_rs_retained_uvm_lock);
+	return found;
 }
 
 void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
@@ -285,7 +326,8 @@ void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid)
 {
 	if (!uuid)
 		return;
-	(void)nv_rs_uvm_bridge_purge_quiesced_channels(uuid);
+	if (nv_rs_uvm_bridge_purge_quiesced_channels(uuid))
+		nv_rs_pci_clear_pending_uvm_uuid(uuid);
 	nv_rs_uvm_release_retained_list_uuid(uuid);
 	mutex_lock(&nv_rs_quiesce_cb_lock);
 	if (nv_rs_uvm_quiesce_cb)
@@ -322,7 +364,7 @@ void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t
 		/* Pin nvidia_rs.ko while unconfirmed host DMA backing remains retained so
 		 * rmmod returns -EBUSY instead of unloading and leaking DMA-visible pages
 		 * before RM confirms quiescence or PCI disconnect/drain. */
-		__module_get(THIS_MODULE);
+		nv_rs_retained_pin_get();
 		list_add_tail(&entry->node, &nv_rs_retained_uvm_list);
 	}
 	mutex_unlock(&nv_rs_retained_uvm_lock);

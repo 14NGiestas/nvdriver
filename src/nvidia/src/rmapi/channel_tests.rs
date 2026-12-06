@@ -5824,6 +5824,31 @@ fn reserve_secondary_roots_succeeds_on_fresh_displaced_table_and_handles_oom() {
     assert!(!table.has_channel_using_root(GPU, 0x00a0_0000));
 }
 
+#[test]
+fn external_uvm_channel_initial_root_survives_sibling_eviction_until_retired() {
+    let mut table = Table::new();
+    let root_r = 0x00c0_0000u64;
+    let inst_a = 0x0050_0000u64;
+    let inst_b = 0x0050_1000u64;
+
+    assert!(table.reserve_external_channel_root_slot(GPU, root_r));
+    assert!(table.record_external_channel_root(GPU, inst_a, root_r));
+    assert!(table.has_channel_using_root(GPU, root_r));
+
+    // Parent VA space is destroyed while channel A failed teardown: root R is deferred.
+    table.mark_displaced_global_root(GPU, root_r, true);
+
+    // An unrelated channel B on the same GPU retires and triggers `evict_retired_displaced_roots`.
+    // Root R must NOT be forgotten or reclaimed while channel A's record remains live.
+    let mut eng = RecordingEngine::default();
+    table.retire_external_channel_instance(&mut eng, GPU, inst_b);
+    assert!(table.has_channel_using_root(GPU, root_r));
+
+    // Once channel A is retired/purged on quiescence, root R is finally evicted cleanly.
+    table.retire_external_channel_instance(&mut eng, GPU, inst_a);
+    assert!(!table.has_channel_using_root(GPU, root_r));
+}
+
 /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record
 /// exists this only checks that the path is given.
 #[test]

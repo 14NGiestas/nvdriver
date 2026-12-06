@@ -1708,11 +1708,22 @@ pub(crate) unsafe fn rm_vaspace_vram_root(_client: u32, _handle: u32) -> u64 {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn rm_has_live_channel_using_root(gpu_id: u32, root: u64) -> bool {
     unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if ptr.is_null() || root == 0 {
+        if root == 0 {
             return false;
         }
-        (&*ptr).classes.channels.has_channel_using_root(gpu_id, root)
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        let ptr = RMAPI_NODE_PTR;
+        let used = if ptr.is_null() {
+            false
+        } else {
+            (&*ptr).classes.channels.has_channel_using_root(gpu_id, root)
+        };
+        nv_rs_rmapi_node_unlock();
+        used
     }
 }
 
@@ -1720,6 +1731,65 @@ pub(crate) unsafe fn rm_has_live_channel_using_root(gpu_id: u32, root: u64) -> b
 pub(crate) unsafe fn rm_has_live_channel_using_root(_gpu_id: u32, _root: u64) -> bool {
     false
 }
+
+/// Pre-reserves secondary-root and displaced-root tracking capacity before binding an external
+/// UVM CE channel so initial root ownership can be recorded infallibly after bind.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn reserve_uvm_channel_initial_root_slot(gpu_id: u32, root: u64) -> bool {
+    unsafe {
+        if gpu_id == 0 || root == 0 {
+            return true;
+        }
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        let ptr = RMAPI_NODE_PTR;
+        let ok = if ptr.is_null() {
+            true
+        } else {
+            (&mut *ptr)
+                .classes
+                .channels
+                .reserve_external_channel_root_slot(gpu_id, root)
+        };
+        nv_rs_rmapi_node_unlock();
+        ok
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn reserve_uvm_channel_initial_root_slot(_gpu_id: u32, _root: u64) -> bool {
+    true
+}
+
+/// Records an external UVM CE channel's initial VRAM root ownership into `channel_secondary_roots`
+/// so deferred root eviction never reclaims the root while the channel is live or failed teardown.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn commit_uvm_channel_initial_root(gpu_id: u32, inst_addr: u64, root: u64) {
+    unsafe {
+        if gpu_id == 0 || inst_addr == 0 || root == 0 {
+            return;
+        }
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            let _ = (&mut *ptr)
+                .classes
+                .channels
+                .record_external_channel_root(gpu_id, inst_addr, root);
+        }
+        nv_rs_rmapi_node_unlock();
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn commit_uvm_channel_initial_root(_gpu_id: u32, _inst_addr: u64, _root: u64) {}
 
 /// Updates `installed_directory` ONLY for channels on `gpu_id` whose hardware instance blocks
 /// were rewritten by `uvm_hw_set_page_directory`. Caller holds `nv_rs_rm_api_lock`.
@@ -1730,14 +1800,22 @@ pub(crate) unsafe fn update_channel_installed_directories(
     dir: Option<nv_rs_core::rmapi::channel::PageDir>,
 ) {
     unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if ptr.is_null() || inst_addrs.is_empty() {
+        if inst_addrs.is_empty() {
             return;
         }
-        (&mut *ptr)
-            .classes
-            .channels
-            .update_installed_directory_for_instances(gpu_id, inst_addrs, dir);
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr)
+                .classes
+                .channels
+                .update_installed_directory_for_instances(gpu_id, inst_addrs, dir);
+        }
+        nv_rs_rmapi_node_unlock();
     }
 }
 
@@ -1758,14 +1836,22 @@ pub(crate) unsafe fn mark_displaced_global_root(
     destroy_engine_vas: bool,
 ) {
     unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if ptr.is_null() || gpu_id == 0 || root == 0 {
+        if gpu_id == 0 || root == 0 {
             return;
         }
-        (&mut *ptr)
-            .classes
-            .channels
-            .mark_displaced_global_root(gpu_id, root, destroy_engine_vas);
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr)
+                .classes
+                .channels
+                .mark_displaced_global_root(gpu_id, root, destroy_engine_vas);
+        }
+        nv_rs_rmapi_node_unlock();
     }
 }
 
@@ -1781,14 +1867,22 @@ pub(crate) unsafe fn mark_displaced_global_root(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn unmark_displaced_global_root(gpu_id: u32, root: u64) {
     unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if ptr.is_null() || gpu_id == 0 || root == 0 {
+        if gpu_id == 0 || root == 0 {
             return;
         }
-        (&mut *ptr)
-            .classes
-            .channels
-            .unmark_displaced_global_root(gpu_id, root);
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr)
+                .classes
+                .channels
+                .unmark_displaced_global_root(gpu_id, root);
+        }
+        nv_rs_rmapi_node_unlock();
     }
 }
 
@@ -2698,14 +2792,25 @@ pub(crate) unsafe fn reserve_channel_unconfirmed_root(
     inserted_out: &mut [u64],
 ) -> Option<usize> {
     unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if ptr.is_null() || gpu_id == 0 || root == 0 || inst_addrs.is_empty() {
+        if gpu_id == 0 || root == 0 || inst_addrs.is_empty() {
             return Some(0);
         }
-        (&mut *ptr)
-            .classes
-            .channels
-            .reserve_secondary_roots_for_instances(gpu_id, inst_addrs, root, inserted_out)
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        let ptr = RMAPI_NODE_PTR;
+        let res = if ptr.is_null() {
+            Some(0)
+        } else {
+            (&mut *ptr)
+                .classes
+                .channels
+                .reserve_secondary_roots_for_instances(gpu_id, inst_addrs, root, inserted_out)
+        };
+        nv_rs_rmapi_node_unlock();
+        res
     }
 }
 
@@ -2722,14 +2827,22 @@ pub(crate) unsafe fn reserve_channel_unconfirmed_root(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn release_channel_unconfirmed_root(gpu_id: u32, inst_addrs: &[u64], root: u64) {
     unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if ptr.is_null() || gpu_id == 0 || root == 0 || inst_addrs.is_empty() {
+        if gpu_id == 0 || root == 0 || inst_addrs.is_empty() {
             return;
         }
-        (&mut *ptr)
-            .classes
-            .channels
-            .release_reserved_secondary_roots(gpu_id, inst_addrs, root);
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr)
+                .classes
+                .channels
+                .release_reserved_secondary_roots(gpu_id, inst_addrs, root);
+        }
+        nv_rs_rmapi_node_unlock();
     }
 }
 

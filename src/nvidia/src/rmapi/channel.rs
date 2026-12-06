@@ -4491,6 +4491,64 @@ impl<A: RmAlloc> Table<A> {
                 .any(|r| r.gpu == gpu && r.root == root))
     }
 
+    /// Pre-checks that `displaced_global_roots` and `channel_secondary_roots` have capacity to
+    /// track an external UVM CE channel's initial VRAM root BEFORE hardware binding touches
+    /// page tables or CCSR.
+    pub fn reserve_external_channel_root_slot(&mut self, gpu: u32, root: u64) -> bool {
+        if gpu == 0 || root == 0 {
+            return true;
+        }
+        let already_displaced = self
+            .displaced_global_roots
+            .iter()
+            .flatten()
+            .any(|e| e.gpu == gpu && e.root == root);
+        if !already_displaced
+            && !self.displaced_global_roots.iter().any(Option::is_none)
+            && self.displaced_global_roots.alloc_slot().is_none()
+        {
+            return false;
+        }
+        self.channel_secondary_roots.iter().any(Option::is_none)
+            || self.channel_secondary_roots.alloc_slot().is_some()
+    }
+
+    /// Records `(gpu, instance_addr, root)` in `channel_secondary_roots` for a newly bound
+    /// external UVM CE channel so `has_channel_using_root` and `evict_retired_displaced_roots`
+    /// always account for its root ownership until `retire_external_channel_instance` runs.
+    pub fn record_external_channel_root(
+        &mut self,
+        gpu: u32,
+        instance_addr: u64,
+        root: u64,
+    ) -> bool {
+        if gpu == 0 || instance_addr == 0 || root == 0 {
+            return true;
+        }
+        if self
+            .channel_secondary_roots
+            .iter()
+            .flatten()
+            .any(|r| r.gpu == gpu && r.instance_addr == instance_addr && r.root == root)
+        {
+            return true;
+        }
+        let entry = ChannelSecondaryRoot {
+            gpu,
+            instance_addr,
+            root,
+        };
+        if let Some(slot) = self
+            .channel_secondary_roots
+            .iter_mut()
+            .find(|s| s.is_none())
+        {
+            *slot = Some(entry);
+            return true;
+        }
+        self.channel_secondary_roots.insert(entry).is_some()
+    }
+
     /// Reserves `channel_secondary_roots` tracking records for every non-zero instance in
     /// `inst_addrs` (and confirms `displaced_global_roots` has a slot for `(gpu, root)`) BEFORE
     /// writing any hardware PDB words. Newly inserted instance addresses are recorded into
