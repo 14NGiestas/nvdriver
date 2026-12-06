@@ -610,6 +610,12 @@ pub trait Engine {
     /// `0x139064 = 0x7ffff` (`_nv018452rm`) when the refcount reaches 0.
     fn p2p_mailbox_teardown(&mut self, _gpu_a: u32, _gpu_b: u32) {}
 
+    /// Evicts a displaced VRAM page directory root from the engine's global-context mapping cache.
+    fn forget_global_ctx_root(&mut self, _gpu: u32, _root: u64) {}
+
+    /// Reclaims an engine-owned Maxwell UVM root allocation after the last referencing channel retires.
+    fn destroy_uvm_vas(&mut self, _gpu: u32, _root: u64) {}
+
     /// Returns (lazily allocating) the GV100 MMU v2 root page directory (`PDE3`) for the
     /// GPU's RM-managed default VA space. Defaults to `self.dummy_page(gpu)` for offline mocks.
     fn default_page_dir(&mut self, gpu: u32) -> Option<u64> {
@@ -1054,6 +1060,20 @@ pub fn release_userd_orphan<A: RmAlloc>(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChannelSecondaryRoot {
+    gpu: u32,
+    instance_addr: u64,
+    root: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DisplacedGlobalRoot {
+    gpu: u32,
+    root: u64,
+    destroy_engine_vas: bool,
+}
+
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub groups: Slab<Group, 0, A>,
     pub shares: Slab<Share, 0, A>,
@@ -1064,6 +1084,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub unique: u32,
     runlist_fallbacks: [RunlistFallbackSlot; FALLBACK_GPU_SLOTS],
     retired_userds: DynVec<RetiredUserd, A>,
+    channel_secondary_roots: Slab<ChannelSecondaryRoot, 0, A>,
+    displaced_global_roots: Slab<DisplacedGlobalRoot, 0, A>,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -1166,6 +1188,8 @@ impl<A: RmAlloc> Table<A> {
             unique: 0,
             runlist_fallbacks: [const { RunlistFallbackSlot::empty() }; FALLBACK_GPU_SLOTS],
             retired_userds: DynVec::new(),
+            channel_secondary_roots: Slab::new(),
+            displaced_global_roots: Slab::new(),
         }
     }
 
@@ -1933,6 +1957,50 @@ impl<A: RmAlloc> Table<A> {
         let subcontexts = self
             .group(request.client, group_handle)
             .map_or(0, |group| group.subcontexts);
+        // Record any distinct secondary VEID VRAM page directories that `build_channel` will
+        // install into this channel's subcontext table so root-lifetime queries and global-ctx
+        // cache eviction keep them pinned until the channel retires.
+        if !legacy && subcontexts != 0 && instance.address != 0 {
+            for sec_veid in 0..64u32 {
+                if sec_veid == veid || ((subcontexts >> sec_veid) & 1) == 0 {
+                    continue;
+                }
+                let Some(sec_share) = self.shares.iter().flatten().find(|s| {
+                    s.client == request.client && s.group == group.handle && s.veid == sec_veid
+                }) else {
+                    continue;
+                };
+                let Ok(sec_space) = resolver.space(request.client, sec_share.space) else {
+                    continue;
+                };
+                let Some(sec_dir) = sec_space.directory else {
+                    continue;
+                };
+                if sec_dir.sysmem || sec_dir.address == 0 || sec_dir.address == directory.address {
+                    continue;
+                }
+                let already = self.channel_secondary_roots.iter().flatten().any(|r| {
+                    r.gpu == request.gpu
+                        && r.instance_addr == instance.address
+                        && r.root == sec_dir.address
+                });
+                if !already
+                    && self
+                        .channel_secondary_roots
+                        .insert(ChannelSecondaryRoot {
+                            gpu: request.gpu,
+                            instance_addr: instance.address,
+                            root: sec_dir.address,
+                        })
+                        .is_none()
+                {
+                    self.remove_secondary_roots_for_instance(request.gpu, instance.address);
+                    engine.instance_free(request.gpu, id, instance);
+                    cleanup_rm_group(self, engine);
+                    return status::NO_MEMORY;
+                }
+            }
+        }
         let built = self.build_channel(
             engine,
             os,
@@ -1960,6 +2028,7 @@ impl<A: RmAlloc> Table<A> {
             },
         );
         if built != status::OK {
+            self.remove_secondary_roots_for_instance(request.gpu, instance.address);
             engine.instance_free(request.gpu, id, instance);
             cleanup_rm_group(self, engine);
             return built;
@@ -3908,6 +3977,8 @@ impl<A: RmAlloc> Table<A> {
                 }
                 engine.instance_free(ch.gpu, ch.id, ch.instance);
                 self.channels[idx] = None;
+                self.remove_secondary_roots_for_instance(ch.gpu, ch.instance.address);
+                self.evict_retired_displaced_roots(engine, ch.gpu);
                 if ch.userd_aperture == Aperture::Video
                     || (ch.userd_aperture == Aperture::SystemCoherent && ch.userd_pages != 0)
                 {
@@ -4264,6 +4335,8 @@ impl<A: RmAlloc> Table<A> {
         } else {
             engine.instance_free(channel.gpu, channel.id, channel.instance);
             self.channels[index] = None;
+            self.remove_secondary_roots_for_instance(channel.gpu, channel.instance.address);
+            self.evict_retired_displaced_roots(engine, channel.gpu);
         }
         // kchangrpRemoveChannel: an empty group has no runlist.
         if self.member_count(client, group_handle) == 0 {
@@ -4400,15 +4473,101 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Returns `true` if any live channel on `gpu` still uses `root` as its installed
-    /// VRAM page directory.
+    /// primary or secondary VEID VRAM page directory.
     pub fn has_channel_using_root(&self, gpu: u32, root: u64) -> bool {
         root != 0
-            && self.channels.iter().flatten().any(|ch| {
+            && (self.channels.iter().flatten().any(|ch| {
                 ch.gpu == gpu
                     && ch
                         .installed_directory
                         .is_some_and(|d| !d.sysmem && d.address == root)
-            })
+            }) || self
+                .channel_secondary_roots
+                .iter()
+                .flatten()
+                .any(|r| r.gpu == gpu && r.root == root))
+    }
+
+    /// Updates `installed_directory` ONLY for channels on `gpu` whose hardware instance block
+    /// addresses appear in `inst_addrs` (after `uvm_hw_set_page_directory` rewrote them).
+    pub fn update_installed_directory_for_instances(
+        &mut self,
+        gpu: u32,
+        inst_addrs: &[u64],
+        dir: Option<PageDir>,
+    ) {
+        if gpu == 0 || inst_addrs.is_empty() {
+            return;
+        }
+        let next = dir.filter(|d| d.address != 0);
+        for ch in self.channels.iter_mut().flatten() {
+            if ch.gpu == gpu
+                && ch.instance.address != 0
+                && inst_addrs.contains(&ch.instance.address)
+            {
+                ch.installed_directory = next;
+            }
+        }
+    }
+
+    /// Records a displaced VRAM root that could not yet be evicted (or destroyed as an
+    /// engine-owned root) because a live RM channel still references it; once the last
+    /// referencing channel retires, `evict_retired_displaced_roots` evicts it.
+    pub fn mark_displaced_global_root(&mut self, gpu: u32, root: u64, destroy_engine_vas: bool) {
+        if gpu == 0 || root == 0 {
+            return;
+        }
+        for entry in self.displaced_global_roots.iter_mut().flatten() {
+            if entry.gpu == gpu && entry.root == root {
+                entry.destroy_engine_vas |= destroy_engine_vas;
+                return;
+            }
+        }
+        let _ = self.displaced_global_roots.insert(DisplacedGlobalRoot {
+            gpu,
+            root,
+            destroy_engine_vas,
+        });
+    }
+
+    /// Clears a displaced-root eviction marker if `root` becomes actively owned again.
+    pub fn unmark_displaced_global_root(&mut self, gpu: u32, root: u64) {
+        if gpu == 0 || root == 0 {
+            return;
+        }
+        for slot in self.displaced_global_roots.iter_mut() {
+            if slot.is_some_and(|e| e.gpu == gpu && e.root == root) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn remove_secondary_roots_for_instance(&mut self, gpu: u32, instance_addr: u64) {
+        if instance_addr == 0 {
+            return;
+        }
+        for slot in self.channel_secondary_roots.iter_mut() {
+            if slot.is_some_and(|r| r.gpu == gpu && r.instance_addr == instance_addr) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Evicts any displaced global-context roots on `gpu` that no longer have a live channel
+    /// referencing them.
+    pub fn evict_retired_displaced_roots(&mut self, engine: &mut dyn Engine, gpu: u32) {
+        for idx in 0..self.displaced_global_roots.len() {
+            let Some(entry) = self.displaced_global_roots[idx] else {
+                continue;
+            };
+            if entry.gpu == gpu && !self.has_channel_using_root(gpu, entry.root) {
+                self.displaced_global_roots[idx] = None;
+                engine.forget_global_ctx_root(gpu, entry.root);
+                if entry.destroy_engine_vas {
+                    engine.destroy_uvm_vas(gpu, entry.root);
+                }
+            }
+        }
     }
 }
 
@@ -6132,5 +6291,241 @@ mod unit_tests {
                 scatter_id: 0,
             }
         ));
+    }
+
+    #[test]
+    fn displaced_roots_and_secondary_veid_roots_evict_on_channel_retire() {
+        struct EvictEngine {
+            inner: ScheduleRetryEngine,
+            forgotten: [(u32, u64); 4],
+            forgotten_len: usize,
+            destroyed: [(u32, u64); 4],
+            destroyed_len: usize,
+        }
+        impl Engine for EvictEngine {
+            fn present(&self, g: u32) -> bool {
+                self.inner.present(g)
+            }
+            fn kernel_ids(&mut self, g: u32) -> KernelIds {
+                self.inner.kernel_ids(g)
+            }
+            fn engine_runlist(&mut self, g: u32, e: u32) -> Option<u32> {
+                self.inner.engine_runlist(g, e)
+            }
+            fn ramfc_policy(&mut self, g: u32) -> RamfcPolicy {
+                self.inner.ramfc_policy(g)
+            }
+            fn timestamp(&mut self, g: u32) -> [u32; 2] {
+                self.inner.timestamp(g)
+            }
+            fn dummy_page(&mut self, g: u32) -> Option<u64> {
+                self.inner.dummy_page(g)
+            }
+            fn method_buffers_alloc(
+                &mut self,
+                g: u32,
+                grp: u32,
+            ) -> Result<[u64; RUNQUEUES], NvStatus> {
+                self.inner.method_buffers_alloc(g, grp)
+            }
+            fn method_buffers_free(&mut self, g: u32, grp: u32) {
+                self.inner.method_buffers_free(g, grp);
+            }
+            fn instance_alloc(&mut self, g: u32, ch: u32) -> Result<Instance, NvStatus> {
+                self.inner.instance_alloc(g, ch)
+            }
+            fn instance_free(&mut self, g: u32, ch: u32, i: Instance) {
+                self.inner.instance_free(g, ch, i);
+            }
+            fn instance_begin(&mut self, g: u32, i: Instance, p: Phase) -> NvStatus {
+                self.inner.instance_begin(g, i, p)
+            }
+            fn instance_end(&mut self, g: u32, i: Instance, p: Phase) {
+                self.inner.instance_end(g, i, p);
+            }
+            fn instance_zero(&mut self, g: u32, i: Instance, o: u32, b: u32) -> NvStatus {
+                self.inner.instance_zero(g, i, o, b)
+            }
+            fn instance_write(&mut self, g: u32, i: Instance, w: &[(u32, u32)]) -> NvStatus {
+                self.inner.instance_write(g, i, w)
+            }
+            fn instance_write64(&mut self, g: u32, i: Instance, o: u32, v: u64) -> NvStatus {
+                self.inner.instance_write64(g, i, o, v)
+            }
+            fn instance_flush(&mut self, g: u32, i: Instance) {
+                self.inner.instance_flush(g, i);
+            }
+            fn instance_modify(&mut self, g: u32, i: Instance, o: u32, c: u32, s: u32) -> NvStatus {
+                self.inner.instance_modify(g, i, o, c, s)
+            }
+            fn userd_clear(&mut self, g: u32, a: u64, b: u32) -> NvStatus {
+                self.inner.userd_clear(g, a, b)
+            }
+            fn bind(&mut self, g: u32, c: u32, w: u32) -> NvStatus {
+                self.inner.bind(g, c, w)
+            }
+            fn enable(&mut self, g: u32, c: u32) -> NvStatus {
+                self.inner.enable(g, c)
+            }
+            fn disable(&mut self, g: u32, c: u32) -> NvStatus {
+                self.inner.disable(g, c)
+            }
+            fn channel_idle(&mut self, g: u32, c: u32) {
+                self.inner.channel_idle(g, c);
+            }
+            fn unbind(&mut self, g: u32, c: u32) -> NvStatus {
+                self.inner.unbind(g, c)
+            }
+            fn channel_status(&mut self, g: u32, c: u32) -> u32 {
+                self.inner.channel_status(g, c)
+            }
+            fn bus_flush(&mut self, g: u32) {
+                self.inner.bus_flush(g);
+            }
+            fn runlist_flush(&mut self, g: u32) {
+                self.inner.runlist_flush(g);
+            }
+            fn runlist_begin(&mut self, g: u32, r: u32) -> NvStatus {
+                self.inner.runlist_begin(g, r)
+            }
+            fn runlist_group(&mut self, g: u32, h: [u32; 4]) -> NvStatus {
+                self.inner.runlist_group(g, h)
+            }
+            fn runlist_channel(&mut self, g: u32, e: [u32; 4]) -> NvStatus {
+                self.inner.runlist_channel(g, e)
+            }
+            fn runlist_submit(&mut self, g: u32, r: u32) -> NvStatus {
+                self.inner.runlist_submit(g, r)
+            }
+            fn timeslice_fields(&mut self, g: u32, u: u64) -> Result<(u8, u8), NvStatus> {
+                self.inner.timeslice_fields(g, u)
+            }
+            fn set_timeslice(&mut self, g: u32, r: Option<u32>, grp: u32, u: u64) -> NvStatus {
+                self.inner.set_timeslice(g, r, grp, u)
+            }
+            fn preempt_group(&mut self, g: u32, grp: u32, w: bool, t: Option<u32>) -> NvStatus {
+                self.inner.preempt_group(g, grp, w, t)
+            }
+            fn gr_object_alloc(&mut self, g: u32, o: &GrObject) -> NvStatus {
+                self.inner.gr_object_alloc(g, o)
+            }
+            fn gr_object_free(&mut self, g: u32, o: &GrObject) {
+                self.inner.gr_object_free(g, o);
+            }
+            fn gr_context_buffers(
+                &mut self,
+                g: u32,
+                grp: u32,
+                b: &mut [ContextBuffer; CONTEXT_BUFFERS],
+            ) -> Result<usize, NvStatus> {
+                self.inner.gr_context_buffers(g, grp, b)
+            }
+            fn forget_global_ctx_root(&mut self, gpu: u32, root: u64) {
+                self.forgotten[self.forgotten_len] = (gpu, root);
+                self.forgotten_len += 1;
+            }
+            fn destroy_uvm_vas(&mut self, gpu: u32, root: u64) {
+                self.destroyed[self.destroyed_len] = (gpu, root);
+                self.destroyed_len += 1;
+            }
+        }
+
+        let mut table = Table::new();
+        let client = 0xc1d0_0009;
+        let ch1 = 0x11u32;
+        let ch2 = 0x12u32;
+        let mk_ch = |handle: u32, id: u32, inst: u64, root: u64| Channel {
+            client,
+            handle,
+            group: 0,
+            gpu: 5,
+            physical: 0,
+            share: 0,
+            space: 0,
+            veid: 0,
+            id,
+            cid: id,
+            runlist: 0,
+            runlist_set: true,
+            runqueue: 0,
+            flag_3b0: false,
+            instance: Instance {
+                address: inst,
+                aperture: Aperture::Video,
+            },
+            userd_memory: 0,
+            internal_userd: false,
+            pascal_bar1_userd: false,
+            userd_base: 0,
+            userd: 0,
+            userd_aperture: Aperture::Video,
+            userd_pages: 0,
+            gpfifo: 0,
+            entries: 16,
+            notifier: None,
+            token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
+            disables: 0,
+            bound: false,
+            enabled: false,
+            on_runlist: false,
+            enable_staged: false,
+            context_bound: false,
+            rm_group: 0,
+            retire_pending: false,
+            installed_directory: Some(PageDir {
+                address: root,
+                entries: 512,
+                sysmem: false,
+            }),
+        };
+        table.channels.insert(mk_ch(ch1, 1, 0x1000, 0xaa_0000));
+        table.channels.insert(mk_ch(ch2, 2, 0x2000, 0xaa_0000));
+        table.channel_secondary_roots.insert(ChannelSecondaryRoot {
+            gpu: 5,
+            instance_addr: 0x1000,
+            root: 0xbb_0000,
+        });
+
+        assert!(table.has_channel_using_root(5, 0xaa_0000));
+        assert!(table.has_channel_using_root(5, 0xbb_0000));
+        // Rewrite only ch1's hardware instance block to 0xcc_0000; ch2 remains on 0xaa_0000.
+        table.update_installed_directory_for_instances(
+            5,
+            &[0x1000],
+            Some(PageDir {
+                address: 0xcc_0000,
+                entries: 512,
+                sysmem: false,
+            }),
+        );
+        assert!(table.has_channel_using_root(5, 0xaa_0000));
+        assert!(table.has_channel_using_root(5, 0xcc_0000));
+
+        // Mark 0xaa_0000 (engine-owned) and 0xbb_0000 (secondary VEID) displaced.
+        table.mark_displaced_global_root(5, 0xaa_0000, true);
+        table.mark_displaced_global_root(5, 0xbb_0000, false);
+
+        let mut eng = EvictEngine {
+            inner: ScheduleRetryEngine::new(None),
+            forgotten: [(0, 0); 4],
+            forgotten_len: 0,
+            destroyed: [(0, 0); 4],
+            destroyed_len: 0,
+        };
+        // Freeing ch1 retires secondary root 0xbb_0000, while ch2 keeps 0xaa_0000 pinned.
+        table.channel_free(&mut eng, client, ch1);
+        assert!(!table.has_channel_using_root(5, 0xbb_0000));
+        assert!(table.has_channel_using_root(5, 0xaa_0000));
+        assert_eq!(&eng.forgotten[..eng.forgotten_len], &[(5, 0xbb_0000)]);
+        assert_eq!(eng.destroyed_len, 0);
+
+        // Freeing ch2 retires the last user of 0xaa_0000, triggering both forget and destroy.
+        table.channel_free(&mut eng, client, ch2);
+        assert!(!table.has_channel_using_root(5, 0xaa_0000));
+        assert_eq!(
+            &eng.forgotten[..eng.forgotten_len],
+            &[(5, 0xbb_0000), (5, 0xaa_0000)]
+        );
+        assert_eq!(&eng.destroyed[..eng.destroyed_len], &[(5, 0xaa_0000)]);
     }
 }

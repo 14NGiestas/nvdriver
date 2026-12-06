@@ -2462,6 +2462,14 @@ fn boot_maxwell_pascal_pre_gsp(
     if !runtime || level == 0 || !matches!(profile.id, ChipId::Gm107 | ChipId::Gp100) {
         return boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
     }
+    // If a prior GM107 golden-context abort could not confirm PGRAPH reset, confirm reset on
+    // this exact GPU BEFORE allocating or programming the runtime flush page or enabling DMA.
+    #[cfg(not(nv_rs_edu_guest))]
+    if profile.id == ChipId::Gm107 {
+        let _api = unsafe { ApiGuard::acquire() };
+        let _reg = unsafe { lease.lock_register_io() }?;
+        unsafe { crate::rmapi_node::clear_gm107_quarantine(lease.pci_token())? };
+    }
     let mut guard = unsafe { lease.lock_register_io()? };
     let owner_slot = crate::gpu_registry::key_for(lease)?.index() as usize;
     PascalFlushOwnerStore::prepare(owner_slot, &mut guard)?;
@@ -2805,6 +2813,22 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     use nv_rs_core::gpu::legacy_hal::{mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
     let pci = lease.pci_token();
+    if level == 0 {
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_LEGACY_CHIP, profile.hal_index);
+            nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 1);
+        }
+        return Err(-95);
+    }
+    // If a prior GM107 golden-context abort could not confirm PGRAPH reset, confirm reset on
+    // this exact GPU BEFORE enabling bus mastering, loading firmware, booting FECS/GPCCS, or
+    // reusing scratch VRAM.
+    #[cfg(not(nv_rs_edu_guest))]
+    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
+        let _api = unsafe { ApiGuard::acquire() };
+        let _reg = unsafe { lease.lock_register_io() }?;
+        unsafe { crate::rmapi_node::clear_gm107_quarantine(pci)? };
+    }
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
@@ -2812,17 +2836,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let _ = nv_rs_pci_bus_master(pci, true);
         nv_rs_bringup_note(pci, NOTE_LEGACY_CHIP, profile.hal_index);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 1);
-    }
-    if level == 0 {
-        return Err(-95);
-    }
-    // If a prior GM107 golden-context abort could not confirm PGRAPH reset, confirm reset on
-    // this exact GPU BEFORE loading firmware, booting FECS/GPCCS, or reusing scratch VRAM.
-    #[cfg(not(nv_rs_edu_guest))]
-    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
-        let _api = unsafe { ApiGuard::acquire() };
-        let _reg = unsafe { lease.lock_register_io() }?;
-        unsafe { crate::rmapi_node::clear_gm107_quarantine(pci)? };
     }
     // Load the Maxwell/Pascal pre-GSP firmware pack (gm20x.fw / gp100.fw / gp10x.fw) in
     // sleepable context before locking BAR0 register I/O.

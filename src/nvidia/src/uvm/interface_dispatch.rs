@@ -159,6 +159,17 @@ struct DeviceSlot {
     prefetch_faults_enabled: bool,
 }
 
+/// Snapshot of all VRAM root physical addresses owned or referenced by a VA space prior to teardown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VasCleanupRoots {
+    pub gpu_id: u32,
+    pub hw_root: u64,
+    pub committed_root: u64,
+    pub rm_root: u64,
+    pub last_vram_pde3: u64,
+    pub engine_owned_root: u64,
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct AddressSpaceSlot {
@@ -174,6 +185,7 @@ struct AddressSpaceSlot {
     hw_pde3: u64,
     hw_pde3_vidmem: bool,
     hw_pde0: u64,
+    last_vram_pde3: u64,
     engine_owned_root: u64,
     user_client: u32,
     user_va_space: u32,
@@ -738,6 +750,7 @@ impl UvmInterfaceRegistry {
                     hw_pde3: 0,
                     hw_pde3_vidmem: false,
                     hw_pde0: 0,
+                    last_vram_pde3: 0,
                     engine_owned_root: 0,
                     user_client: 0,
                     user_va_space: 0,
@@ -1456,6 +1469,14 @@ impl UvmInterfaceRegistry {
             .map(|g| g.desc.uuid)
     }
 
+    /// Returns the `gpu_id` for a probed GPU UUID (even after `unregister_gpu`).
+    pub fn gpu_id_by_uuid(&self, uuid: &[u8; 16]) -> Option<u32> {
+        self.find_gpu_index(uuid)
+            .and_then(|i| self.gpus[i].as_ref())
+            .map(|g| g.desc.gpu_id)
+            .filter(|&id| id != 0)
+    }
+
     /// `nvUvmInterfaceDupAllocation` (`nv_uvm_interface.c:726-750`).
     pub fn dup_allocation(
         &mut self,
@@ -1763,7 +1784,29 @@ impl UvmInterfaceRegistry {
                 slot.hw_pde3 = pde3;
                 slot.hw_pde3_vidmem = pde3 != 0;
                 slot.hw_pde0 = pde0;
+                slot.last_vram_pde3 = pde3;
                 slot.engine_owned_root = pde3;
+                return;
+            }
+        }
+    }
+
+    /// Returns the most recent VRAM `PDE3` root installed on `va_space` (`0` if unset or
+    /// detached), preserved across `VRAM -> sysmem` transitions so a later `sysmem -> VRAM`
+    /// switch can still copy RM's `PDE3[0]` subtree.
+    pub fn vas_last_vram_pde3(&self, va_space: u64) -> u64 {
+        self.address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == va_space)
+            .map_or(0, |s| s.last_vram_pde3)
+    }
+
+    /// Clears `last_vram_pde3` when `unset_page_directory` detaches the VA space.
+    pub fn clear_vas_last_vram_pde3(&mut self, va_space: u64) {
+        for slot in self.address_spaces.iter_mut().flatten() {
+            if slot.handle == va_space {
+                slot.last_vram_pde3 = 0;
                 return;
             }
         }
@@ -1788,6 +1831,7 @@ impl UvmInterfaceRegistry {
             }
             if (vas.hw_pde3_vidmem && vas.hw_pde3 == root)
                 || (vas.page_dir_vidmem && vas.page_dir_phys == Some(root))
+                || vas.last_vram_pde3 == root
                 || vas.engine_owned_root == root
             {
                 return true;
@@ -1816,14 +1860,14 @@ impl UvmInterfaceRegistry {
             .is_some_and(|s| s.hw_pde3 != 0 && s.hw_pde3_vidmem)
     }
 
-    /// Returns `(gpu_id, hw_pde3, committed_vidmem_root, engine_owned_root)` for a VA space,
-    /// consulting `rm_root(user_client, user_va_space)` when an aliased external handle has not
-    /// committed a directory directly through this UVM handle.
+    /// Returns all VRAM roots owned or referenced by `va_space`, always consulting
+    /// `rm_root(user_client, user_va_space)` for external handles even when this UVM handle
+    /// also has a local `committed_root` (an alias may have replaced the shared RM root).
     pub fn vas_roots_for_cleanup_with<F>(
         &self,
         va_space: u64,
         mut rm_root: F,
-    ) -> Option<(u32, u64, u64, u64)>
+    ) -> Option<VasCleanupRoots>
     where
         F: FnMut(u32, u32) -> u64,
     {
@@ -1833,30 +1877,38 @@ impl UvmInterfaceRegistry {
             .flatten()
             .find(|s| s.handle == va_space)?;
         let (gpu_id, _) = self.device_hw_ids(vas.device_handle)?;
-        let mut committed = if vas.page_dir_vidmem {
+        let committed_root = if vas.page_dir_vidmem {
             vas.page_dir_phys.unwrap_or(0)
         } else {
             0
         };
-        if committed == 0 && vas.user_client != 0 && vas.user_va_space != 0 {
-            committed = rm_root(vas.user_client, vas.user_va_space);
-        }
+        let resolved_rm_root = if vas.user_client != 0 && vas.user_va_space != 0 {
+            rm_root(vas.user_client, vas.user_va_space)
+        } else {
+            0
+        };
         let hw_root = if vas.hw_pde3_vidmem { vas.hw_pde3 } else { 0 };
-        Some((gpu_id, hw_root, committed, vas.engine_owned_root))
+        Some(VasCleanupRoots {
+            gpu_id,
+            hw_root,
+            committed_root,
+            rm_root: resolved_rm_root,
+            last_vram_pde3: vas.last_vram_pde3,
+            engine_owned_root: vas.engine_owned_root,
+        })
     }
 
-    /// Returns `(gpu_id, hw_pde3, committed_vidmem_root, engine_owned_root)` for a VA space.
-    pub fn vas_roots_for_cleanup(&self, va_space: u64) -> Option<(u32, u64, u64, u64)> {
+    /// Returns all VRAM roots owned or referenced by `va_space` without RM lookup.
+    pub fn vas_roots_for_cleanup(&self, va_space: u64) -> Option<VasCleanupRoots> {
         self.vas_roots_for_cleanup_with(va_space, |_, _| 0)
     }
 
-    /// Collects `(gpu_id, hw_pde3, committed_vidmem_root, engine_owned_root)` for all VA spaces
-    /// owned by `device`, prior to cascade removal, consulting `rm_root` for aliased external
-    /// handles.
+    /// Collects cleanup roots for all VA spaces owned by `device`, prior to cascade removal,
+    /// always consulting `rm_root` for external handles.
     pub fn collect_device_vas_roots_with<F>(
         &self,
         device: u64,
-        out: &mut [(u32, u64, u64, u64)],
+        out: &mut [VasCleanupRoots],
         mut rm_root: F,
     ) -> usize
     where
@@ -1868,35 +1920,42 @@ impl UvmInterfaceRegistry {
         let mut n = 0usize;
         for vas in self.address_spaces.iter().flatten() {
             if vas.device_handle == device && n < out.len() {
-                let mut committed = if vas.page_dir_vidmem {
+                let committed_root = if vas.page_dir_vidmem {
                     vas.page_dir_phys.unwrap_or(0)
                 } else {
                     0
                 };
-                if committed == 0 && vas.user_client != 0 && vas.user_va_space != 0 {
-                    committed = rm_root(vas.user_client, vas.user_va_space);
-                }
+                let resolved_rm_root = if vas.user_client != 0 && vas.user_va_space != 0 {
+                    rm_root(vas.user_client, vas.user_va_space)
+                } else {
+                    0
+                };
                 let hw_root = if vas.hw_pde3_vidmem { vas.hw_pde3 } else { 0 };
-                out[n] = (gpu_id, hw_root, committed, vas.engine_owned_root);
+                out[n] = VasCleanupRoots {
+                    gpu_id,
+                    hw_root,
+                    committed_root,
+                    rm_root: resolved_rm_root,
+                    last_vram_pde3: vas.last_vram_pde3,
+                    engine_owned_root: vas.engine_owned_root,
+                };
                 n += 1;
             }
         }
         n
     }
 
-    /// Collects `(gpu_id, hw_pde3, committed_vidmem_root, engine_owned_root)` for all VA spaces
-    /// owned by `device`, prior to cascade removal.
-    pub fn collect_device_vas_roots(&self, device: u64, out: &mut [(u32, u64, u64, u64)]) -> usize {
+    /// Collects cleanup roots for all VA spaces owned by `device`, prior to cascade removal.
+    pub fn collect_device_vas_roots(&self, device: u64, out: &mut [VasCleanupRoots]) -> usize {
         self.collect_device_vas_roots_with(device, out, |_, _| 0)
     }
 
-    /// Collects `(gpu_id, hw_pde3, committed_vidmem_root, engine_owned_root)` for all VA spaces
-    /// across all devices in `session`, prior to cascade removal, consulting `rm_root` for
-    /// aliased external handles.
+    /// Collects cleanup roots for all VA spaces across all devices in `session`, prior to
+    /// cascade removal, consulting `rm_root` for external handles.
     pub fn collect_session_vas_roots_with<F>(
         &self,
         session: u64,
-        out: &mut [(u32, u64, u64, u64)],
+        out: &mut [VasCleanupRoots],
         mut rm_root: F,
     ) -> usize
     where
@@ -1911,13 +1970,8 @@ impl UvmInterfaceRegistry {
         n
     }
 
-    /// Collects `(gpu_id, hw_pde3, committed_vidmem_root, engine_owned_root)` for all VA spaces
-    /// across all devices in `session`, prior to cascade removal.
-    pub fn collect_session_vas_roots(
-        &self,
-        session: u64,
-        out: &mut [(u32, u64, u64, u64)],
-    ) -> usize {
+    /// Collects cleanup roots for all VA spaces across all devices in `session`.
+    pub fn collect_session_vas_roots(&self, session: u64, out: &mut [VasCleanupRoots]) -> usize {
         self.collect_session_vas_roots_with(session, out, |_, _| 0)
     }
 
@@ -2101,8 +2155,11 @@ impl UvmInterfaceRegistry {
     }
 
     /// Collects all hardware instance-block VRAM physical addresses belonging to `va_space`.
-    pub fn collect_vas_channel_insts(&self, va_space: u64, out: &mut [u64]) -> usize {
+    /// Returns `(count, complete)` where `complete == false` signals that `out` was too small
+    /// to capture every bound channel (caller must abort rather than performing a partial switch).
+    pub fn collect_vas_channel_insts(&self, va_space: u64, out: &mut [u64]) -> (usize, bool) {
         let mut n = 0usize;
+        let mut complete = true;
         for c in self.channels.iter().flatten() {
             if c.hw_inst_phys == 0 {
                 continue;
@@ -2112,20 +2169,29 @@ impl UvmInterfaceRegistry {
                 .iter()
                 .flatten()
                 .any(|t| t.handle == c.tsg_handle && t.va_space_handle == va_space);
-            if in_vas && n < out.len() {
-                out[n] = c.hw_inst_phys;
-                n += 1;
+            if in_vas {
+                if n < out.len() {
+                    out[n] = c.hw_inst_phys;
+                    n += 1;
+                } else {
+                    complete = false;
+                }
             }
         }
-        n
+        (n, complete)
     }
 
     /// Updates `hw_pde3` and its aperture on a VA space after `nvUvmInterfaceSetPageDirectory`.
+    /// Preserves `last_vram_pde3` across `VRAM -> sysmem` transitions so a subsequent
+    /// `sysmem -> VRAM` switch still copies RM's `PDE3[0]` subtree.
     pub fn set_vas_hw_pde3_with_aperture(&mut self, va_space: u64, new_pde3: u64, vidmem: bool) {
         for slot in self.address_spaces.iter_mut().flatten() {
             if slot.handle == va_space {
                 slot.hw_pde3 = new_pde3;
                 slot.hw_pde3_vidmem = new_pde3 != 0 && vidmem;
+                if new_pde3 != 0 && vidmem {
+                    slot.last_vram_pde3 = new_pde3;
+                }
                 return;
             }
         }
@@ -3274,17 +3340,28 @@ mod tests {
             reg.vas_hw_info(vas_int),
             Some((7, 0xffff_8880_0000_0000, 0x30_0000, 0x20_0000))
         );
-        // Cleanup does not treat sysmem hw_pde3 as a VRAM global-context root.
+        // Cleanup does not treat sysmem hw_pde3 as a VRAM global-context root, while preserving
+        // `last_vram_pde3` for a subsequent `sysmem -> VRAM` transition.
+        assert_eq!(reg.vas_last_vram_pde3(vas_int), 0x10_0000);
         assert_eq!(
             reg.vas_roots_for_cleanup(vas_int),
-            Some((7, 0, 0, 0x10_0000))
+            Some(VasCleanupRoots {
+                gpu_id: 7,
+                hw_root: 0,
+                committed_root: 0,
+                rm_root: 0,
+                last_vram_pde3: 0x10_0000,
+                engine_owned_root: 0x10_0000,
+            })
         );
-        // Subsequent vidmem SET restores vidmem aperture.
+        // Subsequent vidmem SET restores vidmem aperture and updates `last_vram_pde3`.
         reg.set_vas_hw_pde3_with_aperture(vas_int, 0x40_0000, true);
         assert!(reg.vas_hw_root_is_vidmem(vas_int));
+        assert_eq!(reg.vas_last_vram_pde3(vas_int), 0x40_0000);
 
-        // Two sessions duping aliased RM handles for the same space_id (root 0x50_0000):
-        // only s1 commits via SetPageDirectory, s2 resolves 0x50_0000 via RM.
+        // Two sessions duping aliased RM handles for the same space_id:
+        // s1 originally commits 0x50_0000 locally, then an alias switches RM to 0x60_0000.
+        // Cleanup MUST capture BOTH the local committed root (0x50_0000) and RM root (0x60_0000).
         let (vas1, _) = reg.dup_address_space(d1, 0xc1d0_0001, 0x1001).unwrap();
         let (_vas2, _) = reg.dup_address_space(d2, 0xc1d0_0002, 0x2002).unwrap();
         reg.set_page_directory(vas1, 0x50_0000, 512, true, 0)
@@ -3293,25 +3370,90 @@ mod tests {
 
         let rm_lookup = |cli: u32, h: u32| -> u64 {
             if (cli == 0xc1d0_0001 && h == 0x1001) || (cli == 0xc1d0_0002 && h == 0x2002) {
-                0x50_0000
+                0x60_0000
             } else {
                 0
             }
         };
 
-        // Tear down s1: surviving s2 still resolves 0x50_0000 via rm_lookup, so root stays live.
-        let mut s1_roots = [(0u32, 0u64, 0u64, 0u64); 8];
+        // Tear down s1: snapshot captures both local 0x50_0000 and aliased RM 0x60_0000;
+        // surviving s2 still resolves 0x60_0000 via rm_lookup, so 0x60_0000 stays live.
+        let mut s1_roots = [VasCleanupRoots::default(); 8];
         let n1 = reg.collect_session_vas_roots_with(s1, &mut s1_roots, rm_lookup);
         assert_eq!(n1, 2);
+        assert_eq!(
+            s1_roots[1],
+            VasCleanupRoots {
+                gpu_id: 7,
+                hw_root: 0x50_0000,
+                committed_root: 0x50_0000,
+                rm_root: 0x60_0000,
+                last_vram_pde3: 0x50_0000,
+                engine_owned_root: 0,
+            }
+        );
         assert_eq!(reg.session_destroy(s1), NvStatus::OK);
-        assert!(reg.any_vas_uses_root_with(7, 0x50_0000, rm_lookup));
+        assert!(reg.any_vas_uses_root_with(7, 0x60_0000, rm_lookup));
 
-        // Tear down s2: snapshot captures 0x50_0000 via rm_lookup, and after destroy no user remains.
-        let mut s2_roots = [(0u32, 0u64, 0u64, 0u64); 8];
+        // Tear down s2: snapshot captures 0x60_0000 via rm_lookup, and after destroy no user remains.
+        let mut s2_roots = [VasCleanupRoots::default(); 8];
         let n2 = reg.collect_session_vas_roots_with(s2, &mut s2_roots, rm_lookup);
         assert_eq!(n2, 1);
-        assert_eq!(s2_roots[0], (7, 0, 0x50_0000, 0));
+        assert_eq!(
+            s2_roots[0],
+            VasCleanupRoots {
+                gpu_id: 7,
+                hw_root: 0,
+                committed_root: 0,
+                rm_root: 0x60_0000,
+                last_vram_pde3: 0,
+                engine_owned_root: 0,
+            }
+        );
         assert_eq!(reg.session_destroy(s2), NvStatus::OK);
-        assert!(!reg.any_vas_uses_root_with(7, 0x50_0000, rm_lookup));
+        assert!(!reg.any_vas_uses_root_with(7, 0x60_0000, rm_lookup));
+    }
+
+    #[test]
+    fn collect_vas_channel_insts_reports_truncation() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb([0x77; 16]);
+        desc.gpu_id = 9;
+        reg.add_probed_gpu(desc).unwrap();
+        let (s, _) = reg.session_create().unwrap();
+        let d = reg.device_create(s, &[0x77; 16]).unwrap();
+        let (vas, _) = reg
+            .address_space_create(d, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        let tsg = reg
+            .tsg_allocate(
+                vas,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+        let mut insts = [0u64; 3];
+        for (i, slot) in insts.iter_mut().enumerate() {
+            let ch = reg
+                .channel_allocate(
+                    tsg,
+                    UvmGpuChannelAllocParams {
+                        num_gp_fifo_entries: 64,
+                        gp_fifo_loc: 1,
+                        gp_put_loc: 1,
+                    },
+                )
+                .unwrap();
+            let inst_phys = 0x100_0000 + (i as u64) * 0x1000;
+            reg.channel_set_hw(ch, 9, 6, 32, inst_phys, 0x200_0000);
+            *slot = inst_phys;
+        }
+        let mut small = [0u64; 2];
+        assert_eq!(reg.collect_vas_channel_insts(vas, &mut small), (2, false));
+        let mut exact = [0u64; 3];
+        assert_eq!(reg.collect_vas_channel_insts(vas, &mut exact), (3, true));
+        assert_eq!(exact, insts);
     }
 }

@@ -231,11 +231,9 @@ def pack_has_descriptor(path: Path, target_descriptor: int) -> bool:
                 inflater = zlib.decompressobj(-15)
                 try:
                     decoded = inflater.decompress(stored, GM107_NETLIST_MAX_BYTES + 1)
-                    if not inflater.eof:
-                        decoded += inflater.flush()
                 except zlib.error:
                     return False
-                if not inflater.eof or len(decoded) != decoded_size:
+                if not inflater.eof or inflater.unconsumed_tail or len(decoded) != decoded_size:
                     return False
             target_valid = True
     return target_valid
