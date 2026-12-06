@@ -117,6 +117,7 @@ pub(crate) unsafe fn register_live_legacy(
     bar0_vaddr: usize,
     fault_ring_cpu: usize,
     fault_ring_size: u32,
+    probed_topology: Option<nv_rs_core::uvm::interface_dispatch::LegacyGrTopology>,
 ) {
     unsafe {
         let dma_limit = dma_addressable_limit_for_bits(nv_rs_rmapi_gpu_dma_bits(gpu_id));
@@ -131,6 +132,7 @@ pub(crate) unsafe fn register_live_legacy(
             fault_ring_cpu,
             fault_ring_size,
             dma_limit,
+            probed_topology,
         );
     }
 }
@@ -412,7 +414,7 @@ unsafe fn teardown_p2p_devices(iface: &UvmInterfaceRegistry, dev1: u64, dev2: u6
 /// is already held by the caller, preserving strict `nv_rs_rm_api_lock -> nv_rs_rmapi_lock` order).
 #[inline(never)]
 unsafe fn retire_or_defer_root(
-    iface: &UvmInterfaceRegistry,
+    iface: &mut UvmInterfaceRegistry,
     gpu_id: u32,
     root: u64,
     destroy_engine_vas: bool,
@@ -426,20 +428,24 @@ unsafe fn retire_or_defer_root(
                 crate::rmapi_node::rm_vaspace_vram_root_locked(client, handle)
             });
             if vas_uses {
+                if destroy_engine_vas {
+                    // Owner-first teardown while another VA space still references this
+                    // engine-owned root: record the destroy obligation so the last user
+                    // reclaims the engine VA space on retirement.
+                    iface.record_pending_engine_vas_destroy(gpu_id, root);
+                }
                 return;
             }
+            let must_destroy =
+                destroy_engine_vas || iface.take_pending_engine_vas_destroy(gpu_id, root);
             if crate::rmapi_node::rm_has_live_channel_using_root_locked(gpu_id, root)
                 || iface.has_teardown_failed_channel_on_gpu(gpu_id)
             {
-                crate::rmapi_node::mark_displaced_global_root_locked(
-                    gpu_id,
-                    root,
-                    destroy_engine_vas,
-                );
+                crate::rmapi_node::mark_displaced_global_root_locked(gpu_id, root, must_destroy);
                 return;
             }
             crate::rmapi_node::uvm_hw_forget_global_ctx_root_locked(gpu_id, root);
-            if destroy_engine_vas {
+            if must_destroy {
                 crate::rmapi_node::uvm_hw_destroy_vas_locked(gpu_id, root);
             }
         });
@@ -450,7 +456,7 @@ unsafe fn retire_or_defer_root(
 /// surviving UVM VA space or live RM channel still uses them (deferring to channel retirement
 /// when only live RM channels remain).
 #[inline(never)]
-unsafe fn cleanup_vas_roots(iface: &UvmInterfaceRegistry, roots: &[VasCleanupRoots]) {
+unsafe fn cleanup_vas_roots(iface: &mut UvmInterfaceRegistry, roots: &[VasCleanupRoots]) {
     unsafe {
         for &entry in roots {
             let candidates = [
@@ -844,19 +850,23 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_free(va_space: u64, gpu_va: u64)
         } else {
             0
         };
-        iface.memory_free(va_space, gpu_va);
         if let Some((gpu_id, pde3, pde0, page_count)) = hw_map {
-            if !crate::rmapi_node::uvm_hw_unmap_pages(
+            let unmapped = crate::rmapi_node::uvm_hw_unmap_pages(
                 gpu_id,
                 pde3,
                 cur_vram_pde3,
                 pde0,
                 gpu_va,
                 page_count,
-            ) {
+            );
+            // Retain the mapping record when hardware unmap could not be confirmed on a
+            // non-quiesced GPU so a retry attempts hardware unmap again instead of succeeding
+            // as a no-op; remove once unmap succeeds or GPU quiescence is confirmed.
+            if !unmapped && !crate::rmapi_node::is_gpu_confirmed_quiesced(gpu_id) {
                 return NvStatus(0x65).0;
             }
         }
+        let _ = iface.memory_free(va_space, gpu_va);
         NvStatus::OK.0
     }
 }
@@ -993,97 +1003,96 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
             // transitions (e.g., sysmem roots on Maxwell) or PRAMIN/TLB errors fail without
             // mutating state. Preserve the engine-owned copy source across UNSET so fresh
             // VRAM roots still receive the engine's `PDE3[0]` mapping branch.
-            if phys_address != 0 {
-                static mut UVM_RESERVED_ROOT_INSTS: [u64; MAX_UVM_CHANNELS] =
-                    [0; MAX_UVM_CHANNELS];
-                let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
-                let (n, complete) = iface.collect_vas_channel_insts(va_space, scratch);
-                if !complete {
-                    return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
-                }
-                let reserved_scratch = &mut *ptr::addr_of_mut!(UVM_RESERVED_ROOT_INSTS);
-                let reserved_n = if vidmem_aperture && n > 0 {
-                    let Some(k) = crate::rmapi_node::reserve_channel_unconfirmed_root(
-                        gpu_id,
-                        &scratch[..n],
-                        phys_address,
-                        reserved_scratch,
-                    ) else {
-                        return nv_rs_core::rmapi::status::NO_MEMORY.0;
-                    };
-                    k
-                } else {
-                    0
-                };
-                let engine_owned_root = iface.vas_engine_owned_root(va_space);
-                let copy_src_vram = if prev_hw_vidmem && old_pde3 != 0 {
-                    old_pde3
-                } else if prev_last_vram != 0 {
-                    prev_last_vram
-                } else {
-                    engine_owned_root
-                };
-                match crate::rmapi_node::uvm_hw_set_page_directory(
-                    gpu_id,
-                    old_pde3,
-                    prev_hw_vidmem,
-                    copy_src_vram,
-                    pde0 != 0,
-                    phys_address,
-                    vidmem_aperture,
-                    &scratch[..n],
-                ) {
-                    crate::rmapi_node::SetPageDirOutcome::Ok => {
-                        // Replace confirmed per-instance root ownership for the rewritten
-                        // channels (including SET following UNSET where `old_pde3 == 0`),
-                        // preserving any `unconfirmed` rollback records and non-rewritten
-                        // failed channels, then evict any displaced root now unused.
-                        if n > 0 {
-                            crate::rmapi_node::replace_uvm_channel_roots(
-                                gpu_id,
-                                &scratch[..n],
-                                vidmem_aperture.then_some(phys_address),
-                            );
-                        }
-                    }
-                    crate::rmapi_node::SetPageDirOutcome::Unsupported => {
-                        if reserved_n > 0 {
-                            crate::rmapi_node::release_channel_unconfirmed_root(
-                                gpu_id,
-                                &reserved_scratch[..reserved_n],
-                                phys_address,
-                            );
-                        }
-                        return NV_ERR_NOT_SUPPORTED.0;
-                    }
-                    crate::rmapi_node::SetPageDirOutcome::FailedRolledBack => {
-                        if reserved_n > 0 {
-                            crate::rmapi_node::release_channel_unconfirmed_root(
-                                gpu_id,
-                                &reserved_scratch[..reserved_n],
-                                phys_address,
-                            );
-                        }
-                        return nv_rs_core::rmapi::status::INVALID_STATE.0;
-                    }
-                    crate::rmapi_node::SetPageDirOutcome::FailedUnconfirmed => {
-                        // Hardware restoration could not be confirmed: mark the pre-reserved
-                        // secondary root records `unconfirmed` so subsequent SETs retain them
-                        // until the channels themselves retire, and defer eviction if unused by
-                        // any surviving VA space (using the pre-reserved displaced slot).
-                        if vidmem_aperture && phys_address != 0 {
-                            crate::rmapi_node::mark_channel_unconfirmed_roots(
-                                gpu_id,
-                                &scratch[..n],
-                                phys_address,
-                            );
-                            retire_or_defer_root(iface, gpu_id, phys_address, false);
-                        }
-                        return 0x65;
-                    }
-                }
-                migrated_insts = n;
+            // (`phys_address == 0` was already rejected in `validate_set_page_directory`.)
+            static mut UVM_RESERVED_ROOT_INSTS: [u64; MAX_UVM_CHANNELS] =
+                [0; MAX_UVM_CHANNELS];
+            let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
+            let (n, complete) = iface.collect_vas_channel_insts(va_space, scratch);
+            if !complete {
+                return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
             }
+            let reserved_scratch = &mut *ptr::addr_of_mut!(UVM_RESERVED_ROOT_INSTS);
+            let reserved_n = if vidmem_aperture && n > 0 {
+                let Some(k) = crate::rmapi_node::reserve_channel_unconfirmed_root(
+                    gpu_id,
+                    &scratch[..n],
+                    phys_address,
+                    reserved_scratch,
+                ) else {
+                    return nv_rs_core::rmapi::status::NO_MEMORY.0;
+                };
+                k
+            } else {
+                0
+            };
+            let engine_owned_root = iface.vas_engine_owned_root(va_space);
+            let copy_src_vram = if prev_hw_vidmem && old_pde3 != 0 {
+                old_pde3
+            } else if prev_last_vram != 0 {
+                prev_last_vram
+            } else {
+                engine_owned_root
+            };
+            match crate::rmapi_node::uvm_hw_set_page_directory(
+                gpu_id,
+                old_pde3,
+                prev_hw_vidmem,
+                copy_src_vram,
+                pde0 != 0,
+                phys_address,
+                vidmem_aperture,
+                &scratch[..n],
+            ) {
+                crate::rmapi_node::SetPageDirOutcome::Ok => {
+                    // Replace confirmed per-instance root ownership for the rewritten
+                    // channels (including SET following UNSET where `old_pde3 == 0`),
+                    // preserving any `unconfirmed` rollback records and non-rewritten
+                    // failed channels, then evict any displaced root now unused.
+                    if n > 0 {
+                        crate::rmapi_node::replace_uvm_channel_roots(
+                            gpu_id,
+                            &scratch[..n],
+                            vidmem_aperture.then_some(phys_address),
+                        );
+                    }
+                }
+                crate::rmapi_node::SetPageDirOutcome::Unsupported => {
+                    if reserved_n > 0 {
+                        crate::rmapi_node::release_channel_unconfirmed_root(
+                            gpu_id,
+                            &reserved_scratch[..reserved_n],
+                            phys_address,
+                        );
+                    }
+                    return NV_ERR_NOT_SUPPORTED.0;
+                }
+                crate::rmapi_node::SetPageDirOutcome::FailedRolledBack => {
+                    if reserved_n > 0 {
+                        crate::rmapi_node::release_channel_unconfirmed_root(
+                            gpu_id,
+                            &reserved_scratch[..reserved_n],
+                            phys_address,
+                        );
+                    }
+                    return nv_rs_core::rmapi::status::INVALID_STATE.0;
+                }
+                crate::rmapi_node::SetPageDirOutcome::FailedUnconfirmed => {
+                    // Hardware restoration could not be confirmed: mark the pre-reserved
+                    // secondary root records `unconfirmed` so subsequent SETs retain them
+                    // until the channels themselves retire, and defer eviction if unused by
+                    // any surviving VA space (using the pre-reserved displaced slot).
+                    if vidmem_aperture {
+                        crate::rmapi_node::mark_channel_unconfirmed_roots(
+                            gpu_id,
+                            &scratch[..n],
+                            phys_address,
+                        );
+                        retire_or_defer_root(iface, gpu_id, phys_address, false);
+                    }
+                    return 0x65;
+                }
+            }
+            migrated_insts = n;
         }
         match iface.set_page_directory(va_space, phys_address, num_entries, vidmem_aperture, pasid)
         {
@@ -1093,7 +1102,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                 // `last_vram_pde3` while VRAM-only mappers reject non-VRAM roots.
                 iface.set_vas_hw_pde3_with_aperture(va_space, phys_address, vidmem_aperture);
                 if let Some((gpu_id, _, prev_pde3, _)) = prev_hw {
-                    if user_vas.is_none() && migrated_insts > 0 && phys_address != 0 {
+                    if user_vas.is_none() && migrated_insts > 0 {
                         let scratch = &*ptr::addr_of!(UVM_INST_SCRATCH);
                         crate::rmapi_node::update_channel_installed_directories(
                             gpu_id,
@@ -1105,8 +1114,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                             }),
                         );
                     }
-                    if vidmem_aperture && phys_address != 0 {
-                        crate::rmapi_node::unmark_displaced_global_root(gpu_id, phys_address);
+                    if vidmem_aperture
+                        && crate::rmapi_node::unmark_displaced_global_root(gpu_id, phys_address)
+                    {
+                        // Preserve any deferred engine-VAS destroy obligation when a VA space
+                        // re-adopts an engine-owned root whose original owner already retired.
+                        iface.record_pending_engine_vas_destroy(gpu_id, phys_address);
                     }
                     let prev_committed = match prev_dir {
                         Some((Some(r), _, true)) => r,

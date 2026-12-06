@@ -1726,7 +1726,9 @@ struct Gm107NetlistAlloc {
     decoded_len: usize,
     gpc_tpc_counts: [u8; 32],
     gpc_count: u8,
+    max_gpc_count: u8,
     tpc_count: u8,
+    max_tpc_per_gpc_count: u8,
 }
 
 impl Gm107NetlistAlloc {
@@ -1743,7 +1745,25 @@ impl Gm107NetlistAlloc {
             decoded_len: 0,
             gpc_tpc_counts: [0; 32],
             gpc_count: 0,
+            max_gpc_count: 0,
             tpc_count: 0,
+            max_tpc_per_gpc_count: 0,
+        })
+    }
+
+    fn probed_topology(&self) -> Option<nv_rs_core::uvm::interface_dispatch::LegacyGrTopology> {
+        if self.gpc_count == 0
+            || self.max_gpc_count == 0
+            || self.tpc_count == 0
+            || self.max_tpc_per_gpc_count == 0
+        {
+            return None;
+        }
+        Some(nv_rs_core::uvm::interface_dispatch::LegacyGrTopology {
+            gpc_count: u32::from(self.gpc_count),
+            max_gpc_count: u32::from(self.max_gpc_count),
+            tpc_count: u32::from(self.tpc_count),
+            max_tpc_per_gpc_count: u32::from(self.max_tpc_per_gpc_count),
         })
     }
 
@@ -1967,9 +1987,16 @@ fn boot_gm107_gr_nonsecure(
     guard.write(0x2528, 0)?;
     guard.write(0x2100, u32::MAX)?;
     guard.write(0x2140, u32::MAX)?;
-    let pbdma_count = (guard.read(0x2004).unwrap_or(0) & 0xff).min(16);
+    let pbdma_raw = guard.read(0x2004)?;
+    if pbdma_raw == u32::MAX || (pbdma_raw & 0xfff0_0000) == 0xbad0_0000 {
+        return Err(-5);
+    }
+    let pbdma_count = (pbdma_raw & 0xff).min(16);
     if pbdma_count > 0 {
-        let pmc_pbdma = guard.read(0x204).unwrap_or(0);
+        let pmc_pbdma = guard.read(0x204)?;
+        if pmc_pbdma == u32::MAX || (pmc_pbdma & 0xfff0_0000) == 0xbad0_0000 {
+            return Err(-5);
+        }
         let pbdma_mask = (1u32 << pbdma_count) - 1;
         guard.write(0x204, pmc_pbdma | pbdma_mask)?;
     }
@@ -2008,6 +2035,9 @@ fn boot_gm107_gr_nonsecure(
     //    halts both Falcons, disables GRFIFO, and holds PGRAPH in reset.
     let boot_res: Result<u64, i32> = (|| {
         let pmc_post_fifo = guard.read(0x200)?;
+        if pmc_post_fifo == u32::MAX || (pmc_post_fifo & 0xfff0_0000) == 0xbad0_0000 {
+            return Err(-5);
+        }
     guard.write(0x200, pmc_post_fifo & !(1u32 << 12))?;
     let _ = guard.read(0x200);
     unsafe { nv_rs_os_busy_us(20) };
@@ -2077,7 +2107,9 @@ fn boot_gm107_gr_nonsecure(
         return Err(-5);
     }
     alloc.gpc_count = gpc_count;
+    alloc.max_gpc_count = num_gpcs as u8;
     alloc.tpc_count = tpc_count;
+    alloc.max_tpc_per_gpc_count = max_tpc_per_gpc as u8;
 
     // Floorsweep (`_nv033278rm`, `_nv033643rm`, `_nv033289rm`, `_nv033291rm`, `_nv033280rm`, `_nv033393rm`).
     if gpc_count > 0 && tpc_count > 0 {
@@ -2273,6 +2305,55 @@ fn boot_gm107_gr_nonsecure(
             Err(err)
         }
     }
+}
+
+/// Probes live Maxwell/Pascal GPC/TPC floorsweeping geometry from PTOP (`0x22430`, `0x22434`)
+/// and FUSE (`0x21c1c`, `0x21c38 + 4*g`) registers, rejecting transport errors and PRI/bus-loss
+/// sentinels so callers fall back to per-chip HAL counts when registers are unavailable.
+#[inline(never)]
+fn probe_legacy_gr_topology(
+    guard: &mut LockedGpuRegisters,
+) -> Option<nv_rs_core::uvm::interface_dispatch::LegacyGrTopology> {
+    let read_fuse = |guard: &mut LockedGpuRegisters, reg: u32| -> Option<u32> {
+        let v = guard.read(reg).ok()?;
+        if v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000 {
+            return None;
+        }
+        Some(v)
+    };
+    let max_gpc_count = read_fuse(guard, 0x2_2430)? & 0x1f;
+    let max_tpc_per_gpc_count = read_fuse(guard, 0x2_2434)? & 0x1f;
+    if max_gpc_count == 0
+        || max_gpc_count > 32
+        || max_tpc_per_gpc_count == 0
+        || max_tpc_per_gpc_count > 16
+    {
+        return None;
+    }
+    let opt_gpc = read_fuse(guard, 0x2_1c1c)?;
+    let tpc_mask_all = (1u32 << max_tpc_per_gpc_count) - 1;
+    let mut gpc_count = 0u32;
+    let mut tpc_count = 0u32;
+    for g in 0..max_gpc_count {
+        if (opt_gpc & (1u32 << g)) != 0 {
+            continue;
+        }
+        let opt_tpc = read_fuse(guard, 0x2_1c38 + g * 4)?;
+        let active_tpcs = ((!opt_tpc) & tpc_mask_all).count_ones();
+        if active_tpcs > 0 {
+            gpc_count += 1;
+            tpc_count = tpc_count.saturating_add(active_tpcs);
+        }
+    }
+    if gpc_count == 0 || tpc_count == 0 {
+        return None;
+    }
+    Some(nv_rs_core::uvm::interface_dispatch::LegacyGrTopology {
+        gpc_count,
+        max_gpc_count,
+        tpc_count,
+        max_tpc_per_gpc_count,
+    })
 }
 
 /// Halts GM107 FECS/GPCCS, disables GRFIFO, and holds PGRAPH in reset (`NV_PMC_ENABLE` bit 12 = 0)
@@ -3181,7 +3262,26 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     };
 
+    let probed_topology = gm107_netlist
+        .as_ref()
+        .and_then(|alloc| alloc.probed_topology())
+        .or_else(|| probe_legacy_gr_topology(&mut guard));
+    // Non-runtime diagnostic bring-up on GM107 runs FECS/GPCCS only for the probe above:
+    // halt GR and confirm reset before returning `-95` (quarantining if reset cannot be
+    // confirmed), while leaving `runtime == true` running for golden activation.
+    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 && !runtime {
+        if !halt_gm107_gr_engines(&mut guard) {
+            gm107_quarantine = true;
+        }
+    }
     drop(guard);
+    #[cfg(not(nv_rs_edu_guest))]
+    if gm107_quarantine {
+        let _api = unsafe { ApiGuard::acquire() };
+        unsafe { crate::rmapi_node::record_gm107_quarantine(pci) };
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (gm107_quarantine, probed_topology);
 
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
@@ -3207,6 +3307,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     vram_bytes,
                     userd_eligible,
                     golden.as_ref(),
+                    probed_topology,
                 ) {
                     if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
                         let halted = lease

@@ -1951,11 +1951,13 @@ pub(crate) unsafe fn mark_displaced_global_root(
 }
 
 /// Clears any deferred displaced-root marker for `(gpu_id, root)` if `root` is actively used again.
+/// Returns `true` if the cleared marker carried a `destroy_engine_vas` obligation so the caller can
+/// preserve that obligation until the re-adopting VA space retires.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn unmark_displaced_global_root(gpu_id: u32, root: u64) {
+pub(crate) unsafe fn unmark_displaced_global_root(gpu_id: u32, root: u64) -> bool {
     unsafe {
         if root == 0 {
-            return;
+            return false;
         }
         with_rmapi_node_lock(|| {
             let ptr = RMAPI_NODE_PTR;
@@ -1963,14 +1965,18 @@ pub(crate) unsafe fn unmark_displaced_global_root(gpu_id: u32, root: u64) {
                 (&mut *ptr)
                     .classes
                     .channels
-                    .unmark_displaced_global_root(gpu_id, root);
+                    .unmark_displaced_global_root(gpu_id, root)
+            } else {
+                false
             }
-        });
+        })
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn unmark_displaced_global_root(_gpu_id: u32, _root: u64) {}
+pub(crate) unsafe fn unmark_displaced_global_root(_gpu_id: u32, _root: u64) -> bool {
+    false
+}
 
 /// Returns `true` ONLY when `gpu_id` is inactive and its latest deactivation or PCI
 /// disconnect/drain confirmed full hardware quiescence.
@@ -2127,8 +2133,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_retry_incomplete_teardown(
         }
         with_rmapi_node_lock(|| {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            let teardown_ok = engines.retry_incomplete_teardown(gpu_id, pci);
             let gm107_ok = engines.clear_gm107_quarantine(gpu_id, pci).is_ok();
+            let teardown_ok = engines.retry_incomplete_teardown(gpu_id, pci);
             teardown_ok && gm107_ok
         })
     }
@@ -2550,6 +2556,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     vram_bytes: u64,
     vram_probed: bool,
     golden: Option<&nv_rs_core::gpu::gr_golden::GoldenRegions<'_>>,
+    probed_topology: Option<nv_rs_core::uvm::interface_dispatch::LegacyGrTopology>,
 ) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
@@ -2711,6 +2718,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             0,
             0,
             0,
+            probed_topology,
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if (&*ptr::addr_of!(LIVE_ENGINES))
@@ -3297,18 +3305,23 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
     channel_insts: &[u64],
 ) -> SetPageDirOutcome {
     unsafe {
-        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            Some(eng) => eng.uvm_set_page_directory(
-                old_pde3,
-                old_vidmem,
-                copy_src_vram_pde3,
-                require_v2_branch,
-                new_pde3,
-                vidmem,
-                channel_insts,
-            ),
-            None => SetPageDirOutcome::Ok,
-        }
+        with_rmapi_node_lock(|| {
+            match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+                Some(eng) => eng.uvm_set_page_directory(
+                    old_pde3,
+                    old_vidmem,
+                    copy_src_vram_pde3,
+                    require_v2_branch,
+                    new_pde3,
+                    vidmem,
+                    channel_insts,
+                ),
+                None if channel_insts.is_empty() => SetPageDirOutcome::Ok,
+                // Active channel instances require hardware migration; report rolled-back failure
+                // when no active engine exists so FFI preserves prior root records and registry.
+                None => SetPageDirOutcome::FailedRolledBack,
+            }
+        })
     }
 }
 
@@ -3351,15 +3364,17 @@ pub(crate) unsafe fn gpu_is_maxwell(_gpu_id: u32) -> bool {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_has_global_ctx_buffers(gpu_id: u32) -> bool {
     unsafe {
-        (&*ptr::addr_of!(LIVE_ENGINES))
-            .by_gpu(gpu_id)
-            .is_some_and(|eng| {
-                eng.active
-                    && eng
-                        .global_ctx_buffers_phys()
-                        .iter()
-                        .any(|&(va, phys, size)| va != 0 && phys != 0 && size != 0)
-            })
+        with_rmapi_node_lock(|| {
+            (&*ptr::addr_of!(LIVE_ENGINES))
+                .by_gpu(gpu_id)
+                .is_some_and(|eng| {
+                    eng.active
+                        && eng
+                            .global_ctx_buffers_phys()
+                            .iter()
+                            .any(|&(va, phys, size)| va != 0 && phys != 0 && size != 0)
+                })
+        })
     }
 }
 
@@ -3371,9 +3386,11 @@ pub(crate) unsafe fn uvm_hw_has_global_ctx_buffers(_gpu_id: u32) -> bool {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_has_mapped_global_root(gpu_id: u32, pde3: u64) -> bool {
     unsafe {
-        (&*ptr::addr_of!(LIVE_ENGINES))
-            .by_gpu(gpu_id)
-            .is_some_and(|eng| eng.has_mapped_global_root(pde3))
+        with_rmapi_node_lock(|| {
+            (&*ptr::addr_of!(LIVE_ENGINES))
+                .by_gpu(gpu_id)
+                .is_some_and(|eng| eng.has_mapped_global_root(pde3))
+        })
     }
 }
 
@@ -3407,10 +3424,12 @@ pub(crate) unsafe fn uvm_hw_forget_global_ctx_root(_gpu_id: u32, _pde3: u64) {}
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_unmap_global_ctx_in_pde3(gpu_id: u32, pde3: u64) -> bool {
     unsafe {
-        let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
-            return false;
-        };
-        eng.uvm_unmap_global_ctx_in_pde3(pde3)
+        with_rmapi_node_lock(|| {
+            let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
+                return false;
+            };
+            eng.uvm_unmap_global_ctx_in_pde3(pde3)
+        })
     }
 }
 
@@ -3423,10 +3442,12 @@ pub(crate) unsafe fn uvm_hw_unmap_global_ctx_in_pde3(_gpu_id: u32, _pde3: u64) -
 #[must_use]
 pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(gpu_id: u32, pde3: u64) -> UvmMapOutcome {
     unsafe {
-        let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
-            return UvmMapOutcome::FailedRolledBack;
-        };
-        eng.uvm_map_global_ctx_in_pde3(pde3)
+        with_rmapi_node_lock(|| {
+            let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
+                return UvmMapOutcome::FailedRolledBack;
+            };
+            eng.uvm_map_global_ctx_in_pde3(pde3)
+        })
     }
 }
 

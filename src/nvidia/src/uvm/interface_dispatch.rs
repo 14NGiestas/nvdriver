@@ -105,6 +105,107 @@ const fn legacy_chip_name_bytes(id: LegacyChipId) -> &'static [u8] {
     }
 }
 
+/// Active and maximum GPC/TPC geometry for Maxwell (`GM107`–`GM206`) and Pascal
+/// (`GP100`–`GP108`) GPUs reported via `UvmGpuInfo` and `UvmGpuAddressSpaceInfo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LegacyGrTopology {
+    pub gpc_count: u32,
+    pub max_gpc_count: u32,
+    pub tpc_count: u32,
+    pub max_tpc_per_gpc_count: u32,
+}
+
+impl LegacyGrTopology {
+    /// Per-chip Maxwell/Pascal full-die GPC/TPC geometry (`NV_SCAL_LITTER_NUM_GPCS` and
+    /// `NV_SCAL_LITTER_NUM_TPC_PER_GPC` in 580.178.04) used when live BAR0 floorsweeping
+    /// registers are unavailable.
+    pub const fn for_chip(id: LegacyChipId) -> Self {
+        let (max_gpc, max_tpc_per_gpc) = match id {
+            LegacyChipId::Gm107 => (1, 5),
+            LegacyChipId::Gm108 => (1, 3),
+            LegacyChipId::Gm200 => (6, 4),
+            LegacyChipId::Gm204 => (4, 4),
+            LegacyChipId::Gm206 => (2, 4),
+            LegacyChipId::Gp100 => (6, 5),
+            LegacyChipId::Gp102 => (6, 5),
+            LegacyChipId::Gp104 => (4, 5),
+            LegacyChipId::Gp106 => (2, 5),
+            LegacyChipId::Gp107 => (2, 3),
+            LegacyChipId::Gp108 => (1, 3),
+        };
+        Self {
+            gpc_count: max_gpc,
+            max_gpc_count: max_gpc,
+            tpc_count: max_gpc * max_tpc_per_gpc,
+            max_tpc_per_gpc_count: max_tpc_per_gpc,
+        }
+    }
+
+    /// Uses live probed counts when valid (all counts positive and active counts within
+    /// architectural maxima), falling back to [`Self::for_chip`] otherwise.
+    pub const fn resolve(id: LegacyChipId, probed: Option<Self>) -> Self {
+        match probed {
+            Some(t)
+                if t.gpc_count > 0
+                    && t.max_gpc_count >= t.gpc_count
+                    && t.tpc_count > 0
+                    && t.max_tpc_per_gpc_count > 0
+                    && t.tpc_count <= t.gpc_count.saturating_mul(t.max_tpc_per_gpc_count) =>
+            {
+                t
+            }
+            _ => Self::for_chip(id),
+        }
+    }
+}
+
+struct LegacyChipMeta {
+    name: &'static [u8],
+    family: ArchFamily,
+    gpu_arch: u32,
+    gpu_implementation: u32,
+    default_dma_limit: u64,
+    reserved_fb_bytes: u64,
+    topology: LegacyGrTopology,
+}
+
+const fn derive_legacy_chip_meta(
+    profile: &LegacyChipProfile,
+    fb_size_bytes: u64,
+    probed_topology: Option<LegacyGrTopology>,
+) -> LegacyChipMeta {
+    let name = legacy_chip_name_bytes(profile.id);
+    let family = match profile.arch {
+        0x11 => ArchFamily::Maxwell1,
+        0x12 => ArchFamily::Maxwell2,
+        0x13 => ArchFamily::Pascal,
+        _ => ArchFamily::Volta,
+    };
+    let gpu_arch = (profile.arch as u32) << 4;
+    let gpu_implementation = profile.impl_id as u32;
+    let dma_bits = GpuProperties::dma_bits_for_arch(gpu_arch);
+    let default_dma_limit = if dma_bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << dma_bits) - 1
+    };
+    let reserved_fb_bytes = if fb_size_bytes / 8 < 256 * 1024 * 1024 {
+        fb_size_bytes / 8
+    } else {
+        256 * 1024 * 1024
+    };
+    let topology = LegacyGrTopology::resolve(profile.id, probed_topology);
+    LegacyChipMeta {
+        name,
+        family,
+        gpu_arch,
+        gpu_implementation,
+        default_dma_limit,
+        reserved_fb_bytes,
+        topology,
+    }
+}
+
 /// Writes `src` into a fixed-size NUL-padded GPU name buffer without letting LLVM lower the
 /// runtime-length copy/zero-tail into `memcpy`/`memset` GOT calls in kernel objects.
 fn write_gpu_name_no_libc(dst: &mut [u8; UVM_GPU_NAME_LENGTH], src: &[u8]) {
@@ -274,45 +375,38 @@ impl UvmGpuDescriptor {
         fb_size_bytes: u64,
         ecc_enabled: bool,
     ) -> Self {
-        let src: &[u8] = legacy_chip_name_bytes(profile.id);
-        let family = match profile.arch {
-            0x11 => ArchFamily::Maxwell1,
-            0x12 => ArchFamily::Maxwell2,
-            0x13 => ArchFamily::Pascal,
-            _ => ArchFamily::Volta,
-        };
-        let gpu_arch = (profile.arch as u32) << 4;
-        let gpu_implementation = profile.impl_id as u32;
-        let dma_bits = GpuProperties::dma_bits_for_arch(gpu_arch);
-        let dma_addressable_limit = if dma_bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << dma_bits) - 1
-        };
-        let reserved_fb_bytes = if fb_size_bytes / 8 < 256 * 1024 * 1024 {
-            fb_size_bytes / 8
-        } else {
-            256 * 1024 * 1024
-        };
+        Self::for_legacy_chip_with_topology(profile, uuid, fb_size_bytes, ecc_enabled, None)
+    }
+
+    /// Variant of [`Self::for_legacy_chip`] accepting live probed GPC/TPC geometry (falling
+    /// back to per-chip 580.178.04 HAL counts when `probed_topology` is `None` or invalid).
+    pub const fn for_legacy_chip_with_topology(
+        profile: &LegacyChipProfile,
+        uuid: [u8; 16],
+        fb_size_bytes: u64,
+        ecc_enabled: bool,
+        probed_topology: Option<LegacyGrTopology>,
+    ) -> Self {
+        let meta = derive_legacy_chip_meta(profile, fb_size_bytes, probed_topology);
         Self {
             uuid,
-            name: copy_gpu_name(src),
-            family,
-            gpu_arch,
-            gpu_implementation,
-            gpc_count: 1,
-            max_gpc_count: 6,
-            tpc_count: 5,
-            max_tpc_per_gpc_count: 6,
+            name: copy_gpu_name(meta.name),
+            family: meta.family,
+            gpu_arch: meta.gpu_arch,
+            gpu_implementation: meta.gpu_implementation,
+            gpc_count: meta.topology.gpc_count,
+            max_gpc_count: meta.topology.max_gpc_count,
+            tpc_count: meta.topology.tpc_count,
+            max_tpc_per_gpc_count: meta.topology.max_tpc_per_gpc_count,
             fb_size_bytes,
-            reserved_fb_bytes,
+            reserved_fb_bytes: meta.reserved_fb_bytes,
             ecc_enabled,
             nvlink_recovery_enabled: false,
             numa_enabled: false,
             numa_node_id: 0,
             pci_dev_cookie: 0,
             dma_addressable_start: 0,
-            dma_addressable_limit,
+            dma_addressable_limit: meta.default_dma_limit,
             bar0_vaddr: 0,
             fault_ring_cpu: 0,
             fault_ring_size: 0,
@@ -543,12 +637,19 @@ struct CslContextSlot {
     bytes_encrypted: u64,
 }
 
+const GPFIFO_VA_BASE: u64 = 0x1_0000_0000;
+const GPFIFO_VA_LIMIT: u64 = 0x1_2000_0000;
+const ORDINARY_GPU_VA_BASE: u64 = 0x1_2000_0000;
+const ORDINARY_GPU_VA_LIMIT: u64 = 1u64 << 47;
+const MAX_PENDING_ENGINE_VAS_DESTROYS: usize = MAX_UVM_ADDRESS_SPACES * 2;
+
 /// RM-side state backing all `nvUvmInterface*` exports.
 pub struct UvmInterfaceRegistry {
     gpus: [RegisteredGpu; MAX_UVM_GPUS],
     sessions: [Option<SessionSlot>; MAX_UVM_SESSIONS],
     devices: [Option<DeviceSlot>; MAX_UVM_DEVICES],
     address_spaces: [Option<AddressSpaceSlot>; MAX_UVM_ADDRESS_SPACES],
+    pending_engine_vas_destroys: [Option<(u32, u64)>; MAX_PENDING_ENGINE_VAS_DESTROYS],
     p2p_objects: [Option<P2pObjectSlot>; MAX_UVM_P2P_OBJECTS],
     tsgs: [Option<TsgSlot>; MAX_UVM_TSGS],
     channels: [Option<ChannelSlot>; MAX_UVM_CHANNELS],
@@ -567,6 +668,7 @@ pub struct UvmInterfaceRegistry {
     conf_computing_enabled: bool,
     fatal_error: NvStatus,
     next_handle: u64,
+    next_gpfifo_va: u64,
     next_gpu_va: u64,
     next_bind_epoch: u64,
 }
@@ -584,6 +686,7 @@ impl UvmInterfaceRegistry {
             sessions: [None; MAX_UVM_SESSIONS],
             devices: [None; MAX_UVM_DEVICES],
             address_spaces: [None; MAX_UVM_ADDRESS_SPACES],
+            pending_engine_vas_destroys: [None; MAX_PENDING_ENGINE_VAS_DESTROYS],
             p2p_objects: [None; MAX_UVM_P2P_OBJECTS],
             tsgs: [None; MAX_UVM_TSGS],
             channels: [None; MAX_UVM_CHANNELS],
@@ -602,7 +705,8 @@ impl UvmInterfaceRegistry {
             conf_computing_enabled,
             fatal_error: NvStatus::OK,
             next_handle: 0x1000,
-            next_gpu_va: 0x1_0000_0000,
+            next_gpfifo_va: GPFIFO_VA_BASE,
+            next_gpu_va: ORDINARY_GPU_VA_BASE,
             next_bind_epoch: 0,
         }
     }
@@ -726,8 +830,8 @@ impl UvmInterfaceRegistry {
     }
 
     /// Registers a live Maxwell/Pascal legacy GPU probed by `activate_legacy_runtime`,
-    /// preserving the exact chip family/arch/implementation so channel class lookups return
-    /// `0xa16f` (GM10x), `0xb06f` (GM20x), or `0xc06f` (GP10x).
+    /// preserving the exact chip family/arch/implementation and live probed GPC/TPC geometry
+    /// (falling back to 580.178.04 per-chip counts when `probed_topology` is unavailable).
     #[allow(clippy::too_many_arguments)]
     pub fn register_live_legacy_gpu(
         &mut self,
@@ -741,47 +845,29 @@ impl UvmInterfaceRegistry {
         fault_ring_cpu: usize,
         fault_ring_size: u32,
         dma_limit_override: Option<u64>,
+        probed_topology: Option<LegacyGrTopology>,
     ) -> Result<usize, NvStatus> {
-        let src = legacy_chip_name_bytes(profile.id);
-        let family = match profile.arch {
-            0x11 => ArchFamily::Maxwell1,
-            0x12 => ArchFamily::Maxwell2,
-            0x13 => ArchFamily::Pascal,
-            _ => ArchFamily::Volta,
-        };
-        let gpu_arch = (profile.arch as u32) << 4;
-        let gpu_implementation = profile.impl_id as u32;
-        let dma_bits = GpuProperties::dma_bits_for_arch(gpu_arch);
-        let default_dma_limit = if dma_bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << dma_bits) - 1
-        };
-        let reserved_fb_bytes = if fb_size_bytes / 8 < 256 * 1024 * 1024 {
-            fb_size_bytes / 8
-        } else {
-            256 * 1024 * 1024
-        };
+        let meta = derive_legacy_chip_meta(profile, fb_size_bytes, probed_topology);
         let idx = self.alloc_or_reuse_gpu_slot(&uuid)?;
         let slot = &mut self.gpus[idx];
         slot.desc.uuid = uuid;
-        write_gpu_name_no_libc(&mut slot.desc.name, src);
-        slot.desc.family = family;
-        slot.desc.gpu_arch = gpu_arch;
-        slot.desc.gpu_implementation = gpu_implementation;
-        slot.desc.gpc_count = 1;
-        slot.desc.max_gpc_count = 6;
-        slot.desc.tpc_count = 5;
-        slot.desc.max_tpc_per_gpc_count = 6;
+        write_gpu_name_no_libc(&mut slot.desc.name, meta.name);
+        slot.desc.family = meta.family;
+        slot.desc.gpu_arch = meta.gpu_arch;
+        slot.desc.gpu_implementation = meta.gpu_implementation;
+        slot.desc.gpc_count = meta.topology.gpc_count;
+        slot.desc.max_gpc_count = meta.topology.max_gpc_count;
+        slot.desc.tpc_count = meta.topology.tpc_count;
+        slot.desc.max_tpc_per_gpc_count = meta.topology.max_tpc_per_gpc_count;
         slot.desc.fb_size_bytes = fb_size_bytes;
-        slot.desc.reserved_fb_bytes = reserved_fb_bytes;
+        slot.desc.reserved_fb_bytes = meta.reserved_fb_bytes;
         slot.desc.ecc_enabled = ecc_enabled;
         slot.desc.nvlink_recovery_enabled = false;
         slot.desc.numa_enabled = false;
         slot.desc.numa_node_id = 0;
         slot.desc.pci_dev_cookie = pci_dev_cookie;
         slot.desc.dma_addressable_start = 0;
-        slot.desc.dma_addressable_limit = dma_limit_override.unwrap_or(default_dma_limit);
+        slot.desc.dma_addressable_limit = dma_limit_override.unwrap_or(meta.default_dma_limit);
         slot.desc.bar0_vaddr = bar0_vaddr;
         slot.desc.fault_ring_cpu = fault_ring_cpu;
         slot.desc.fault_ring_size = fault_ring_size;
@@ -1290,7 +1376,7 @@ impl UvmInterfaceRegistry {
         phys_address: u64,
         num_entries: u32,
     ) -> NvStatus {
-        if num_entries == 0 || (phys_address & 0xfff) != 0 {
+        if phys_address == 0 || num_entries == 0 || (phys_address & 0xfff) != 0 {
             return NvStatus::INVALID_ARGUMENT;
         }
         if self
@@ -1314,7 +1400,7 @@ impl UvmInterfaceRegistry {
         vidmem_aperture: bool,
         pasid: u32,
     ) -> Result<u64, NvStatus> {
-        if num_entries == 0 || (phys_address & 0xfff) != 0 {
+        if phys_address == 0 || num_entries == 0 || (phys_address & 0xfff) != 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         for slot in self.address_spaces.iter_mut().flatten() {
@@ -1724,6 +1810,9 @@ impl UvmInterfaceRegistry {
         let next = gpu_va
             .checked_add(aligned_len)
             .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?;
+        if next > ORDINARY_GPU_VA_LIMIT {
+            return Err(NV_ERR_INSUFFICIENT_RESOURCES);
+        }
         let phys_handle = if alloc_info.h_phys_handle != 0 {
             alloc_info.h_phys_handle
         } else {
@@ -2006,12 +2095,14 @@ impl UvmInterfaceRegistry {
         self.device_gpu(device).ok().map(|g| g.uuid)
     }
 
-    /// Returns the 16-byte GPU UUID for a registered `gpu_id`.
+    /// Returns the 16-byte GPU UUID for the current binding of `gpu_id`, preferring an active
+    /// (non-removing) registration and highest monotonic `bind_epoch` when a PCI location is
+    /// reused, while leaving removed entries addressable by UUID via [`Self::gpu_id_by_uuid`].
     pub fn gpu_uuid_by_id(&self, gpu_id: u32) -> Option<[u8; 16]> {
         self.gpus
             .iter()
-            .filter(|g| g.present)
-            .find(|g| g.desc.gpu_id == gpu_id)
+            .filter(|g| g.present && g.desc.gpu_id == gpu_id)
+            .max_by_key(|g| (!g.removing, g.bind_epoch))
             .map(|g| g.desc.uuid)
     }
 
@@ -2575,20 +2666,54 @@ impl UvmInterfaceRegistry {
         Some((vas.page_dir_phys, vas.page_dir_entries, vas.page_dir_vidmem))
     }
 
-    /// Allocates an aligned internal GPU VA inside `[0x1_0000_0000, 0x1_2000_0000)` for GPFIFO.
+    /// Records that an engine-owned root `(gpu_id, root)` must be destroyed once the last
+    /// surviving UVM VA space referencing it retires (owner-first teardown of a shared root).
+    pub fn record_pending_engine_vas_destroy(&mut self, gpu_id: u32, root: u64) {
+        if root == 0 {
+            return;
+        }
+        for slot in self.pending_engine_vas_destroys.iter().flatten() {
+            if *slot == (gpu_id, root) {
+                return;
+            }
+        }
+        for slot in self.pending_engine_vas_destroys.iter_mut() {
+            if slot.is_none() {
+                *slot = Some((gpu_id, root));
+                return;
+            }
+        }
+    }
+
+    /// Consumes and returns `true` if `(gpu_id, root)` has a pending engine-owned VAS destroy
+    /// obligation recorded from an earlier owner-first teardown.
+    pub fn take_pending_engine_vas_destroy(&mut self, gpu_id: u32, root: u64) -> bool {
+        if root == 0 {
+            return false;
+        }
+        for slot in self.pending_engine_vas_destroys.iter_mut() {
+            if *slot == Some((gpu_id, root)) {
+                *slot = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Allocates an aligned internal GPU VA inside `[0x1_0000_0000, 0x1_2000_0000)` for GPFIFO,
+    /// using a dedicated cursor separate from ordinary allocations (`>= 0x1_2000_0000`).
     pub fn alloc_internal_gpu_va(&mut self, bytes: u64, align: u64) -> Option<u64> {
-        const GPFIFO_VA_LIMIT: u64 = 0x1_2000_0000;
         let align = align.max(0x1000);
         if !align.is_power_of_two() {
             return None;
         }
-        let va = self.next_gpu_va.checked_add(align - 1)? & !(align - 1);
+        let va = self.next_gpfifo_va.checked_add(align - 1)? & !(align - 1);
         let aligned_bytes = bytes.checked_add(0xfff)? & !0xfff;
         let next = va.checked_add(aligned_bytes)?;
         if next > GPFIFO_VA_LIMIT {
             return None;
         }
-        self.next_gpu_va = next;
+        self.next_gpfifo_va = next;
         Some(va)
     }
 
@@ -4362,11 +4487,11 @@ mod tests {
         let (sess, _) = reg.session_create().unwrap();
         let dev = reg.device_create(sess, &[0x55; 16]).unwrap();
 
-        // Overflowing internal GPU VA request returns None without mutating next_gpu_va.
-        let before = reg.next_gpu_va;
+        // Overflowing internal GPU VA request returns None without mutating next_gpfifo_va.
+        let before = reg.next_gpfifo_va;
         assert_eq!(reg.alloc_internal_gpu_va(u64::MAX, 0x1000), None);
         assert_eq!(reg.alloc_internal_gpu_va(0x1000, 0x3000), None);
-        assert_eq!(reg.next_gpu_va, before);
+        assert_eq!(reg.next_gpfifo_va, before);
 
         // PMA allocation exceeding VRAM fails atomically without mutating pma_next_phys.
         let mut pages = [0u64; 33]; // 33 * 2 MiB = 66 MiB > 64 MiB
@@ -4721,6 +4846,7 @@ mod tests {
             0,
             0,
             None,
+            None,
         )
         .unwrap();
         reg.register_live_legacy_gpu(
@@ -4733,6 +4859,7 @@ mod tests {
             0,
             0,
             0,
+            None,
             None,
         )
         .unwrap();
@@ -4747,6 +4874,12 @@ mod tests {
             0,
             0,
             None,
+            Some(LegacyGrTopology {
+                gpc_count: 6,
+                max_gpc_count: 6,
+                tpc_count: 28,
+                max_tpc_per_gpc_count: 5,
+            }),
         )
         .unwrap();
         reg.register_live_legacy_gpu(
@@ -4759,6 +4892,7 @@ mod tests {
             0,
             0,
             0,
+            None,
             None,
         )
         .unwrap();
@@ -4849,5 +4983,265 @@ mod tests {
         assert_eq!(reg.gpu_bar0_epoch(&uuid, 0xdead_0000), 0);
         assert!(reg.register_gpu(&uuid).is_ok());
         assert!(reg.device_create(s, &uuid).is_ok());
+    }
+
+    #[test]
+    fn gpu_uuid_by_id_prefers_current_binding_on_pci_reuse_and_rebind() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid_a = [0xb1u8; 16];
+        let uuid_b = [0xb2u8; 16];
+        let gpu_id = 0x0000_b300;
+
+        reg.register_live_gv100_gpu(
+            gpu_id,
+            uuid_a,
+            0x1db5 << 16,
+            32 * 1024 * 1024 * 1024,
+            0x1000,
+            0xaa00_0000,
+            0,
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(reg.gpu_uuid_by_id(gpu_id), Some(uuid_a));
+
+        // Remove GPU A, then plug in GPU B (different UUID) at the exact same PCI location.
+        reg.mark_gpu_removing(&uuid_a);
+        assert_eq!(reg.gpu_uuid_by_id(gpu_id), Some(uuid_a));
+        assert_eq!(reg.gpu_id_by_uuid(&uuid_a), Some(gpu_id));
+
+        reg.register_live_gv100_gpu(
+            gpu_id,
+            uuid_b,
+            0x1db5 << 16,
+            32 * 1024 * 1024 * 1024,
+            0x2000,
+            0xbb00_0000,
+            0,
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            reg.gpu_uuid_by_id(gpu_id),
+            Some(uuid_b),
+            "active replacement GPU B must supersede removing GPU A at the same PCI location"
+        );
+        assert_eq!(
+            reg.gpu_id_by_uuid(&uuid_a),
+            Some(gpu_id),
+            "removed GPU A must stay addressable by its own UUID for quiescence cleanup"
+        );
+        assert_eq!(reg.gpu_id_by_uuid(&uuid_b), Some(gpu_id));
+
+        // When GPU B also enters PCI removal, gpu_uuid_by_id resolves the latest binding (B).
+        reg.mark_gpu_removing(&uuid_b);
+        assert_eq!(reg.gpu_uuid_by_id(gpu_id), Some(uuid_b));
+
+        // Rebinding the same UUID (GPU B) at the same PCI location clears removing and keeps B.
+        reg.register_live_gv100_gpu(
+            gpu_id,
+            uuid_b,
+            0x1db5 << 16,
+            32 * 1024 * 1024 * 1024,
+            0x3000,
+            0xcc00_0000,
+            0,
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(reg.gpu_uuid_by_id(gpu_id), Some(uuid_b));
+        assert!(reg.gpu_bar0_epoch(&uuid_b, 0xcc00_0000) > 0);
+        assert_eq!(reg.gpu_id_by_uuid(&uuid_a), Some(gpu_id));
+    }
+
+    #[test]
+    fn ordinary_allocations_do_not_exhaust_or_overlap_gpfifo_va_window() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0xc1u8; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (s, _) = reg.session_create().unwrap();
+        let d = reg.device_create(s, &uuid).unwrap();
+        let (vas, _) = reg
+            .address_space_create(d, 0x1000_0000, 0x10_0000_0000, false)
+            .unwrap();
+
+        // Allocate > 512 MiB of ordinary FB/sysmem allocations.
+        let mut info = UvmGpuAllocInfo {
+            gpu_phys_offset: 0,
+            page_size: 4096,
+            alignment: 4096,
+            b_contiguous_phys_alloc: 0,
+            b_mem_grows_down: 0,
+            b_persistent_vidmem: 0,
+            h_phys_handle: 0,
+            b_unprotected: 0,
+        };
+        let va1 = reg.memory_alloc_fb(vas, 0x1800_0000, &mut info).unwrap(); // 384 MiB
+        let va2 = reg.memory_alloc_sys(vas, 0x1800_0000, &mut info).unwrap(); // 384 MiB (768 MiB total)
+        assert!(
+            va1 >= GPFIFO_VA_LIMIT && va2 >= va1 + 0x1800_0000,
+            "ordinary allocations must live outside the [0x1_0000_0000, 0x1_2000_0000) GPFIFO window"
+        );
+
+        // GPFIFO VA allocation still starts cleanly at 0x1_0000_0000 and stays disjoint.
+        let gp1 = reg.alloc_internal_gpu_va(0x1000, 0x1000).unwrap();
+        let gp2 = reg.alloc_internal_gpu_va(0x2000, 0x1000).unwrap();
+        assert_eq!(gp1, GPFIFO_VA_BASE);
+        assert_eq!(gp2, GPFIFO_VA_BASE + 0x1000);
+        assert!(gp2 + 0x2000 <= GPFIFO_VA_LIMIT);
+
+        // Hardware GPFIFO range limit is still enforced.
+        assert_eq!(reg.alloc_internal_gpu_va(0x2000_0000, 0x1000), None);
+    }
+
+    #[test]
+    fn set_page_directory_rejects_zero_address_in_preflight_and_commit() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0xd1u8; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (s, _) = reg.session_create().unwrap();
+        let d = reg.device_create(s, &uuid).unwrap();
+        let (vas, _) = reg
+            .address_space_create(d, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+
+        assert_eq!(
+            reg.set_page_directory(vas, 0x20_0000, 512, true, 0),
+            Ok(0x20_0000)
+        );
+        assert_eq!(
+            reg.validate_set_page_directory(vas, 0, 512),
+            NvStatus::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            reg.set_page_directory(vas, 0, 512, true, 0),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        // Prior page directory remains intact after rejected zero SET.
+        assert_eq!(
+            reg.vas_page_dir_info(vas),
+            Some((Some(0x20_0000), 512, true))
+        );
+    }
+
+    #[test]
+    fn legacy_chip_topology_uses_per_chip_hal_counts_and_probed_overrides() {
+        use crate::gpu::legacy_hal::chip::{profile_for_chip, ChipId};
+
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let client_info = UvmGpuClientInfo {
+            h_client: 0xc1d0_0001,
+            h_smc_part_ref: 0,
+        };
+        let (s, _) = reg.session_create().unwrap();
+
+        // Unprobed per-chip fallback must match for_legacy_chip and reflect distinct silicon geometry.
+        for (idx, (chip, exp_gpc, exp_max_gpc, exp_tpc, exp_max_tpc)) in [
+            (ChipId::Gm107, 1, 1, 5, 5),
+            (ChipId::Gm108, 1, 1, 3, 3),
+            (ChipId::Gm200, 6, 6, 24, 4),
+            (ChipId::Gm204, 4, 4, 16, 4),
+            (ChipId::Gm206, 2, 2, 8, 4),
+            (ChipId::Gp100, 6, 6, 30, 5),
+            (ChipId::Gp102, 6, 6, 30, 5),
+            (ChipId::Gp104, 4, 4, 20, 5),
+            (ChipId::Gp106, 2, 2, 10, 5),
+            (ChipId::Gp107, 2, 2, 6, 3),
+            (ChipId::Gp108, 1, 1, 3, 3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let uuid = [0xe0u8 + idx as u8; 16];
+            let profile = profile_for_chip(chip);
+            let desc = UvmGpuDescriptor::for_legacy_chip(profile, uuid, 4 << 30, false);
+            assert_eq!(
+                (
+                    desc.gpc_count,
+                    desc.max_gpc_count,
+                    desc.tpc_count,
+                    desc.max_tpc_per_gpc_count
+                ),
+                (exp_gpc, exp_max_gpc, exp_tpc, exp_max_tpc),
+                "for_legacy_chip mismatch for {chip:?}"
+            );
+            reg.register_live_legacy_gpu(
+                100 + idx as u32,
+                profile,
+                uuid,
+                4 << 30,
+                false,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+            )
+            .unwrap();
+            let info = reg.get_gpu_info(&uuid, client_info).unwrap();
+            assert_eq!(
+                (
+                    info.gpc_count,
+                    info.max_gpc_count,
+                    info.tpc_count,
+                    info.max_tpc_per_gpc_count
+                ),
+                (exp_gpc, exp_max_gpc, exp_tpc, exp_max_tpc),
+                "get_gpu_info mismatch for {chip:?}"
+            );
+            let d = reg.device_create(s, &uuid).unwrap();
+            let (_vas, vas_info) = reg
+                .address_space_create(d, 0x1000_0000, 0x1_0000_0000, false)
+                .unwrap();
+            assert_eq!(vas_info.smc_gpc_count, exp_gpc);
+        }
+
+        // Probed floorswept topology overrides the full-die per-chip default (e.g. 28-TPC P100).
+        let p100_uuid = [0xfau8; 16];
+        let probed = LegacyGrTopology {
+            gpc_count: 6,
+            max_gpc_count: 6,
+            tpc_count: 28,
+            max_tpc_per_gpc_count: 5,
+        };
+        reg.register_live_legacy_gpu(
+            200,
+            profile_for_chip(ChipId::Gp100),
+            p100_uuid,
+            16 << 30,
+            true,
+            0,
+            0,
+            0,
+            0,
+            None,
+            Some(probed),
+        )
+        .unwrap();
+        let p100_info = reg.get_gpu_info(&p100_uuid, client_info).unwrap();
+        assert_eq!(
+            (
+                p100_info.gpc_count,
+                p100_info.max_gpc_count,
+                p100_info.tpc_count,
+                p100_info.max_tpc_per_gpc_count
+            ),
+            (6, 6, 28, 5)
+        );
+    }
+
+    #[test]
+    fn pending_engine_vas_destroy_records_and_consumes_once() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        reg.record_pending_engine_vas_destroy(7, 0xaa_0000);
+        reg.record_pending_engine_vas_destroy(7, 0xaa_0000); // deduplicated
+        assert!(reg.take_pending_engine_vas_destroy(7, 0xaa_0000));
+        assert!(!reg.take_pending_engine_vas_destroy(7, 0xaa_0000));
     }
 }

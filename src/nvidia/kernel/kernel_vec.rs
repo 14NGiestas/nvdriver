@@ -145,30 +145,41 @@ impl<T> KernelVec<T> {
         Some(idx)
     }
 
-    /// Retains only elements satisfying `keep`, compacting in place via byte-wise
-    /// volatile copies so LLVM never emits `memcpy`/`memmove` GOT relocations.
+    /// Retains only elements satisfying `keep`, dropping rejected values in place and
+    /// compacting surviving elements via byte-wise volatile copies so LLVM never emits
+    /// `memcpy`/`memmove` GOT relocations.
     #[inline(never)]
     pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut keep: F) {
         if self.ptr.is_null() || self.len == 0 {
             return;
         }
         let elem_size = mem::size_of::<T>();
+        let orig_len = self.len;
+        // Clear `len` while compacting so an unwind inside `keep` or `Drop` cannot
+        // observe duplicate or already-dropped slots.
+        self.len = 0;
         let mut write = 0usize;
-        for read in 0..self.len {
-            // SAFETY: `read < self.len <= self.cap` and `self.ptr` holds initialized elements.
-            let keep_elem = unsafe { keep(&*self.ptr.add(read)) };
+        for read in 0..orig_len {
+            // SAFETY: `read < orig_len <= self.cap` and slot `read` is initialized.
+            let elem_ptr = unsafe { self.ptr.add(read) };
+            let keep_elem = unsafe { keep(&*elem_ptr) };
             if keep_elem {
                 if write != read {
-                    let src = unsafe { self.ptr.add(read) }.cast::<MaybeUninit<u8>>();
+                    let src = elem_ptr.cast::<MaybeUninit<u8>>();
                     let dst = unsafe { self.ptr.add(write) }.cast::<MaybeUninit<u8>>();
                     for i in 0..elem_size {
-                        // SAFETY: `write < read`, so slots are disjoint within `self.ptr`.
+                        // SAFETY: `write < read`, so slots are disjoint within `self.ptr`,
+                        // and slot `write` was already moved out or dropped.
                         unsafe {
                             ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
                         }
                     }
                 }
                 write += 1;
+            } else {
+                // SAFETY: slot `read` is initialized and rejected; drop it once in place
+                // before it is overwritten or left beyond the compacted length.
+                unsafe { ptr::drop_in_place(elem_ptr) };
             }
         }
         self.len = write;

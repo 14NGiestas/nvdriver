@@ -1494,6 +1494,15 @@ impl LiveEngine {
             }
             return UvmMapOutcome::Ok;
         }
+        // MMU v2 GPFIFO mappings use the single pre-wired 512 MiB PDE0 window
+        // `[0x1_0000_0000, 0x1_2000_0000)` (`pde1[8]`).
+        if va_base < 0x1_0000_0000
+            || va_base
+                .checked_add(bytes)
+                .is_none_or(|end| end > 0x1_2000_0000)
+        {
+            return UvmMapOutcome::FailedRolledBack;
+        }
         // PTE flags: VALID=1, VID=0<<1 or SYS_COH=2<<1, VOL=1<<3 for sysmem.
         let pte_flags: u64 = if is_video { 0x01 } else { 0x0d };
         let total_pages = bytes.div_ceil(0x1000);
@@ -1611,8 +1620,134 @@ impl LiveEngine {
         }
     }
 
+    /// Walks an MMU v2 5-level tree (`pde3 -> pde2 -> pde1 -> pde0`) to look up the
+    /// 8 KiB `pde0` table covering `va` without allocating.
+    #[inline(never)]
+    fn lookup_v2_pde0(&mut self, pde3: u64, va: u64) -> Option<u64> {
+        if va >= (1u64 << 49) {
+            return None;
+        }
+        let i3 = (va >> 47) & 0x3;
+        let i2 = (va >> 38) & 0x1ff;
+        let i1 = (va >> 29) & 0x1ff;
+        let mut parent = pde3;
+        for idx in [i3, i2, i1] {
+            let addr = parent + idx * 8;
+            let lo = self.pramin_read32_checked(addr)?;
+            let hi = self.pramin_read32_checked(addr + 4)?;
+            let entry = u64::from(lo) | (u64::from(hi) << 32);
+            if (entry & 0x3) != 2 {
+                return None;
+            }
+            parent = (entry >> 8) << 12;
+        }
+        Some(parent)
+    }
+
+    /// Ensures the MMU v2 `pde3 -> pde2 -> pde1 -> pde0` branch exists for `va`, allocating
+    /// and zeroing missing page-directory tables on demand. On write failure, attempts to
+    /// restore the overwritten entry and flush bus/TLB, returning `Err(true)` only when
+    /// rollback is confirmed clean.
+    #[inline(never)]
+    fn ensure_v2_pde0(&mut self, pde3: u64, va: u64) -> Result<u64, bool> {
+        if va >= (1u64 << 49) {
+            return Err(true);
+        }
+        let i3 = (va >> 47) & 0x3;
+        let i2 = (va >> 38) & 0x1ff;
+        let i1 = (va >> 29) & 0x1ff;
+        let mut parent = pde3;
+        for (idx, child_bytes) in [(i3, 0x1000u64), (i2, 0x1000u64), (i1, 0x2000u64)] {
+            let entry_addr = parent + idx * 8;
+            let (Some(lo), Some(hi)) = (
+                self.pramin_read32_checked(entry_addr),
+                self.pramin_read32_checked(entry_addr + 4),
+            ) else {
+                return Err(true);
+            };
+            let existing = u64::from(lo) | (u64::from(hi) << 32);
+            if (existing & 0x3) == 2 {
+                parent = (existing >> 8) << 12;
+                continue;
+            }
+            let Some(child) = self.alloc_vram(child_bytes, 0x1000) else {
+                return Err(true);
+            };
+            if !self.pramin_zero_checked(child, child_bytes) {
+                return Err(true);
+            }
+            if !self.pramin_write64_checked(entry_addr, ((child >> 12) << 8) | 2) {
+                let restored = self.pramin_write64_checked(entry_addr, existing)
+                    && self.flush_bus_checked()
+                    && self.flush_tlb(pde3);
+                return Err(restored);
+            }
+            parent = child;
+        }
+        Ok(parent)
+    }
+
+    #[inline(never)]
+    fn clear_v2_pages_in_pde3(&mut self, pde3: u64, va_base: u64, mapped_pages: u64) -> bool {
+        let mut all_ok = true;
+        let mut cleared = 0u64;
+        while cleared < mapped_pages {
+            let va = va_base + cleared * 0x1000;
+            let slot = (va >> 21) & 0xff;
+            let pte_start = (va >> 12) & 0x1ff;
+            let chunk = (512 - pte_start).min(mapped_pages - cleared);
+            let Some(pde0) = self.lookup_v2_pde0(pde3, va) else {
+                all_ok = false;
+                cleared += chunk;
+                continue;
+            };
+            let pde0_entry_addr = pde0 + slot * 16 + 8;
+            let (Some(lo), Some(hi)) = (
+                self.pramin_read32_checked(pde0_entry_addr),
+                self.pramin_read32_checked(pde0_entry_addr + 4),
+            ) else {
+                all_ok = false;
+                cleared += chunk;
+                continue;
+            };
+            let existing = u64::from(lo) | (u64::from(hi) << 32);
+            if (existing & 0x3) == 2 {
+                let pte4k = (existing >> 8) << 12;
+                for i in 0..chunk {
+                    if !self.pramin_write64_checked(pte4k + (pte_start + i) * 8, 0) {
+                        all_ok = false;
+                    }
+                }
+            } else {
+                all_ok = false;
+            }
+            cleared += chunk;
+        }
+        all_ok
+    }
+
+    #[inline(never)]
+    fn rollback_v2_pages_in_pde3(
+        &mut self,
+        pde3: u64,
+        va_base: u64,
+        mapped_pages: u64,
+    ) -> UvmMapOutcome {
+        if mapped_pages == 0 {
+            return UvmMapOutcome::FailedRolledBack;
+        }
+        let all_ok = self.clear_v2_pages_in_pde3(pde3, va_base, mapped_pages);
+        let bus_ok = self.flush_bus_checked();
+        let flushed = self.flush_tlb(pde3);
+        if all_ok && bus_ok && flushed {
+            UvmMapOutcome::FailedRolledBack
+        } else {
+            UvmMapOutcome::FailedUnconfirmedRollback
+        }
+    }
+
     /// Unmaps `page_count` 4 KiB pages previously mapped via [`Self::uvm_map_pages`] into
-    /// an MMU v2 UVM VA space (`pde0`), flushes the bus, and invalidates TLB for both the
+    /// an MMU v2 UVM VA space (`pde3`), flushes the bus, and invalidates TLB for both the
     /// mapping-time `pde3` and any active migrated `cur_vram_pde3`. Returns `true` only when
     /// every PTE clear, bus flush, and TLB invalidation succeeded.
     #[inline(never)]
@@ -1621,22 +1756,17 @@ impl LiveEngine {
         &mut self,
         pde3: u64,
         cur_vram_pde3: u64,
-        pde0: u64,
+        _pde0: u64,
         va_base: u64,
         page_count: u64,
     ) -> bool {
         if page_count == 0 {
             return true;
         }
-        if !self.active
-            || self.pci.is_null()
-            || pde3 == 0
-            || pde0 == 0
-            || self.arch_mode.is_maxwell()
-        {
+        if !self.active || self.pci.is_null() || pde3 == 0 || self.arch_mode.is_maxwell() {
             return false;
         }
-        let all_ok = self.clear_v2_range_ptes(pde0, va_base, page_count);
+        let all_ok = self.clear_v2_pages_in_pde3(pde3, va_base, page_count);
         let bus_ok = self.flush_bus_checked();
         let flushed_orig = self.flush_tlb(pde3);
         let flushed_cur = cur_vram_pde3 == 0
@@ -1646,51 +1776,68 @@ impl LiveEngine {
     }
 
     /// Maps an arbitrary list of 4 KiB sysmem physical page addresses (`page_phys`)
-    /// into an MMU v2 UVM VA space's `pde0` and invalidates the MMU TLB for `pde3`.
+    /// into an MMU v2 UVM VA space by walking `pde3 -> pde2 -> pde1 -> pde0 -> pte4k`
+    /// and invalidates the MMU TLB for `pde3`.
     /// Rejects Maxwell (MMU v1) roots and uses checked PRAMIN I/O with rollback on failure.
     #[inline(never)]
     #[must_use]
     pub fn uvm_map_pages(
         &mut self,
         pde3: u64,
-        pde0: u64,
+        _pde0: u64,
         va_base: u64,
         page_phys: &[u64],
     ) -> UvmMapOutcome {
         if !self.active
             || self.pci.is_null()
             || pde3 == 0
-            || pde0 == 0
             || page_phys.is_empty()
             || self.arch_mode.is_maxwell()
         {
             return UvmMapOutcome::FailedRolledBack;
         }
+        let total_pages = page_phys.len() as u64;
+        if va_base
+            .checked_add(total_pages.saturating_mul(0x1000))
+            .is_none_or(|end| end > (1u64 << 49))
+        {
+            return UvmMapOutcome::FailedRolledBack;
+        }
         // PTE flags: VALID=1 | SYS_COH=2<<1 | VOL=1<<3 = 0x0d.
         let pte_flags: u64 = 0x0d;
-        let total_pages = page_phys.len() as u64;
         let mut mapped = 0u64;
         while mapped < total_pages {
             let va = va_base + mapped * 0x1000;
             let slot = (va >> 21) & 0xff;
             let pte_start = (va >> 12) & 0x1ff;
             let chunk = (512 - pte_start).min(total_pages - mapped);
+            let pde0 = match self.ensure_v2_pde0(pde3, va) {
+                Ok(p) => p,
+                Err(restored) => {
+                    let rb = self.rollback_v2_pages_in_pde3(pde3, va_base, mapped);
+                    return if restored && rb == UvmMapOutcome::FailedRolledBack {
+                        UvmMapOutcome::FailedRolledBack
+                    } else {
+                        UvmMapOutcome::FailedUnconfirmedRollback
+                    };
+                }
+            };
             let pde0_entry_addr = pde0 + slot * 16 + 8;
             let (Some(lo), Some(hi)) = (
                 self.pramin_read32_checked(pde0_entry_addr),
                 self.pramin_read32_checked(pde0_entry_addr + 4),
             ) else {
-                return self.rollback_v2_range(pde3, pde0, va_base, mapped);
+                return self.rollback_v2_pages_in_pde3(pde3, va_base, mapped);
             };
             let existing = u64::from(lo) | (u64::from(hi) << 32);
             let pte4k = if (existing & 0x3) == 2 {
                 (existing >> 8) << 12
             } else {
                 let Some(page) = self.alloc_vram(0x1000, 0x1000) else {
-                    return self.rollback_v2_range(pde3, pde0, va_base, mapped);
+                    return self.rollback_v2_pages_in_pde3(pde3, va_base, mapped);
                 };
                 if !self.pramin_zero_checked(page, 0x1000) {
-                    return self.rollback_v2_range(pde3, pde0, va_base, mapped);
+                    return self.rollback_v2_pages_in_pde3(pde3, va_base, mapped);
                 }
                 if !self.pramin_write64_checked(pde0_entry_addr, ((page >> 12) << 8) | 2) {
                     let restored = self.pramin_write64_checked(pde0_entry_addr, existing);
@@ -1701,7 +1848,7 @@ impl LiveEngine {
                             UvmMapOutcome::FailedUnconfirmedRollback
                         }
                     } else {
-                        self.rollback_v2_range(pde3, pde0, va_base, mapped)
+                        self.rollback_v2_pages_in_pde3(pde3, va_base, mapped)
                     };
                     return if restored && rb == UvmMapOutcome::FailedRolledBack {
                         UvmMapOutcome::FailedRolledBack
@@ -1717,13 +1864,13 @@ impl LiveEngine {
                     pte4k + (pte_start + i) * 8,
                     ((phys >> 12) << 8) | pte_flags,
                 ) {
-                    return self.rollback_v2_range(pde3, pde0, va_base, mapped + i + 1);
+                    return self.rollback_v2_pages_in_pde3(pde3, va_base, mapped + i + 1);
                 }
             }
             mapped += chunk;
         }
         if !self.flush_bus_checked() || !self.flush_tlb(pde3) {
-            return self.rollback_v2_range(pde3, pde0, va_base, total_pages);
+            return self.rollback_v2_pages_in_pde3(pde3, va_base, total_pages);
         }
         UvmMapOutcome::Ok
     }
@@ -4153,32 +4300,63 @@ impl LiveEngine {
             }
             let _ = self.rd32(0x2100);
             self.flush_bus();
-            struct CheckedGrIo<'a>(&'a LiveEngine);
+            struct CheckedGrIo<'a> {
+                eng: &'a LiveEngine,
+                write_err: bool,
+            }
             impl nv_rs_core::gpu::gr_golden::Io for CheckedGrIo<'_> {
                 fn read32(&mut self, reg: u32) -> u32 {
-                    self.0.read_pci_checked(u64::from(reg)).unwrap_or(u32::MAX)
+                    self.eng.read_pci_checked(u64::from(reg)).unwrap_or(u32::MAX)
                 }
                 fn write32(&mut self, reg: u32, val: u32) {
-                    let _ = self.0.write_pascal_register(u64::from(reg), val);
+                    if self.eng.write_pascal_register(u64::from(reg), val).is_err() {
+                        self.write_err = true;
+                    }
                 }
                 fn delay_us(&mut self, us: u32) {
                     unsafe { nv_rs_os_busy_us(us) };
                 }
             }
             if self.golden_work_pending {
-                if self.golden_scratch_inst != 0 {
-                    let _ = nv_rs_core::gpu::gr_golden::fecs_unload_ctx(
-                        &mut CheckedGrIo(self),
+                let mut gr_io = CheckedGrIo {
+                    eng: self,
+                    write_err: false,
+                };
+                let unload_ok = if self.golden_scratch_inst != 0 {
+                    nv_rs_core::gpu::gr_golden::fecs_unload_ctx(
+                        &mut gr_io,
                         self.golden_scratch_inst,
-                    );
+                    ) == status::OK
+                } else {
+                    false
+                };
+                let ctxsw_ok = nv_rs_core::gpu::gr_golden::ctxsw_reset(&mut gr_io) == status::OK;
+                let idle_ok = nv_rs_core::gpu::gr_golden::wait_gr_idle(&mut gr_io) == status::OK;
+                let soft_retired = !gr_io.write_err
+                    && idle_ok
+                    && if self.golden_scratch_inst != 0 {
+                        unload_ok
+                    } else {
+                        ctxsw_ok
+                    };
+                // `wait_gr_idle` returning OK alone does NOT retire a bound scratch context
+                // when `fecs_unload_ctx` failed: require either confirmed unload + idle or a
+                // confirmed hard PGRAPH reset (`NV_PMC_ENABLE` bit 12 = 0) before clearing
+                // `golden_work_pending` / `golden_scratch_inst`.
+                if soft_retired || self.confirm_pgraph_in_reset() {
+                    self.golden_work_pending = false;
+                    self.golden_scratch_inst = 0;
+                } else {
+                    quiesced = false;
                 }
-                let _ = nv_rs_core::gpu::gr_golden::ctxsw_reset(&mut CheckedGrIo(self));
-            }
-            if nv_rs_core::gpu::gr_golden::wait_gr_idle(&mut CheckedGrIo(self)) == status::OK {
-                self.golden_work_pending = false;
-                self.golden_scratch_inst = 0;
             } else {
-                quiesced = false;
+                let mut gr_io = CheckedGrIo {
+                    eng: self,
+                    write_err: false,
+                };
+                if nv_rs_core::gpu::gr_golden::wait_gr_idle(&mut gr_io) != status::OK {
+                    quiesced = false;
+                }
             }
             if self.rm_default_pdb != 0 {
                 if self.flush_tlb(self.rm_default_pdb) {
@@ -4866,27 +5044,7 @@ impl LiveEngine {
     /// `u32::MAX` and `0xbad0_0000..=0xbadf_ffff` PRI error sentinels).
     #[inline(never)]
     fn confirm_pgraph_in_reset(&self) -> bool {
-        if self.pci.is_null() {
-            return false;
-        }
-        let _ = self.write_pascal_register(0x40_9614, 0x70);
-        let Some(pmc) = self.read_pascal_register(0x200) else {
-            return false;
-        };
-        if pmc == u32::MAX || (pmc & 0xfff0_0000) == 0xbad0_0000 {
-            return false;
-        }
-        if self
-            .write_pascal_register(0x200, pmc & !(1u32 << 12))
-            .is_err()
-        {
-            return false;
-        }
-        unsafe { nv_rs_os_busy_us(20) };
-        let Some(rb) = self.read_pascal_register(0x200) else {
-            return false;
-        };
-        rb != u32::MAX && (rb & 0xfff0_0000) != 0xbad0_0000 && (rb & (1u32 << 12)) == 0
+        confirm_pgraph_in_reset_pci(self.pci)
     }
 
     /// Activates the live engine for a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`)
@@ -5011,12 +5169,38 @@ impl LiveEngine {
             else {
                 return abort_gm107(self, -5, true);
             };
+            struct LatchingGrIo<'a> {
+                eng: &'a LiveEngine,
+                first_write_err: Option<i32>,
+            }
+            impl nv_rs_core::gpu::gr_golden::Io for LatchingGrIo<'_> {
+                fn read32(&mut self, offset: u32) -> u32 {
+                    self.eng
+                        .read_pci_checked(u64::from(offset))
+                        .unwrap_or(u32::MAX)
+                }
+                fn write32(&mut self, offset: u32, value: u32) {
+                    if let Err(err) = self.eng.write_pascal_register(u64::from(offset), value) {
+                        if self.first_write_err.is_none() {
+                            self.first_write_err = Some(err);
+                        }
+                    }
+                }
+                fn delay_us(&mut self, microseconds: u32) {
+                    unsafe { nv_rs_os_busy_us(microseconds) };
+                }
+            }
+            let mut golden_io = LatchingGrIo {
+                eng: self,
+                first_write_err: None,
+            };
             let out = nv_rs_core::gpu::gr_golden::create_golden_diag_gm107(
-                self,
+                &mut golden_io,
                 scratch_inst,
                 regions,
                 &global_cbs,
             );
+            let io_err = golden_io.first_write_err;
             let step_note = if out.unload_failed {
                 out.step | 0x8000_0000
             } else {
@@ -5028,9 +5212,9 @@ impl LiveEngine {
                 nv_rs_bringup_note(pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
                 nv_rs_bringup_note(pci, NOTE_GOLDEN_STAT, out.gr_status);
             }
-            if out.status != NvStatus::OK {
+            if out.status != NvStatus::OK || io_err.is_some() {
                 // Quiesce/reset PGRAPH before aborting so FECS/GPCCS cannot retain
-                // `scratch_inst` even when bind timed out or cleanup unload failed.
+                // `scratch_inst` or publish a golden image missing a rejected PCI write.
                 return abort_gm107(self, -5, true);
             }
             if self.write_pascal_register(0x40_0100, 0xffff_ffff).is_err() {
@@ -6151,23 +6335,51 @@ impl Engine for LiveEngine {
             if !self.arch_mode.is_pascal() && matches!(rl_u8, 1..=5) {
                 let rl = rl_u8 as u32;
                 let rl_bit = 1u32 << (rl & 31);
-                let sched = self.rd32(SCHED_DISABLE_REG);
-                self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
+                let Some(sched) = self.read_pascal_register(SCHED_DISABLE_REG as u32) else {
+                    return NvStatus(0x65);
+                };
+                if self
+                    .write_pascal_register(SCHED_DISABLE_REG, sched | rl_bit)
+                    .is_err()
+                {
+                    return NvStatus(0x65);
+                }
                 self.clear_pfifo_pbdma_intrs();
-                self.wr32(SCHED_DISABLE_REG, sched & !rl_bit);
-                self.flush_bus();
+                if self
+                    .write_pascal_register(SCHED_DISABLE_REG, sched & !rl_bit)
+                    .is_err()
+                {
+                    return NvStatus(0x65);
+                }
+                if !self.flush_bus_checked() {
+                    return NvStatus(0x65);
+                }
                 return status::OK;
             }
         }
-        self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
+        if self
+            .write_pascal_register(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff))
+            .is_err()
+        {
+            return NvStatus(0x65);
+        }
         if wait {
             let st = preempt_wait_loop(
                 timeout_us,
-                || self.rd32(TSG_PREEMPT_REG),
+                || {
+                    self.read_pascal_register(TSG_PREEMPT_REG as u32)
+                        .unwrap_or(u32::MAX)
+                },
                 || unsafe { nv_rs_os_busy_us(1) },
             );
-            self.flush_bus();
-            return st;
+            if st != status::OK {
+                let _ = self.flush_bus_checked();
+                return st;
+            }
+            if !self.flush_bus_checked() {
+                return NvStatus(0x65);
+            }
+            return status::OK;
         }
         status::OK
     }
@@ -6367,6 +6579,40 @@ impl Engine for LiveEngine {
 /// Maximum number of concurrently active live GPUs supported by `LiveEnginePool`.
 pub const MAX_LIVE_GPUS: usize = 8;
 
+/// Maximum number of concurrently registered GPUs that can carry an independent GM107
+/// PGRAPH-reset quarantine marker (matches `gpu_registry::MAX_GPUS` so quarantine tracking
+/// never fails when all `MAX_LIVE_GPUS` engine slots are occupied).
+pub const MAX_GM107_QUARANTINE_GPUS: usize = 32;
+
+/// Standalone PCI helper that halts FECS/GPCCS and puts PGRAPH into reset
+/// (`NV_PMC_ENABLE` bit 12 = 0), returning `true` only when the write succeeds and a
+/// readback confirms bit 12 is clear (rejecting `u32::MAX` and `0xbad0_0000..=0xbadf_ffff`).
+#[inline(never)]
+fn confirm_pgraph_in_reset_pci(pci: *mut c_void) -> bool {
+    if pci.is_null() {
+        return false;
+    }
+    let read_reg = |reg: u64| -> Option<u32> {
+        let mut val = 0u32;
+        if unsafe { nv_rs_pci_read32(pci, reg, &mut val) } != 0 {
+            return None;
+        }
+        (val != u32::MAX && (val & 0xfff0_0000) != 0xbad0_0000).then_some(val)
+    };
+    let _ = unsafe { nv_rs_pci_write32(pci, 0x40_9614, 0x70) };
+    let Some(pmc) = read_reg(0x200) else {
+        return false;
+    };
+    if unsafe { nv_rs_pci_write32(pci, 0x200, pmc & !(1u32 << 12)) } != 0 {
+        return false;
+    }
+    unsafe { nv_rs_os_busy_us(20) };
+    let Some(rb) = read_reg(0x200) else {
+        return false;
+    };
+    (rb & (1u32 << 12)) == 0
+}
+
 /// Multi-GPU dispatcher routing `rmapi::channel::Engine` calls by `gpu_id` to per-GPU
 /// `LiveEngine` instances.
 pub struct LiveEnginePool {
@@ -6374,6 +6620,9 @@ pub struct LiveEnginePool {
     /// Growable set of GPU IDs whose most recent `deactivate_gpu()` (or confirmed PCI
     /// disconnect/DMA drain) confirmed full hardware quiescence (cleared on reactivation).
     quiesced_gpus: KernelVec<u32>,
+    /// Independent per-GPU GM107 PGRAPH-reset quarantine table sized for all registered GPUs
+    /// (`gpu_registry::MAX_GPUS`) so quarantine never fails when the 8-slot engine pool is full.
+    gm107_quarantined_gpus: [Option<u32>; MAX_GM107_QUARANTINE_GPUS],
 }
 
 impl LiveEnginePool {
@@ -6381,7 +6630,18 @@ impl LiveEnginePool {
         Self {
             engines: [const { LiveEngine::new() }; MAX_LIVE_GPUS],
             quiesced_gpus: KernelVec::new(),
+            gm107_quarantined_gpus: [None; MAX_GM107_QUARANTINE_GPUS],
         }
+    }
+
+    pub fn is_gm107_quarantined(&self, gpu_id: u32) -> bool {
+        self.gm107_quarantined_gpus
+            .iter()
+            .any(|&q| q == Some(gpu_id))
+            || self
+                .engines
+                .iter()
+                .any(|e| e.gm107_quarantined_gpu == Some(gpu_id))
     }
 
     fn clear_quiesced(&mut self, gpu_id: u32) {
@@ -6409,29 +6669,31 @@ impl LiveEnginePool {
     /// Returns `true` when `gpu_id` has an unconfirmed hardware teardown or quarantine that has
     /// not yet been resolved on hardware.
     pub fn has_pending_teardown(&self, gpu_id: u32) -> bool {
-        self.engines.iter().any(|e| {
-            e.gm107_quarantined_gpu == Some(gpu_id)
-                || (!e.active
+        self.is_gm107_quarantined(gpu_id)
+            || self.engines.iter().any(|e| {
+                !e.active
                     && e.gpu_id == gpu_id
-                    && (e.has_pascal_userd_bar1() || e.teardown_incomplete))
-        })
+                    && (e.has_pascal_userd_bar1() || e.teardown_incomplete)
+            })
     }
 
-    /// Returns `true` when `gpu_id` has an incomplete channel/runlist/PGRAPH teardown that blocks
-    /// re-enabling PCI Bus Master on first open (independent of recoverable GM107/BAR1 checks).
+    /// Returns `true` when `gpu_id` has an incomplete channel/runlist/PGRAPH teardown OR a
+    /// pending quiescence record that must succeed (and release retained UVM backing) before
+    /// re-enabling PCI Bus Master or reactivating the GPU on first open.
     pub fn has_incomplete_teardown(&self, gpu_id: u32) -> bool {
-        self.engines
-            .iter()
-            .any(|e| !e.active && e.gpu_id == gpu_id && e.teardown_incomplete)
+        self.engines.iter().any(|e| {
+            !e.active && e.gpu_id == gpu_id && (e.teardown_incomplete || e.quiesce_record_pending)
+        })
     }
 
     /// Returns `true` ONLY when `gpu_id` is not active on any live engine, has no pending
     /// BAR1/GM107/teardown quarantine or unrecorded stop confirmation, and its most recent
     /// deactivation or PCI disconnect/drain confirmed full hardware quiescence.
     pub fn is_gpu_confirmed_quiesced(&self, gpu_id: u32) -> bool {
-        let has_unrecorded = self.engines.iter().any(|e| {
-            !e.active && e.gpu_id == gpu_id && e.quiesce_record_pending
-        });
+        let has_unrecorded = self
+            .engines
+            .iter()
+            .any(|e| !e.active && e.gpu_id == gpu_id && e.quiesce_record_pending);
         self.by_gpu(gpu_id).is_none()
             && !self.has_pending_teardown(gpu_id)
             && !has_unrecorded
@@ -6450,6 +6712,11 @@ impl LiveEnginePool {
         }
         if !self.record_quiesced(gpu_id) {
             return false;
+        }
+        for slot in self.gm107_quarantined_gpus.iter_mut() {
+            if *slot == Some(gpu_id) {
+                *slot = None;
+            }
         }
         for eng in self.engines.iter_mut() {
             if !eng.active && (eng.gpu_id == gpu_id || eng.gm107_quarantined_gpu == Some(gpu_id)) {
@@ -6543,13 +6810,16 @@ impl LiveEnginePool {
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         runlists: &dyn RunlistOwner,
     ) {
-        if self.engines.iter().any(|e| {
-            e.gpu_id == gpu_id
-                && !e.active
-                && (e.has_pascal_userd_bar1()
-                    || e.teardown_incomplete
-                    || e.gm107_quarantined_gpu.is_some())
-        }) {
+        if self.is_gm107_quarantined(gpu_id)
+            || self.engines.iter().any(|e| {
+                e.gpu_id == gpu_id
+                    && !e.active
+                    && (e.has_pascal_userd_bar1()
+                        || e.teardown_incomplete
+                        || e.quiesce_record_pending
+                        || e.gm107_quarantined_gpu.is_some())
+            })
+        {
             return;
         }
         let slot = self
@@ -6562,7 +6832,7 @@ impl LiveEnginePool {
                         && !e.has_pascal_userd_bar1()
                         && !e.teardown_incomplete
                         && e.gm107_quarantined_gpu.is_none()
-                        && (!e.quiesce_record_pending || e.gpu_id == gpu_id)
+                        && !e.quiesce_record_pending
                 })
             });
         if let Some(idx) = slot {
@@ -6580,59 +6850,45 @@ impl LiveEnginePool {
     }
 
     /// Records a GM107 PGRAPH-reset quarantine for `gpu_id` (e.g. when pre-activation Falcon
-    /// boot/halt or PFIFO/CE rollback could not confirm PGRAPH is in reset), binding an inactive
-    /// engine slot to `gpu_id` and clearing any prior quiesced confirmation until reset readback
-    /// succeeds via [`Self::clear_gm107_quarantine`].
+    /// boot/halt or PFIFO/CE rollback could not confirm PGRAPH is in reset), storing the marker
+    /// in the dedicated 32-device quarantine table so quarantine succeeds even when all 8 live
+    /// engine slots are occupied, and clearing any prior quiesced confirmation until reset
+    /// readback succeeds via [`Self::clear_gm107_quarantine`].
     #[inline(never)]
     pub fn record_gm107_quarantine(&mut self, gpu_id: u32) -> bool {
-        if self
-            .engines
-            .iter()
-            .any(|e| e.gm107_quarantined_gpu == Some(gpu_id))
-        {
-            self.clear_quiesced(gpu_id);
+        self.quiesced_gpus.retain(|&id| id != gpu_id);
+        if self.is_gm107_quarantined(gpu_id) {
             return true;
         }
-        let slot = self
-            .engines
-            .iter()
-            .position(|e| !e.active && e.gpu_id == gpu_id && e.gm107_quarantined_gpu.is_none())
-            .or_else(|| {
-                self.engines.iter().position(|e| {
-                    !e.active
-                        && !e.has_pascal_userd_bar1()
-                        && !e.teardown_incomplete
-                        && e.gm107_quarantined_gpu.is_none()
-                        && !e.quiesce_record_pending
-                })
-            });
-        let Some(idx) = slot else {
-            self.clear_quiesced(gpu_id);
-            return false;
-        };
-        let eng = &mut self.engines[idx];
-        eng.active = false;
-        eng.pci = core::ptr::null_mut();
-        eng.gpu_id = gpu_id;
-        eng.gm107_quarantined_gpu = Some(gpu_id);
-        self.clear_quiesced(gpu_id);
-        true
+        for slot in self.gm107_quarantined_gpus.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(gpu_id);
+                return true;
+            }
+        }
+        false
     }
 
     /// Retries hardware teardown on any inactive slot for `gpu_id` marked `teardown_incomplete`
-    /// using a fresh live `pci` lease. Returns `true` when no incomplete teardown remains for
-    /// `gpu_id` (and records quiescence if no other teardown/quarantine is pending).
+    /// (or retries recording quiescence for `quiesce_record_pending`) using a fresh live `pci`
+    /// lease. Returns `true` only when no incomplete teardown or unrecorded quiescence remains
+    /// for `gpu_id`.
     #[inline(never)]
     pub fn retry_incomplete_teardown(&mut self, gpu_id: u32, pci: *mut c_void) -> bool {
         if !self.has_incomplete_teardown(gpu_id) {
             return true;
         }
-        if pci.is_null() {
+        let has_hw_incomplete = self
+            .engines
+            .iter()
+            .any(|e| !e.active && e.gpu_id == gpu_id && e.teardown_incomplete);
+        if has_hw_incomplete && pci.is_null() {
             return false;
         }
         let _ = self.quiesced_gpus.reserve_one();
         let mut all_ok = true;
         let mut last_idx = None;
+        let mut pending_record_idx = None;
         for (idx, eng) in self.engines.iter_mut().enumerate() {
             if !eng.active && eng.gpu_id == gpu_id && eng.teardown_incomplete {
                 last_idx = Some(idx);
@@ -6640,11 +6896,25 @@ impl LiveEnginePool {
                 if !eng.deactivate() {
                     all_ok = false;
                 }
+            } else if !eng.active && eng.gpu_id == gpu_id && eng.quiesce_record_pending {
+                pending_record_idx = Some(idx);
             }
         }
         if all_ok && !self.has_pending_teardown(gpu_id) {
-            if !self.record_quiesced(gpu_id) {
-                if let Some(idx) = last_idx {
+            if self.record_quiesced(gpu_id) {
+                for eng in self.engines.iter_mut() {
+                    if !eng.active && eng.gpu_id == gpu_id && eng.quiesce_record_pending {
+                        eng.quiesce_record_pending = false;
+                        if !eng.has_pascal_userd_bar1()
+                            && !eng.teardown_incomplete
+                            && eng.gm107_quarantined_gpu.is_none()
+                        {
+                            eng.gpu_id = 0;
+                        }
+                    }
+                }
+            } else {
+                if let Some(idx) = last_idx.or(pending_record_idx) {
                     let eng = &mut self.engines[idx];
                     eng.gpu_id = gpu_id;
                     eng.quiesce_record_pending = true;
@@ -6655,27 +6925,32 @@ impl LiveEnginePool {
         all_ok && !self.has_incomplete_teardown(gpu_id)
     }
 
-    /// Checks whether `gpu_id` owns a quarantined GM107 engine slot whose prior PGRAPH reset
-    /// could not be confirmed, and attempts to confirm PGRAPH is held in reset BEFORE booting
+    /// Checks whether `gpu_id` carries a GM107 PGRAPH-reset quarantine whose prior reset could
+    /// not be confirmed, and attempts to confirm PGRAPH is held in reset BEFORE booting
     /// FECS/GPCCS or reusing VRAM. Returns `Err(-5)` if reset still cannot be confirmed.
     #[inline(never)]
     pub fn clear_gm107_quarantine(&mut self, gpu_id: u32, pci: *mut c_void) -> Result<(), i32> {
-        let Some(engine) = self
-            .engines
-            .iter_mut()
-            .find(|e| e.gm107_quarantined_gpu == Some(gpu_id))
-        else {
+        if !self.is_gm107_quarantined(gpu_id) {
             return Ok(());
-        };
-        engine.pci = pci;
-        let reset_confirmed = engine.confirm_pgraph_in_reset();
-        engine.pci = core::ptr::null_mut();
-        if !reset_confirmed {
+        }
+        if !confirm_pgraph_in_reset_pci(pci) {
             return Err(-5);
         }
-        engine.gm107_quarantined_gpu = None;
-        if !engine.has_pascal_userd_bar1() && !engine.teardown_incomplete {
-            engine.gpu_id = 0;
+        for slot in self.gm107_quarantined_gpus.iter_mut() {
+            if *slot == Some(gpu_id) {
+                *slot = None;
+            }
+        }
+        for engine in self.engines.iter_mut() {
+            if engine.gm107_quarantined_gpu == Some(gpu_id) {
+                engine.gm107_quarantined_gpu = None;
+                if !engine.has_pascal_userd_bar1()
+                    && !engine.teardown_incomplete
+                    && !engine.quiesce_record_pending
+                {
+                    engine.gpu_id = 0;
+                }
+            }
         }
         Ok(())
     }
@@ -6694,10 +6969,11 @@ impl LiveEnginePool {
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
         }
-        if self.engines.iter().any(|e| {
-            e.gm107_quarantined_gpu == Some(gpu_id)
-                || (!e.active && e.gpu_id == gpu_id && e.teardown_incomplete)
-        }) {
+        if self.is_gm107_quarantined(gpu_id)
+            || self.engines.iter().any(|e| {
+                !e.active && e.gpu_id == gpu_id && (e.teardown_incomplete || e.quiesce_record_pending)
+            })
+        {
             return Err(-5);
         }
         // A failed retirement retains the binding and GPU identity, but no
@@ -6718,6 +6994,7 @@ impl LiveEnginePool {
             engine.pascal_userd_bar1 = None;
             engine.gpu_id = 0;
         }
+        let mut gm107_quarantine_needed = false;
         let res = {
             let engine = self
                 .engines
@@ -6727,11 +7004,10 @@ impl LiveEnginePool {
                         && !e.has_pascal_userd_bar1()
                         && !e.teardown_incomplete
                         && e.gm107_quarantined_gpu.is_none()
-                        && (!e.quiesce_record_pending || e.gpu_id == gpu_id)
+                        && !e.quiesce_record_pending
                 })
                 .ok_or(-28)?;
-            engine.quiesce_record_pending = false;
-            engine.activate_legacy(
+            let r = engine.activate_legacy(
                 gpu_id,
                 pci,
                 profile,
@@ -6739,13 +7015,28 @@ impl LiveEnginePool {
                 vram_bytes,
                 vram_probed,
                 golden,
-            )
+            );
+            if engine.gm107_quarantined_gpu == Some(gpu_id) {
+                gm107_quarantine_needed = true;
+                engine.gm107_quarantined_gpu = None;
+                if !engine.has_pascal_userd_bar1()
+                    && !engine.teardown_incomplete
+                    && !engine.quiesce_record_pending
+                {
+                    engine.gpu_id = 0;
+                }
+            }
+            r
         };
+        if gm107_quarantine_needed {
+            let _ = self.record_gm107_quarantine(gpu_id);
+        }
         if res.is_ok()
-            || self.engines.iter().any(|e| {
-                e.gm107_quarantined_gpu == Some(gpu_id)
-                    || (!e.active && e.gpu_id == gpu_id && e.has_pascal_userd_bar1())
-            })
+            || self.is_gm107_quarantined(gpu_id)
+            || self
+                .engines
+                .iter()
+                .any(|e| !e.active && e.gpu_id == gpu_id && e.has_pascal_userd_bar1())
         {
             // Clear any earlier stop confirmation once activation succeeds OR leaves an
             // unconfirmed GM107 PGRAPH reset / Pascal BAR1 rollback behind.
@@ -8219,5 +8510,58 @@ mod tests {
         golden_stuck.golden_work_pending = true;
         golden_stuck.golden_scratch_inst = 0x7_fc00_0000;
         assert!(golden_stuck.has_pending_hw_work());
+    }
+
+    #[test]
+    fn gm107_quarantine_records_when_all_engine_slots_are_occupied() {
+        let mut pool = LiveEnginePool::new();
+        for (i, eng) in pool.engines.iter_mut().enumerate() {
+            eng.active = true;
+            eng.gpu_id = (i as u32) + 1;
+        }
+        // A 9th registered GM107 must still retain quarantine even with all 8 engine slots full.
+        assert!(pool.record_gm107_quarantine(9));
+        assert!(pool.is_gm107_quarantined(9));
+        assert!(pool.has_pending_teardown(9));
+        assert!(!pool.is_gpu_confirmed_quiesced(9));
+        // Null PCI cannot confirm reset, so quarantine stays armed.
+        assert_eq!(pool.clear_gm107_quarantine(9, core::ptr::null_mut()), Err(-5));
+        assert!(pool.is_gm107_quarantined(9));
+        assert_eq!(
+            pool.activate_legacy(
+                9,
+                core::ptr::null_mut(),
+                legacy_hal::chip::profile_for_chip(ChipId::Gm107),
+                0x18_0000,
+                2 << 30,
+                false,
+                None,
+            ),
+            Err(-5)
+        );
+    }
+
+    #[test]
+    fn pending_quiesce_record_blocks_reactivation_until_recorded() {
+        let mut pool = LiveEnginePool::new();
+        pool.engines[0].active = false;
+        pool.engines[0].gpu_id = 42;
+        pool.engines[0].teardown_incomplete = false;
+        pool.engines[0].quiesce_record_pending = true;
+
+        assert!(pool.has_incomplete_teardown(42));
+        assert!(!pool.is_gpu_confirmed_quiesced(42));
+        assert_eq!(
+            pool.activate_legacy(
+                42,
+                core::ptr::null_mut(),
+                legacy_hal::chip::profile_for_chip(ChipId::Gm107),
+                0x18_0000,
+                2 << 30,
+                false,
+                None,
+            ),
+            Err(-5)
+        );
     }
 }

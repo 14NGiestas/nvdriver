@@ -230,15 +230,19 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
     let _ = io.read32(BE_FORCE_CLK);
 
     // Slot +0x11a0 (_nv033330rm): ctxsw reset pulse (3 us + readback each).
+    let mut cleanup_ok = true;
     io.write32(FECS_CTXSW_RESET_CTL, 0x70);
     io.delay_us(3);
-    let _ = io.read32(FECS_CTXSW_RESET_CTL);
+    if is_pri_error(io.read32(FECS_CTXSW_RESET_CTL)) {
+        cleanup_ok = false;
+    }
     io.write32(FECS_CTXSW_RESET_CTL, 0x770);
     io.delay_us(3);
-    let _ = io.read32(FECS_CTXSW_RESET_CTL);
+    if is_pri_error(io.read32(FECS_CTXSW_RESET_CTL)) {
+        cleanup_ok = false;
+    }
 
     // Slot +0x1240(0) (_nv031731rm): clear force-clock bit 4 + readback.
-    let mut cleanup_ok = true;
     for (reg, prev) in [
         (FECS_FORCE_CLK, fecs_clk),
         (GPCCS_FORCE_CLK, gpccs_clk),
@@ -1027,10 +1031,16 @@ pub fn ctxsw_reset_gm107<I: Io>(io: &mut I) -> NvStatus {
 
     io.write32(FECS_CTXSW_RESET_CTL, 0x70);
     io.delay_us(3);
-    let _ = io.read32(FECS_CTXSW_RESET_CTL);
+    if is_pri_error(io.read32(FECS_CTXSW_RESET_CTL)) {
+        io.write32(FE_CTXSW_USER_STATE, 0x10);
+        return TIMEOUT;
+    }
     io.write32(FECS_CTXSW_RESET_CTL, 0x770);
     io.delay_us(3);
-    let _ = io.read32(FECS_CTXSW_RESET_CTL);
+    if is_pri_error(io.read32(FECS_CTXSW_RESET_CTL)) {
+        io.write32(FE_CTXSW_USER_STATE, 0x10);
+        return TIMEOUT;
+    }
 
     io.write32(FE_CTXSW_USER_STATE, 0x10);
     for _ in 0..MAX_POLLS {
@@ -1928,5 +1938,52 @@ mod tests {
             reset_count, 2,
             "failed cleanup unload must trigger a recovery ctxsw reset"
         );
+    }
+
+    #[test]
+    fn ctxsw_reset_gm107_rejects_pri_error_on_both_reset_readbacks() {
+        for fail_on_read in [1u32, 2u32] {
+            struct PriFailReset {
+                inner: FakeGr,
+                reset_reads: u32,
+                fail_on_read: u32,
+            }
+            impl Io for PriFailReset {
+                fn read32(&mut self, reg: u32) -> u32 {
+                    if reg == FECS_CTXSW_RESET_CTL {
+                        self.reset_reads += 1;
+                        if self.reset_reads == self.fail_on_read {
+                            return 0xbad0_0001;
+                        }
+                        return 0x70;
+                    }
+                    self.inner.read32(reg)
+                }
+                fn write32(&mut self, reg: u32, val: u32) {
+                    self.inner.write32(reg, val);
+                }
+                fn delay_us(&mut self, us: u32) {
+                    self.inner.delay_us(us);
+                }
+            }
+            let mut io = PriFailReset {
+                inner: FakeGr::new(),
+                reset_reads: 0,
+                fail_on_read,
+            };
+            assert_eq!(ctxsw_reset_gm107(&mut io), TIMEOUT);
+            assert_eq!(io.reset_reads, fail_on_read);
+            assert_eq!(
+                io.inner.writes.last().copied(),
+                Some((FE_CTXSW_USER_STATE, 0x10)),
+                "FE ctxsw must be unhalted on PRI error during reset readback #{fail_on_read}"
+            );
+            if fail_on_read == 1 {
+                assert!(
+                    !io.inner.writes.contains(&(FECS_CTXSW_RESET_CTL, 0x770)),
+                    "must abort before releasing reset when assert readback returned PRI error"
+                );
+            }
+        }
     }
 }

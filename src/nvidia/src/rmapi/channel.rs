@@ -4886,13 +4886,16 @@ impl<A: RmAlloc> Table<A> {
 
     /// Clears a displaced-root eviction marker if `root` becomes actively owned again, keeping
     /// the slot alive while `reserved_refs > 0` so future displacement remains allocation-free.
-    pub fn unmark_displaced_global_root(&mut self, gpu: u32, root: u64) {
+    /// Returns `true` if the cleared entry carried a `destroy_engine_vas` obligation.
+    pub fn unmark_displaced_global_root(&mut self, gpu: u32, root: u64) -> bool {
         if root == 0 {
-            return;
+            return false;
         }
+        let mut had_destroy_engine_vas = false;
         for slot in self.displaced_global_roots.iter_mut() {
             if let Some(entry) = slot.as_mut() {
                 if entry.gpu == gpu && entry.root == root {
+                    had_destroy_engine_vas |= entry.destroy_engine_vas;
                     entry.displaced = false;
                     entry.destroy_engine_vas = false;
                     if entry.reserved_refs == 0 {
@@ -4901,6 +4904,7 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
+        had_destroy_engine_vas
     }
 
     fn remove_secondary_roots_for_instance(&mut self, gpu: u32, instance_addr: u64) {
