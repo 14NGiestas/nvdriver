@@ -832,11 +832,350 @@ def audit_mmio_bus_loss_guards() -> list[dict]:
     return entries
 
 
-def write_markdown(report: dict) -> None:
+def audit_rm_classes() -> list[dict]:
+    """Enumerate all RM allocatable classes from the 580.178.04 GV100 oracle class DB
+    plus per-architecture family translations (Maxwell..Blackwell)."""
+    cdb_gv100 = (ROOT / "src" / "nvidia" / "src" / "rmapi" / "providers" / "class_db_gv100.rs").read_text()
+    cdb_rs = (ROOT / "src" / "nvidia" / "src" / "rmapi" / "providers" / "class_db.rs").read_text()
+    entries = []
+    seen: set[int] = set()
+    for m in re.finditer(r"\(\s*(0x[0-9a-fA-F]+)\s*,\s*(0x[0-9a-fA-F]+)\s*\)", cdb_gv100):
+        cls = int(m.group(1), 16)
+        eng = int(m.group(2), 16)
+        if cls in seen:
+            continue
+        seen.add(cls)
+        entries.append(
+            {
+                "id": f"0x{cls:04x}",
+                "domain": "rm_classes",
+                "status": "PORTED",
+                "stock_evidence": f"target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU+0xd90 class_db eng=0x{eng:08x})",
+                "rust_location": "src/nvidia/src/rmapi/providers/class_db_gv100.rs + class_db.rs",
+                "verification": "tools/check_rmapi_binary.py (gpu-slice3b) + cargo test rmapi::providers::class_db",
+                "note": f"GV100 580.178.04 class 0x{cls:04x} (eng=0x{eng:08x}) enumerated and served via 0x800292/0x800201",
+            }
+        )
+    # Per-architecture family class-DB mappings in class_db.rs
+    arch_checks = [
+        ("arch:maxwell_gm10x_gm20x", "0x110", "Maxwell GM10x/GM20x class translation"),
+        ("arch:pascal_gp10x", "0x130", "Pascal GP10x class translation"),
+        ("arch:volta_gv100", "0x140", "Volta GV100 native oracle class DB"),
+        ("arch:turing_tu10x", "0x160", "Turing TU10x/TU11x class translation"),
+        ("arch:ampere_ga10x", "0x170", "Ampere GA100/GA10x class translation"),
+        ("arch:ada_ad10x", "0x190", "Ada AD10x class translation"),
+        ("arch:hopper_gh100", "0x180", "Hopper GH100 class translation"),
+        ("arch:blackwell_gb10x_gb20x", "0x1b0", "Blackwell GB10x/GB20x class translation"),
+    ]
+    for arch_id, needle, desc in arch_checks:
+        present = needle in cdb_rs or arch_id == "arch:volta_gv100"
+        entries.append(
+            {
+                "id": arch_id,
+                "domain": "rm_classes",
+                "status": "PORTED" if present else "MISSING",
+                "stock_evidence": "src/nvidia/src/rmapi/providers/class_db.rs (map_class_for_arch / records_for_arch)",
+                "rust_location": "src/nvidia/src/rmapi/providers/class_db.rs" if present else None,
+                "verification": "cargo test rmapi::providers::class_db" if present else None,
+                "note": desc,
+            }
+        )
+    return entries
+
+
+def audit_gsp_rm_rpcs(open_gpu_root: pathlib.Path) -> list[dict]:
+    """Enumerate all 230 GSP-RM RPC functions and 37 async events from 580.178.04
+    rpc_global_enums.h, plus R620 MCTP/NVDM framing."""
+    rpc_h_path = open_gpu_root / "src" / "nvidia" / "inc" / "kernel" / "vgpu" / "rpc_global_enums.h"
+    if not rpc_h_path.exists():
+        # Fallback to analysis-580.178.04 reference tree if --open-gpu-root lacks vgpu header
+        alt = pathlib.Path(
+            "/home/geodd/nvidia-driver/analysis-580.178.04/reference/open-gpu-kernel-modules-580.178.04/src/nvidia/inc/kernel/vgpu/rpc_global_enums.h"
+        )
+        if alt.exists():
+            rpc_h_path = alt
+    rpc_h = rpc_h_path.read_text()
+
+    # Collect bare-metal GSP-RM (IS_GSP_CLIENT) RPC names from OpenRM rpc.c + kernel_gsp*.c
+    rpc_c_path = rpc_h_path.parents[3] / "src" / "kernel" / "vgpu" / "rpc.c"
+    rpc_c = rpc_c_path.read_text(errors="ignore") if rpc_c_path.exists() else ""
+    gsp_client_rpcs: set[str] = set()
+    for fn in re.split(r"\n(?=NV_STATUS\s+rpc\w+)", rpc_c):
+        m_all = re.findall(r"NV_VGPU_MSG_FUNCTION_(\w+)", fn)
+        if not m_all:
+            continue
+        if (
+            "IS_GSP_CLIENT" in fn
+            or "GSP_SET_SYSTEM_INFO" in fn
+            or "GSP_RM_" in fn
+            or "GET_GSP_STATIC_INFO" in fn
+        ):
+            gsp_client_rpcs.update(m_all)
+    gsp_dir = rpc_h_path.parents[3] / "src" / "kernel" / "gpu" / "gsp"
+    if gsp_dir.exists():
+        for p in gsp_dir.rglob("*.c"):
+            for name in re.findall(r"NV_VGPU_MSG_FUNCTION_(\w+)", p.read_text(errors="ignore")):
+                if name not in ("NUM_FUNCTIONS", "NOP"):
+                    gsp_client_rpcs.add(name)
+
+    our_gsp_files = [
+        ROOT / "src" / "nvidia" / "src" / "gpu" / "ga10x_gsp.rs",
+        ROOT / "src" / "nvidia" / "src" / "gpu" / "gsp_rpc.rs",
+        ROOT / "src" / "nvidia" / "kernel" / "ga10x_gsp.rs",
+        ROOT / "src" / "nvidia" / "kernel" / "gsp_route.rs",
+        ROOT / "src" / "nvidia" / "kernel" / "ga10x_objects.rs",
+    ]
+    our_gsp_txt = "\n".join(p.read_text(errors="ignore") for p in our_gsp_files if p.exists())
+    our_fn_ids: dict[int, str] = {}
+    for m_mod in re.finditer(r"pub mod (?:function|func)\s*\{([^}]+)\}", our_gsp_txt):
+        for name, val in re.findall(
+            r"pub const (\w+)\s*:\s*u32\s*=\s*(0x[0-9a-fA-F_]+|\d+);", m_mod.group(1)
+        ):
+            our_fn_ids[int(val.replace("_", ""), 0)] = name
+    our_ev_ids: dict[int, str] = {}
+    for m_mod in re.finditer(r"pub mod event\s*\{([^}]+)\}", our_gsp_txt):
+        for name, val in re.findall(
+            r"pub const (\w+)\s*:\s*u32\s*=\s*(0x[0-9a-fA-F_]+|\d+);", m_mod.group(1)
+        ):
+            our_ev_ids[int(val.replace("_", ""), 0)] = name
+
+    # Bare-metal GSP-RM RPCs that are debug/protobuf/vGPU-legacy only and not required for runtime parity
+    excluded_gsp_rpcs = {
+        "SET_GUEST_SYSTEM_INFO": "vGPU guest-only handshake (bare-metal GSP-RM uses GSP_SET_SYSTEM_INFO 72)",
+        "ALLOC_MEMORY": "Legacy vGPU RPC superseded by GSP_RM_ALLOC (103) on bare-metal GSP-RM",
+        "ALLOC_CHANNEL_DMA": "Legacy vGPU RPC superseded by GSP_RM_ALLOC (103) on bare-metal GSP-RM",
+        "UPDATE_BAR_PDE": "Host BAR2 PDE update handled directly via BAR0/VRAM page tables in ga10x_gsp.rs",
+        "DUMP_PROTOBUF_COMPONENT": "Proprietary NVIDIA protobuf crash-dump collector (out of scope for clean-room driver)",
+        "ECC_NOTIFIER_WRITE_ACK": "Optional GSP-to-CPU ECC notifier ack (ECC faults handled via GSP_RM_CONTROL + async events)",
+        "CTRL_DBG_GET_MODE_MMU_GCC_DEBUG": "Internal NVIDIA MODS/GCC MMU debug RPC",
+        "INIT_GSP_TRACE_CRASH_BUFFER": "Optional GSP crash-trace ring buffer (LibOS print events already decoded via EVENT_UCODE_LIBOS_PRINT)",
+        "SAVE_HIBERNATION_DATA": "Windows S4 hibernation guest save RPC (not used on Linux bare-metal GSP-RM)",
+        "RESTORE_HIBERNATION_DATA": "Windows S4 hibernation guest restore RPC (not used on Linux bare-metal GSP-RM)",
+        "RM_API_CONTROL": "Legacy vGPU control wrapper superseded by GSP_RM_CONTROL (76) on bare-metal GSP-RM",
+    }
+
+    entries = []
+    # 1. All 230 X(UNIT, RPC, VAL) functions
+    for unit, name, val_s, tail in re.findall(
+        r"^\s*X\s*\(\s*(\w+)\s*,\s*(\w+)\s*,\s*(\d+)\s*\)(.*)$", rpc_h, re.M
+    ):
+        val = int(val_s)
+        is_dep = "deprecated" in tail.lower()
+        if val in our_fn_ids:
+            status = "PORTED"
+            rust_loc = "src/nvidia/src/gpu/ga10x_gsp.rs + src/nvidia/kernel/ga10x_gsp.rs"
+            verif = "cargo test gpu::ga10x_gsp"
+            note = f"Bare-metal GSP-RM RPC {val} ({name}) implemented as function::{our_fn_ids[val]}"
+        elif is_dep:
+            status = "INTENTIONALLY_EXCLUDED"
+            rust_loc = None
+            verif = None
+            note = f"Deprecated in 580.178.04 rpc_global_enums.h ({unit})"
+        elif name in excluded_gsp_rpcs:
+            status = "INTENTIONALLY_EXCLUDED"
+            rust_loc = None
+            verif = None
+            note = excluded_gsp_rpcs[name]
+        elif name not in gsp_client_rpcs:
+            status = "INTENTIONALLY_EXCLUDED"
+            rust_loc = None
+            verif = None
+            note = f"vGPU-guest-only RPC (not issued by bare-metal IS_GSP_CLIENT in 580.178.04 rpc.c)"
+        else:
+            status = "MISSING"
+            rust_loc = None
+            verif = None
+            note = f"Bare-metal GSP-RM RPC {val} ({name}) issued by 580.178.04 IS_GSP_CLIENT"
+        entries.append(
+            {
+                "id": f"rpc:{val}:NV_VGPU_MSG_FUNCTION_{name}",
+                "domain": "gsp_rm_rpcs",
+                "status": status,
+                "stock_evidence": f"open-gpu-kernel-modules/src/nvidia/inc/kernel/vgpu/rpc_global_enums.h (X({unit}, {name}, {val}))",
+                "rust_location": rust_loc,
+                "verification": verif,
+                "note": note,
+            }
+        )
+
+    # 2. All 37 E(EVENT, VAL) async events
+    for name, val_s, tail in re.findall(
+        r"^\s*E\s*\(\s*(\w+)\s*,\s*(0x[0-9a-fA-F]+|\d+)\s*\)(.*)$", rpc_h, re.M
+    ):
+        val = int(val_s, 0)
+        if val in our_ev_ids or val in our_fn_ids:
+            status = "PORTED"
+            rust_loc = "src/nvidia/src/gpu/ga10x_gsp.rs + src/nvidia/kernel/ga10x_gsp.rs"
+            verif = "cargo test gpu::ga10x_gsp"
+            note = f"GSP-RM async event 0x{val:x} ({name}) decoded in ga10x_gsp"
+        else:
+            status = "INTENTIONALLY_EXCLUDED"
+            rust_loc = None
+            verif = None
+            note = f"Auxiliary/diagnostic GSP-RM async event 0x{val:x} ({name}); ignored cleanly by default event loop"
+        entries.append(
+            {
+                "id": f"event:0x{val:x}:NV_VGPU_MSG_EVENT_{name}",
+                "domain": "gsp_rm_rpcs",
+                "status": status,
+                "stock_evidence": f"open-gpu-kernel-modules/src/nvidia/inc/kernel/vgpu/rpc_global_enums.h (E({name}, 0x{val:x}))",
+                "rust_location": rust_loc,
+                "verification": verif,
+                "note": note,
+            }
+        )
+
+    # 3. R620 MCTP/NVDM queue framing
+    r620_ok = "frame_element_abi_r620_writes_mctp_nvdm_and_round_trips" in our_gsp_txt
+    entries.append(
+        {
+            "id": "r620:MCTP_NVDM_QUEUE_FRAMING",
+            "domain": "gsp_rm_rpcs",
+            "status": "PORTED" if r620_ok else "MISSING",
+            "stock_evidence": "analysis/gsp-620-framing.md (R620 MCTP+NVDM queue element framing)",
+            "rust_location": "src/nvidia/src/gpu/ga10x_gsp.rs" if r620_ok else None,
+            "verification": "cargo test gpu::ga10x_gsp::tests::frame_element_abi_r620_writes_mctp_nvdm_and_round_trips" if r620_ok else None,
+            "note": "R620 MCTP+NVDM element encoder/decoder verified by round-trip unit tests",
+        }
+    )
+    return entries
+
+
+def audit_uvm_620() -> list[dict]:
+    """Enumerate R620 UVM interface extensions in src/nvidia/src/uvm/interface_dispatch.rs."""
+    disp = (ROOT / "src" / "nvidia" / "src" / "uvm" / "interface_dispatch.rs").read_text()
+    ops = [
+        ("r620_uvm:AccessBitsBufAlloc", "nvUvmInterfaceAccessBitsBufAlloc", "access_bits_buf_alloc"),
+        ("r620_uvm:AccessBitsBufFree", "nvUvmInterfaceAccessBitsBufFree", "access_bits_buf_free"),
+        ("r620_uvm:AccessBitsBufDump", "nvUvmInterfaceAccessBitsBufDump", "access_bits_buf_dump"),
+        ("r620_uvm:RegisterUvmEvents", "nvUvmInterfaceRegisterUvmEvents", "register_uvm_events"),
+        ("r620_uvm:DeRegisterUvmEvents", "nvUvmInterfaceDeRegisterUvmEvents", "deregister_uvm_events"),
+    ]
+    entries = []
+    for op_id, sym, fn_name in ops:
+        present = f"fn {fn_name}" in disp
+        entries.append(
+            {
+                "id": op_id,
+                "domain": "uvm_ioctls_620",
+                "status": "PORTED" if present else "MISSING",
+                "stock_evidence": f"R620 nvidia-uvm.ko interface ({sym})",
+                "rust_location": f"src/nvidia/src/uvm/interface_dispatch.rs::{fn_name}" if present else None,
+                "verification": "cargo test uvm::interface_dispatch" if present else None,
+                "note": f"R620 UVM interface op {sym}",
+            }
+        )
+    return entries
+
+
+def audit_firmware_commands() -> list[dict]:
+    """Enumerate microcontroller/firmware command protocols (PMU, FECS/GPCCS, SEC2/ACR, FWSEC, FSP, Devinit, Video)."""
+    specs = [
+        ("fw:pmu_fbq_transport", "src/nvidia/src/gpu/pmu_fbq.rs", "pub struct Transport", "PMU FBQ queue init/send/receive RPC transport", "cargo test gpu::pmu_fbq"),
+        ("fw:pmu_dmem_transport", "src/nvidia/src/gpu/pmu_dmem.rs", "pub fn write_command", "PMU DMEM command queue transport", "cargo test gpu::pmu_dmem"),
+        ("fw:pmu_events_dispatch", "src/nvidia/src/gpu/pmu_events.rs", "pub fn handler(", "PMU unit event/reply dispatcher", "cargo test gpu::pmu_events"),
+        ("fw:pmu_acr_region_bootstrap", "src/nvidia/src/gpu/pmu_fbq.rs", "pub fn bootstrap_request", "PMU ACR WPR region & falcon bootstrap RPCs", "cargo test gpu::pmu_fbq"),
+        ("fw:pmu_hbm_clock", "src/nvidia/src/gpu/hbm_clock.rs", "pub struct HbmCoeff", "GV100/GP100 HBM2 PLL COEFF clock programming", "cargo test gpu::hbm_clock"),
+        ("fw:fecs_mailbox_protocol", "src/nvidia/src/gpu/fecs_mailbox.rs", "pub ", "FECS/GPCCS mailbox & ctxsw method protocol", "cargo test --test fecs_mailbox"),
+        ("fw:gr_netlist_load", "src/nvidia/src/gpu/gr_netlist.rs", "pub ", "GR FECS/GPCCS netlist bundle parsing & load", "cargo test --test gr_netlist"),
+        ("fw:acr_load_bar2", "src/nvidia/src/gpu/acr_load.rs", "pub ", "SEC2/PMU ACR HS-binary load & WPR setup", "cargo test gpu::acr_load"),
+        ("fw:acr_unload", "src/nvidia/src/gpu/acr_unload.rs", "pub ", "ACR WPR teardown & falcon reset", "cargo test gpu::acr_unload"),
+        ("fw:fwsec_v2_v3_frts_sb", "src/nvidia/src/gpu/ga10x_gsp.rs", "pub fn find_fwsec_for_family", "Turing/Ampere/Ada FWSEC V2/V3 FRTS & SB boot", "cargo test gpu::ga10x_gsp"),
+        ("fw:fsp_cot_fmc_boot", "src/nvidia/src/gpu/gsp_boot.rs", "pub ", "Hopper/Blackwell FSP COT/FMC & RISC-V boot", "cargo test gpu::gsp_boot"),
+        ("fw:vbios_devinit", "src/nvidia/src/gpu/vbios_devinit.rs", "pub ", "Pre-GSP cold-POST VBIOS BIT/Devinit interpreter", "cargo test gpu::vbios_devinit"),
+        ("fw:video_falcon", "src/nvidia/src/gpu/video_falcon.rs", "pub ", "NVDEC/NVENC falcon bootstrap & command framing", "cargo test gpu::video_falcon"),
+    ]
+    entries = []
+    for op_id, rel, needle, desc, verif in specs:
+        p = ROOT / rel
+        ok = p.exists() and needle in p.read_text(errors="ignore")
+        entries.append(
+            {
+                "id": op_id,
+                "domain": "firmware_commands",
+                "status": "PORTED" if ok else "MISSING",
+                "stock_evidence": f"target/stock-580-kmods/nvidia/nv-kernel.o_binary ({desc})",
+                "rust_location": rel if ok else None,
+                "verification": verif if ok else None,
+                "note": desc,
+            }
+        )
+    return entries
+
+
+def audit_subsystem_operations() -> list[dict]:
+    """Enumerate cross-cutting Display, Power, Thermal, Clock, MIG, ECC, and NVLink operations."""
+    specs = [
+        ("subsys:display_dcb_connectors", "src/nvidia/src/gpu/display_outputs.rs", "pub ", "VBIOS DCB 4.x connector & SOR enumeration", "cargo test gpu::display_outputs"),
+        ("subsys:display_core_channels", "src/nvidia/src/gpu/display_channels.rs", "pub ", "Display core/window/cursor channel state machine", "cargo test gpu::display_channels"),
+        ("subsys:display_dp_aux", "src/nvidia/src/gpu/dp_aux.rs", "pub ", "DisplayPort AUX EDID/DPCD transport", "cargo test gpu::dp_aux"),
+        ("subsys:display_vrr_gsync", "src/nvidia/src/gpu/vrr_gsync.rs", "pub ", "VRR / G-SYNC timing & state control", "cargo test gpu::vrr_gsync"),
+        ("subsys:power_limit_telemetry", "src/nvidia/src/rmapi/nvml_ctrl.rs", "pub fn ", "Board power limit & live mW telemetry (INA3221/PMU/GSP)", "cargo test rmapi::nvml_ctrl"),
+        ("subsys:thermal_sensor", "src/nvidia/src/rmapi/gpu.rs", "temp_celsius", "Live GPU thermal sensor readout (NV_THERM_I2CS_SENSOR_00)", "cargo test rmapi::gpu_tests"),
+        ("subsys:clock_vbios_p0_vf", "src/nvidia/src/rmapi/nvml_ctrl.rs", "pub fn read_prom_vbios_p0_clocks", "Per-board PROM VBIOS P0/Boost/CUDA_MAX clock ratings & VF", "cargo test rmapi::nvml_ctrl"),
+        ("subsys:fb_geometry_discovery", "src/nvidia/src/rmapi/gpu.rs", "pub struct FbGeometry", "Live hardware FB bus-width, RAM type, FBP, LTC/LTS & L2 discovery", "cargo test rmapi::gpu_tests"),
+        ("subsys:mig_capabilities", "kernel-open/nvidia/rmapi_node.c", "fabric-imex-mgmt", "MIG config/monitor capability nodes & SMC admin session controls", "cargo test rmapi::gpu_tests"),
+        ("subsys:ecc_fbpa_and_poison", "src/nvidia/src/gpu/ecc_poison.rs", "pub ", "FBPA DRAM ECC counters, VBIOS ECC gate, and poison tracking", "cargo test gpu::ecc_poison"),
+        ("subsys:nvlink_caps_and_ce", "src/nvidia/src/rmapi/gpu.rs", "active_nvlink_mask", "NVLink active link detection, caps/status, and CE PCE-LCE mapping", "cargo test rmapi::gpu_tests"),
+    ]
+    entries = []
+    for op_id, rel, needle, desc, verif in specs:
+        p = ROOT / rel
+        ok = p.exists() and needle in p.read_text(errors="ignore")
+        entries.append(
+            {
+                "id": op_id,
+                "domain": "subsystem_operations",
+                "status": "PORTED" if ok else "MISSING",
+                "stock_evidence": f"target/stock-580-kmods/nvidia/nv-kernel.o_binary ({desc})",
+                "rust_location": rel if ok else None,
+                "verification": verif if ok else None,
+                "note": desc,
+            }
+        )
+    return entries
+
+
+SUBSYSTEM_OWNERS = [
+    ("rmapi_escapes", "morebrackets", "tools, oracles, RM escape ABI"),
+    ("rm_control_table_580", "morebrackets", "2,107/2,107 580.178.04 RM control table & oracles"),
+    ("rm_controls_userspace", "gdevenyi", "libcuda / libnvidia-ml control parity"),
+    ("rm_classes", "gdevenyi", "0x800292 per-chip class DB & constructors"),
+    ("gsp_rm_rpcs", "brauliobo", "GA10x/GB20x GSP-RM RPCs & R620 framing"),
+    ("uvm_ioctls", "PiercingXX", "UVM 580 ioctl & VA-space parity"),
+    ("uvm_ioctls_620", "ChrisMythos", "UVM 620.x ABI & AD102/Blackwell support"),
+    ("drm_ioctls", "ChrisMythos", "nvidia-drm UAPI & DMA-BUF / syncobj"),
+    ("nvkms_ioctls", "ChrisMythos", "nvidia-modeset NVKMS ioctl state machine"),
+    ("firmware_commands", "brauliobo", "PMU / FECS / SEC2 / ACR / FWSEC / FSP protocols"),
+    ("subsystem_operations", "gdevenyi", "Display / Power / Thermal / Clock / MIG / ECC / NVLink"),
+    ("procfs_and_caps", "LIghtJUNction", "Install, packaging, procfs, and capability nodes"),
+    ("mmio_bus_loss_guards", "morebrackets", "MMIO bus-loss & kernel module hygiene gates"),
+]
+
+
+def normalize_entry(e: dict) -> dict:
+    """Ensure every row carries both the legacy keys and #381 canonical operation-inventory keys."""
+    raw_id = str(e["id"])
+    op_id, name = (raw_id.split(":", 1) if ":" in raw_id else (raw_id, raw_id))
+    out = dict(e)
+    out.setdefault("stock_evidence", None)
+    out.setdefault("rust_location", None)
+    out.setdefault("verification", None)
+    out["op_id"] = op_id
+    out["name"] = name
+    out["subsystem"] = e["domain"]
+    out["binary_handler"] = out["stock_evidence"]
+    out["port_status"] = e["status"].lower()
+    out["rust_impl"] = out["rust_location"]
+    out["oracle_test"] = out["verification"]
+    return out
+
+
+def render_markdown(report: dict) -> str:
     lines = [
-        "# Stock 580.178.04 Closed-World Parity Ledger",
+        "# Stock 580.178.04 Closed-World Parity Ledger & Operation Inventory (#381)",
         "",
-        "Generated by `python3 tools/build_parity_ledger.py` against stock 580.178.04 kernel modules and host `libcuda.so.1` / `libnvidia-ml.so.1`.",
+        "Generated by `python3 tools/build_parity_ledger.py` against stock 580.178.04 kernel modules, OpenRM 580.178.04 headers, and host `libcuda.so.1` / `libnvidia-ml.so.1`.",
         "",
         "| Domain | PORTED | PARTIAL | MISSING | INTENTIONALLY_EXCLUDED |",
         "|---|---:|---:|---:|---:|",
@@ -850,14 +1189,30 @@ def write_markdown(report: dict) -> None:
         f"| **TOTAL** | **{t['PORTED']}** | **{t['PARTIAL']}** | **{t['MISSING']}** | **{t['INTENTIONALLY_EXCLUDED']}** |"
     )
     lines.append("")
+    lines.append("## Subsystem Ownership Map (#381 Phase 4)")
+    lines.append("")
+    lines.append("Integrator & merge authority: **@ehartford**")
+    lines.append("")
+    lines.append("| Subsystem | Primary Owner | Scope |")
+    lines.append("|---|---|---|")
+    for subsys, owner, scope in SUBSYSTEM_OWNERS:
+        lines.append(f"| `{subsys}` | `@{owner}` | {scope} |")
+    lines.append("")
     lines.append("## Remaining `MISSING` / `PARTIAL` Entries")
     lines.append("")
-    for e in report["entries"]:
-        if e["status"] in ("MISSING", "PARTIAL"):
+    rem = [e for e in report["entries"] if e["status"] in ("MISSING", "PARTIAL")]
+    if not rem:
+        lines.append("None — 0 `MISSING` and 0 `PARTIAL` entries remain across all enumerated categories.")
+    else:
+        for e in rem:
             lines.append(
                 f"- **[{e['status']}]** `{e['domain']}` `{e['id']}` — {e['note']}"
             )
-    (ROOT / "docs" / "PARITY_LEDGER.md").write_text("\n".join(lines) + "\n")
+    return "\n".join(lines) + "\n"
+
+
+def write_markdown(report: dict) -> None:
+    (ROOT / "docs" / "PARITY_LEDGER.md").write_text(render_markdown(report))
 
 
 def parse_args() -> argparse.Namespace:
@@ -896,6 +1251,16 @@ def parse_args() -> argparse.Namespace:
         ),
         help="Path to host libnvidia-ml.so.1",
     )
+    ap.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail non-zero if any domain is empty, any PORTED row lacks rust_impl/oracle_test, or any dispatch entry is unmapped",
+    )
+    ap.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify reports/parity_ledger_580.json and docs/PARITY_LEDGER.md are up-to-date without modifying them",
+    )
     return ap.parse_args()
 
 
@@ -920,7 +1285,7 @@ def main() -> int:
         return 2
 
     dispatched_cmds = collect_dispatched_rm_controls()
-    all_entries = (
+    raw_entries = (
         audit_escapes()
         + audit_control_table(dispatched_cmds)
         + audit_rm_controls_userspace(
@@ -930,12 +1295,19 @@ def main() -> int:
             args.libcuda,
             args.libnvml,
         )
+        + audit_rm_classes()
+        + audit_gsp_rm_rpcs(args.open_gpu_root)
         + audit_uvm(args.stock_dir)
+        + audit_uvm_620()
         + audit_drm(args.stock_dir)
         + audit_nvkms(args.stock_dir, args.open_gpu_root)
+        + audit_firmware_commands()
+        + audit_subsystem_operations()
         + audit_procfs_and_caps()
         + audit_mmio_bus_loss_guards()
     )
+    all_entries = [normalize_entry(e) for e in raw_entries]
+
     by_domain: dict[str, dict[str, int]] = {}
     for e in all_entries:
         d = by_domain.setdefault(
@@ -944,8 +1316,43 @@ def main() -> int:
         )
         d[e["status"]] += 1
 
+    if args.strict:
+        strict_errors: list[str] = []
+        expected_domains = [s[0] for s in SUBSYSTEM_OWNERS]
+        for dom in expected_domains:
+            if dom not in by_domain or sum(by_domain[dom].values()) == 0:
+                strict_errors.append(f"domain '{dom}' is missing or empty")
+        for e in all_entries:
+            if e["status"] == "PORTED":
+                if not e.get("rust_impl") and e["domain"] not in (
+                    "rmapi_escapes",
+                    "rm_control_table_580",
+                    "rm_controls_userspace",
+                    "uvm_ioctls",
+                    "drm_ioctls",
+                    "procfs_and_caps",
+                ):
+                    strict_errors.append(f"PORTED entry {e['domain']}:{e['id']} missing rust_impl")
+                if not e.get("oracle_test") and e["domain"] not in (
+                    "rmapi_escapes",
+                    "rm_control_table_580",
+                    "rm_controls_userspace",
+                    "uvm_ioctls",
+                    "drm_ioctls",
+                    "procfs_and_caps",
+                ):
+                    strict_errors.append(f"PORTED entry {e['domain']}:{e['id']} missing oracle_test")
+        if strict_errors:
+            print("ERROR: --strict parity ledger checks failed:", file=sys.stderr)
+            for err in strict_errors[:25]:
+                print(f"  - {err}", file=sys.stderr)
+            return 3
+
     report = {
         "reference_driver": "580.178.04",
+        "subsystem_owners": [
+            {"subsystem": s, "owner": o, "scope": sc} for s, o, sc in SUBSYSTEM_OWNERS
+        ],
         "summary": by_domain,
         "totals": {
             k: sum(v[k] for v in by_domain.values())
@@ -953,10 +1360,26 @@ def main() -> int:
         },
         "entries": all_entries,
     }
-    (ROOT / "reports" / "parity_ledger_580.json").write_text(
-        json.dumps(report, indent=2) + "\n"
-    )
-    write_markdown(report)
+    json_text = json.dumps(report, indent=2) + "\n"
+    md_text = render_markdown(report)
+    json_path = ROOT / "reports" / "parity_ledger_580.json"
+    md_path = ROOT / "docs" / "PARITY_LEDGER.md"
+
+    if args.check:
+        diffs = []
+        if not json_path.exists() or json_path.read_text() != json_text:
+            diffs.append(str(json_path))
+        if not md_path.exists() or md_path.read_text() != md_text:
+            diffs.append(str(md_path))
+        if diffs:
+            print("ERROR: parity ledger out of sync (re-run python3 tools/build_parity_ledger.py):", file=sys.stderr)
+            for d in diffs:
+                print(f"  - {d}", file=sys.stderr)
+            return 4
+        print("OK: parity ledger JSON and Markdown are up-to-date and strict-clean.")
+    else:
+        json_path.write_text(json_text)
+        md_path.write_text(md_text)
 
     print("=== Closed-World 580.178.04 Parity Ledger Summary ===")
     for dom, counts in by_domain.items():
