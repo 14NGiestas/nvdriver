@@ -1968,6 +1968,18 @@ impl<A: RmAlloc> Table<A> {
         let subcontexts = self
             .group(request.client, group_handle)
             .map_or(0, |group| group.subcontexts);
+        // Reserve a displaced-root retirement marker for the channel's primary VRAM
+        // directory BEFORE hardware construction so later root displacement cannot lose
+        // cache eviction under OOM.
+        let primary_vram_root =
+            (!directory.sysmem && directory.address != 0).then_some(directory.address);
+        if let Some(root) = primary_vram_root {
+            if !self.retain_displaced_root_slot(request.gpu, root) {
+                engine.instance_free(request.gpu, id, instance);
+                cleanup_rm_group(self, engine);
+                return status::NO_MEMORY;
+            }
+        }
         // Record any distinct secondary VEID VRAM page directories that `build_channel` will
         // install into this channel's subcontext table so root-lifetime queries and global-ctx
         // cache eviction keep them pinned until the channel retires.
@@ -2000,6 +2012,9 @@ impl<A: RmAlloc> Table<A> {
                 });
                 if !already {
                     if !self.retain_displaced_root_slot(request.gpu, sec_dir.address) {
+                        if let Some(root) = primary_vram_root {
+                            self.release_displaced_root_slot(request.gpu, root);
+                        }
                         self.remove_secondary_roots_for_instance(request.gpu, instance.address);
                         engine.instance_free(request.gpu, id, instance);
                         cleanup_rm_group(self, engine);
@@ -2016,6 +2031,9 @@ impl<A: RmAlloc> Table<A> {
                         .is_none()
                     {
                         self.release_displaced_root_slot(request.gpu, sec_dir.address);
+                        if let Some(root) = primary_vram_root {
+                            self.release_displaced_root_slot(request.gpu, root);
+                        }
                         self.remove_secondary_roots_for_instance(request.gpu, instance.address);
                         engine.instance_free(request.gpu, id, instance);
                         cleanup_rm_group(self, engine);
@@ -2051,6 +2069,9 @@ impl<A: RmAlloc> Table<A> {
             },
         );
         if built != status::OK {
+            if let Some(root) = primary_vram_root {
+                self.release_displaced_root_slot(request.gpu, root);
+            }
             self.remove_secondary_roots_for_instance(request.gpu, instance.address);
             engine.instance_free(request.gpu, id, instance);
             cleanup_rm_group(self, engine);
@@ -4000,6 +4021,12 @@ impl<A: RmAlloc> Table<A> {
                 }
                 engine.instance_free(ch.gpu, ch.id, ch.instance);
                 self.channels[idx] = None;
+                if let Some(dir) = ch
+                    .installed_directory
+                    .filter(|d| !d.sysmem && d.address != 0)
+                {
+                    self.release_displaced_root_slot(ch.gpu, dir.address);
+                }
                 self.remove_secondary_roots_for_instance(ch.gpu, ch.instance.address);
                 self.evict_retired_displaced_roots(engine, ch.gpu);
                 if ch.userd_aperture == Aperture::Video
@@ -4358,6 +4385,12 @@ impl<A: RmAlloc> Table<A> {
         } else {
             engine.instance_free(channel.gpu, channel.id, channel.instance);
             self.channels[index] = None;
+            if let Some(dir) = channel
+                .installed_directory
+                .filter(|d| !d.sysmem && d.address != 0)
+            {
+                self.release_displaced_root_slot(channel.gpu, dir.address);
+            }
             self.remove_secondary_roots_for_instance(channel.gpu, channel.instance.address);
             self.evict_retired_displaced_roots(engine, channel.gpu);
         }
@@ -4512,7 +4545,7 @@ impl<A: RmAlloc> Table<A> {
     }
 
     fn retain_displaced_root_slot(&mut self, gpu: u32, root: u64) -> bool {
-        if gpu == 0 || root == 0 {
+        if root == 0 {
             return true;
         }
         for entry in self.displaced_global_roots.iter_mut().flatten() {
@@ -4536,7 +4569,7 @@ impl<A: RmAlloc> Table<A> {
     }
 
     fn release_displaced_root_slot(&mut self, gpu: u32, root: u64) {
-        if gpu == 0 || root == 0 {
+        if root == 0 {
             return;
         }
         for slot in self.displaced_global_roots.iter_mut() {
@@ -4554,11 +4587,11 @@ impl<A: RmAlloc> Table<A> {
 
     /// Reserves a concrete `channel_secondary_roots` placeholder record and pins a `(gpu, root)`
     /// slot in `displaced_global_roots` BEFORE binding an external UVM CE channel.
-    /// Returns `Some(slot_idx)` (`usize::MAX` for no-op `gpu == 0 || root == 0`) or `None` on OOM.
+    /// Returns `Some(slot_idx)` (`usize::MAX` for no-op `root == 0`) or `None` on OOM.
     /// Call `commit_external_channel_root` after binding succeeds, or `cancel_external_channel_root`
     /// on any pre-bind failure.
     pub fn reserve_external_channel_root(&mut self, gpu: u32, root: u64) -> Option<usize> {
-        if gpu == 0 || root == 0 {
+        if root == 0 {
             return Some(usize::MAX);
         }
         if !self.retain_displaced_root_slot(gpu, root) {
@@ -4597,7 +4630,7 @@ impl<A: RmAlloc> Table<A> {
         instance_addr: u64,
         root: u64,
     ) {
-        if slot_idx == usize::MAX || gpu == 0 || instance_addr == 0 || root == 0 {
+        if slot_idx == usize::MAX || instance_addr == 0 || root == 0 {
             return;
         }
         if slot_idx >= self.channel_secondary_roots.len() {
@@ -4629,7 +4662,7 @@ impl<A: RmAlloc> Table<A> {
     /// Cancels a pre-reserved external UVM CE channel placeholder on any pre-bind failure,
     /// releasing its `channel_secondary_roots` slot and `(gpu, root)` displaced-root pin.
     pub fn cancel_external_channel_root(&mut self, slot_idx: usize, gpu: u32, root: u64) {
-        if slot_idx == usize::MAX || gpu == 0 || root == 0 {
+        if slot_idx == usize::MAX || root == 0 {
             return;
         }
         if slot_idx < self.channel_secondary_roots.len()
@@ -4654,7 +4687,7 @@ impl<A: RmAlloc> Table<A> {
         root: u64,
         inserted_out: &mut [u64],
     ) -> Option<usize> {
-        if gpu == 0 || root == 0 || inst_addrs.is_empty() {
+        if root == 0 || inst_addrs.is_empty() {
             return Some(0);
         }
         let mut inserted = 0usize;
@@ -4704,7 +4737,7 @@ impl<A: RmAlloc> Table<A> {
     /// Discards secondary-root reservations recorded by `reserve_secondary_roots_for_instances`
     /// after a page-directory switch fails with confirmed rollback.
     pub fn release_reserved_secondary_roots(&mut self, gpu: u32, inst_addrs: &[u64], root: u64) {
-        if gpu == 0 || root == 0 || inst_addrs.is_empty() {
+        if root == 0 || inst_addrs.is_empty() {
             return;
         }
         for &inst in inst_addrs {
@@ -4725,7 +4758,7 @@ impl<A: RmAlloc> Table<A> {
     /// page-directory switch fails with unconfirmed rollback (`FailedUnconfirmed`), so subsequent
     /// `SET` transitions never drop them before the channel itself retires.
     pub fn mark_secondary_roots_unconfirmed(&mut self, gpu: u32, inst_addrs: &[u64], root: u64) {
-        if gpu == 0 || root == 0 || inst_addrs.is_empty() {
+        if root == 0 || inst_addrs.is_empty() {
             return;
         }
         for slot in self.channel_secondary_roots.iter_mut().flatten() {
@@ -4746,7 +4779,7 @@ impl<A: RmAlloc> Table<A> {
         inst_addrs: &[u64],
         new_vidmem_root: Option<u64>,
     ) {
-        if gpu == 0 || inst_addrs.is_empty() {
+        if inst_addrs.is_empty() {
             return;
         }
         for idx in 0..self.channel_secondary_roots.len() {
@@ -4773,7 +4806,7 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         instance_addr: u64,
     ) {
-        if gpu == 0 || instance_addr == 0 {
+        if instance_addr == 0 {
             return;
         }
         self.remove_secondary_roots_for_instance(gpu, instance_addr);
@@ -4781,33 +4814,53 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Updates `installed_directory` ONLY for channels on `gpu` whose hardware instance block
-    /// addresses appear in `inst_addrs` (after `uvm_hw_set_page_directory` rewrote them).
+    /// addresses appear in `inst_addrs` (after `uvm_hw_set_page_directory` rewrote them),
+    /// updating primary VRAM displaced-root reservations accordingly.
     pub fn update_installed_directory_for_instances(
         &mut self,
         gpu: u32,
         inst_addrs: &[u64],
         dir: Option<PageDir>,
     ) {
-        if gpu == 0 || inst_addrs.is_empty() {
+        if inst_addrs.is_empty() {
             return;
         }
         let next = dir.filter(|d| d.address != 0);
-        for ch in self.channels.iter_mut().flatten() {
+        let next_vram = next.filter(|d| !d.sysmem).map(|d| d.address);
+        for idx in 0..self.channels.len() {
+            let Some(ch) = self.channels[idx] else {
+                continue;
+            };
             if ch.gpu == gpu
                 && ch.instance.address != 0
                 && inst_addrs.contains(&ch.instance.address)
             {
-                ch.installed_directory = next;
+                let old_vram = ch
+                    .installed_directory
+                    .filter(|d| !d.sysmem && d.address != 0)
+                    .map(|d| d.address);
+                if next_vram != old_vram {
+                    if let Some(nr) = next_vram {
+                        let _ = self.retain_displaced_root_slot(gpu, nr);
+                    }
+                    if let Some(or) = old_vram {
+                        self.release_displaced_root_slot(gpu, or);
+                    }
+                }
+                if let Some(ch_mut) = self.channels[idx].as_mut() {
+                    ch_mut.installed_directory = next;
+                }
             }
         }
     }
 
     /// Records a displaced VRAM root that could not yet be evicted (or destroyed as an
     /// engine-owned root) because a live channel still references it; when pre-reserved via
-    /// `reserve_external_channel_root` or `reserve_secondary_roots_for_instances`, flips
-    /// `displaced = true` in place with zero allocation.
+    /// primary channel creation, `reserve_external_channel_root`, or
+    /// `reserve_secondary_roots_for_instances`, flips `displaced = true` in place with zero
+    /// allocation.
     pub fn mark_displaced_global_root(&mut self, gpu: u32, root: u64, destroy_engine_vas: bool) {
-        if gpu == 0 || root == 0 {
+        if root == 0 {
             return;
         }
         for entry in self.displaced_global_roots.iter_mut().flatten() {
@@ -4834,7 +4887,7 @@ impl<A: RmAlloc> Table<A> {
     /// Clears a displaced-root eviction marker if `root` becomes actively owned again, keeping
     /// the slot alive while `reserved_refs > 0` so future displacement remains allocation-free.
     pub fn unmark_displaced_global_root(&mut self, gpu: u32, root: u64) {
-        if gpu == 0 || root == 0 {
+        if root == 0 {
             return;
         }
         for slot in self.displaced_global_roots.iter_mut() {
@@ -6859,5 +6912,35 @@ mod unit_tests {
             &eng.forgotten[..eng.forgotten_len],
             &[(5, 0xbb_0000), (5, 0xaa_0000), (5, 0xdd_0000)]
         );
+
+        // GPU ID 0 must be treated as a valid live GPU across external-channel reservation,
+        // displacement marking, and retirement eviction, while root == 0 remains a no-op.
+        assert_eq!(table.reserve_external_channel_root(0, 0), Some(usize::MAX));
+        let slot0 = table
+            .reserve_external_channel_root(0, 0xee_0000)
+            .expect("gpu 0 external root reservation must allocate a real slot");
+        assert_ne!(slot0, usize::MAX);
+        table.commit_external_channel_root(slot0, 0, 0x4000, 0xee_0000);
+        assert!(table.has_channel_using_root(0, 0xee_0000));
+        table.mark_displaced_global_root(0, 0xee_0000, true);
+        table.retire_external_channel_instance(&mut eng, 0, 0x4000);
+        assert!(!table.has_channel_using_root(0, 0xee_0000));
+        assert_eq!(eng.forgotten[eng.forgotten_len - 1], (0, 0xee_0000));
+        assert_eq!(eng.destroyed[eng.destroyed_len - 1], (0, 0xee_0000));
+
+        // Primary VRAM root reservation: retaining a primary root slot pins a displaced
+        // entry in-place so later displacement and channel retirement evicts without
+        // needing any new slab allocation.
+        assert!(table.retain_displaced_root_slot(0, 0xff_0000));
+        let mut ch_prim = mk_ch(0x103, 3, 0x5000, 0xff_0000);
+        ch_prim.gpu = 0;
+        table.channels.insert(ch_prim);
+        let before_slots = table.displaced_global_roots.len();
+        table.mark_displaced_global_root(0, 0xff_0000, false);
+        assert_eq!(table.displaced_global_roots.len(), before_slots);
+        eng.forgotten_len = 0;
+        table.channel_free(&mut eng, client, 0x103);
+        assert!(!table.has_channel_using_root(0, 0xff_0000));
+        assert_eq!(&eng.forgotten[..eng.forgotten_len], &[(0, 0xff_0000)]);
     }
 }

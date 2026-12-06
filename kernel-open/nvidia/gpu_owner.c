@@ -22,6 +22,11 @@
 #include <linux/firmware.h>
 #include "pci_adapter.h"
 #include "gpu_owner.h"
+#ifndef NV_RS_PCI_TEST_EDU
+extern bool nv_rs_rmapi_retry_incomplete_teardown(struct nv_rs_pci *pci);
+extern bool nv_rs_uvm_bridge_gpu_uuid_by_id(u32 gpu_id, u8 *uuid_out);
+extern void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid);
+#endif
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
@@ -1242,9 +1247,15 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
     return error;
 }
 
-int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pci_dma)
+int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pci_dma,
+                                   u32 *gpu_id_inout, u8 *uuid_inout, bool *has_uuid_inout)
 {
     int pci_quiesce = 0;
+#ifndef NV_RS_PCI_TEST_EDU
+    u32 post_gpu_id = U32_MAX;
+    u8 local_uuid[16];
+    bool have_uuid = false;
+#endif
 
     if (!owner)
         return 0;
@@ -1268,6 +1279,12 @@ int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pci
      * by a running sequence may be held here. Hardware quiescence is a separate
      * prerequisite, not a consequence of this process-context mutex. */
     wait_operation(owner);
+#ifndef NV_RS_PCI_TEST_EDU
+    if (owner->pci) {
+        (void)nv_rs_rmapi_retry_incomplete_teardown(owner->pci);
+        post_gpu_id = nv_rs_pci_gpu_id(owner->pci);
+    }
+#endif
     {
         int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
         if (hbm_rc)
@@ -1282,11 +1299,37 @@ int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pci
     }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
+#ifndef NV_RS_PCI_TEST_EDU
+    /* All in-flight first-open/runtime sequences on this owner have now drained,
+     * and owner->pci's BAR0 mapping is still live until nv_rs_gpu_release_driver().
+     * Resolve any UUID registered by a racing first-open and run a final remove
+     * notification so BAR0 cannot be republished into pci_iounmap(). */
+    if (has_uuid_inout && *has_uuid_inout && uuid_inout) {
+        memcpy(local_uuid, uuid_inout, sizeof(local_uuid));
+        have_uuid = true;
+    }
+    {
+        u32 resolved_id = (gpu_id_inout && *gpu_id_inout != U32_MAX) ? *gpu_id_inout : post_gpu_id;
+
+        if (gpu_id_inout && resolved_id != U32_MAX)
+            *gpu_id_inout = resolved_id;
+        if (!have_uuid && resolved_id != U32_MAX &&
+            nv_rs_uvm_bridge_gpu_uuid_by_id(resolved_id, local_uuid)) {
+            have_uuid = true;
+            if (uuid_inout)
+                memcpy(uuid_inout, local_uuid, sizeof(local_uuid));
+            if (has_uuid_inout)
+                *has_uuid_inout = true;
+        }
+    }
+    if (have_uuid)
+        nv_rs_uvm_notify_gpu_remove_uuid(local_uuid);
+#endif
     nv_rs_gpu_release_driver(owner->gpu);
     return pci_quiesce;
 }
 
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
 {
-    (void)nv_rs_gpu_owner_remove_quiesce(owner, false);
+    (void)nv_rs_gpu_owner_remove_quiesce(owner, false, NULL, NULL, NULL);
 }

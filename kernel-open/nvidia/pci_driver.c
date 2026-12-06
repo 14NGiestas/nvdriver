@@ -312,8 +312,8 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * nv_rs_gpu_owner_remove_quiesce drops the PCI lease and unmaps BAR0. */
     if (has_uuid)
         nv_rs_uvm_notify_gpu_remove_uuid(gpu_uuid);
-    pci_quiesce = nv_rs_gpu_owner_remove_quiesce(owner, has_uuid);
-    if (pci_quiesce > 0 && has_uuid &&
+    pci_quiesce = nv_rs_gpu_owner_remove_quiesce(owner, true, &gpu_id, gpu_uuid, &has_uuid);
+    if (pci_quiesce > 0 && has_uuid && gpu_id != U32_MAX &&
         nv_rs_rmapi_mark_gpu_quiesced(gpu_id, pci_quiesce == 2))
         nv_rs_uvm_release_retained_backing_uuid(gpu_uuid);
 #else

@@ -781,40 +781,66 @@ pub fn create_golden_diag<I: Io>(
     regions: &GoldenRegions<'_>,
     global_cbs: &GlobalCtxBuffers,
 ) -> GoldenOutcome {
-    let finish = |io: &mut I, status: NvStatus, step: u32| GoldenOutcome {
+    let finish = |io: &mut I, status: NvStatus, step: u32, unload_failed: bool| GoldenOutcome {
         status,
         step,
         fecs_mailbox0: io.read32(FECS_MAILBOX0),
         gr_status: io.read32(GR_STATUS),
-        unload_failed: false,
+        unload_failed,
     };
     let st = wait_gr_idle(io);
     if st != NvStatus::OK {
-        return finish(io, st, 1);
+        return finish(io, st, 1, false);
     }
     let st = ctxsw_reset(io);
     if st != NvStatus::OK {
-        return finish(io, st, 2);
+        return finish(io, st, 2, false);
     }
     let st = fecs_bind(io, inst_block_phys);
     if st != NvStatus::OK {
-        return finish(io, st, 3);
+        // Bind may have already been accepted by FECS before polling failed; attempt
+        // ctxsw reset and verify GR idle so callers know whether scratch state is still live.
+        let mut diag = finish(io, st, 3, false);
+        let reset_ok = ctxsw_reset(io) == NvStatus::OK;
+        let idle_ok = wait_gr_idle(io) == NvStatus::OK;
+        if !(reset_ok && idle_ok) {
+            diag.unload_failed = true;
+        }
+        return diag;
     }
     let st = replay_init_lists(io, regions, global_cbs);
     if st != NvStatus::OK {
-        return finish(io, st, 4);
+        let mut diag = finish(io, st, 4, false);
+        if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK || wait_gr_idle(io) != NvStatus::OK
+        {
+            diag.unload_failed = true;
+            let _ = ctxsw_reset(io);
+        }
+        return diag;
     }
     let st = fecs_golden_save(io, inst_block_phys);
     if st != NvStatus::OK {
-        return finish(io, st, 5);
+        let mut diag = finish(io, st, 5, false);
+        if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK || wait_gr_idle(io) != NvStatus::OK
+        {
+            diag.unload_failed = true;
+            let _ = ctxsw_reset(io);
+        }
+        return diag;
     }
     // `_nv033702rm`: unload scratch context and clear GR_CUR_CTX valid bit 31.
     let st = fecs_unload_ctx(io, inst_block_phys);
     if st != NvStatus::OK {
-        return finish(io, st, 6);
+        let mut diag = finish(io, st, 6, true);
+        let reset_ok = ctxsw_reset(io) == NvStatus::OK;
+        let idle_ok = wait_gr_idle(io) == NvStatus::OK;
+        if reset_ok && idle_ok {
+            diag.unload_failed = false;
+        }
+        return diag;
     }
     let st = wait_gr_idle(io);
-    finish(io, st, 7)
+    finish(io, st, 7, st != NvStatus::OK)
 }
 
 /// GM107 CWD/PD floorsweep + SM ID programming (`_nv033405rm` writes `TPC + 0x698`,

@@ -174,6 +174,17 @@ impl<T> KernelVec<T> {
         self.len = write;
     }
 
+    /// Truncates the slab length to `new_len` for `Copy` elements without freeing backing storage.
+    #[inline]
+    pub fn truncate(&mut self, new_len: usize)
+    where
+        T: Copy,
+    {
+        if new_len < self.len {
+            self.len = new_len;
+        }
+    }
+
     /// Frees the backing kernel allocation and resets length/capacity to 0.
     /// Caller is responsible for releasing any resources owned by elements first.
     pub fn clear_and_free(&mut self) {

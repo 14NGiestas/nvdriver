@@ -1839,6 +1839,7 @@ fn load_gm107_falcon_dmem_imem(
 fn boot_gm107_gr_nonsecure(
     guard: &mut LockedGpuRegisters,
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    quarantine_out: &mut bool,
 ) -> Result<(u64, Gm107NetlistAlloc), i32> {
     use nv_rs_core::gpu::firmware_unpack::{self, Limits};
     use nv_rs_core::gpu::gr_netlist;
@@ -1907,6 +1908,9 @@ fn boot_gm107_gr_nonsecure(
     //    program BIF FIFO BAR1 shadow (0x12d0), clear/enable PFIFO & PBDMA interrupts,
     //    program context-switch/PBDMA timeouts, and clear NV_PFIFO_SCHED_DISABLE (0x2630).
     let pmc = guard.read(0x200)?;
+    if pmc == u32::MAX || (pmc & 0xfff0_0000) == 0xbad0_0000 {
+        return Err(-5);
+    }
     let mut ce_reset_mask = 0u32;
     let mut cur_reset: Option<u32> = None;
     let mut cur_type: Option<u32> = None;
@@ -1937,7 +1941,20 @@ fn boot_gm107_gr_nonsecure(
     guard.write(0x200, pmc & !fifo_ce_mask)?;
     let _ = guard.read(0x200);
     unsafe { nv_rs_os_busy_us(20) };
-    guard.write(0x200, pmc | fifo_ce_mask | (1u32 << 16))?;
+    if let Err(err) = guard.write(0x200, pmc | fifo_ce_mask | (1u32 << 16)) {
+        // Best-effort restore of pre-reset `NV_PMC_ENABLE` so PFIFO/CE are not left held in reset.
+        let restored = guard.write(0x200, pmc).is_ok() && {
+            unsafe { nv_rs_os_busy_us(20) };
+            matches!(
+                guard.read(0x200),
+                Ok(rb) if rb == pmc && rb != u32::MAX && (rb & 0xfff0_0000) != 0xbad0_0000
+            )
+        };
+        if !restored {
+            *quarantine_out = true;
+        }
+        return Err(err);
+    }
     let _ = guard.read(0x200);
     unsafe { nv_rs_os_busy_us(20) };
 
@@ -2024,10 +2041,23 @@ fn boot_gm107_gr_nonsecure(
         guard.write(addr, data)?;
     }
 
-    // Read live GM107 GPC/TPC floorsweeping geometry (`0x22430`, `0x22434`, `0x21c1c`, `0x21c38`).
-    let num_gpcs = (guard.read(0x2_2430).unwrap_or(1) & 0x1f).clamp(1, 32);
-    let max_tpc_per_gpc = (guard.read(0x2_2434).unwrap_or(5) & 0x1f).clamp(1, 16);
-    let opt_gpc = guard.read(0x2_1c1c).unwrap_or(0);
+    // Read live GM107 GPC/TPC floorsweeping geometry (`0x22430`, `0x22434`, `0x21c1c`, `0x21c38`),
+    // rejecting transport errors and PRI/bus-loss sentinels instead of substituting guesses.
+    let read_fuse = |guard: &mut LockedGpuRegisters, reg: u32| -> Result<u32, i32> {
+        let v = guard.read(reg)?;
+        if v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000 {
+            return Err(-5);
+        }
+        Ok(v)
+    };
+    let num_gpcs_raw = read_fuse(guard, 0x2_2430)? & 0x1f;
+    let max_tpc_raw = read_fuse(guard, 0x2_2434)? & 0x1f;
+    if num_gpcs_raw == 0 || max_tpc_raw == 0 || max_tpc_raw > 16 {
+        return Err(-5);
+    }
+    let num_gpcs = num_gpcs_raw.min(32);
+    let max_tpc_per_gpc = max_tpc_raw;
+    let opt_gpc = read_fuse(guard, 0x2_1c1c)?;
     let tpc_mask_all = (1u32 << max_tpc_per_gpc) - 1;
     let mut gpc_count = 0u8;
     let mut tpc_count = 0u8;
@@ -2035,13 +2065,16 @@ fn boot_gm107_gr_nonsecure(
         if (opt_gpc & (1u32 << g)) != 0 {
             continue;
         }
-        let opt_tpc = guard.read(0x2_1c38 + g * 4).unwrap_or(0);
+        let opt_tpc = read_fuse(guard, 0x2_1c38 + g * 4)?;
         let active_tpcs = ((!opt_tpc) & tpc_mask_all).count_ones() as u8;
         if active_tpcs > 0 {
             alloc.gpc_tpc_counts[usize::from(gpc_count)] = active_tpcs;
             gpc_count += 1;
             tpc_count = tpc_count.saturating_add(active_tpcs);
         }
+    }
+    if gpc_count == 0 || tpc_count == 0 {
+        return Err(-5);
     }
     alloc.gpc_count = gpc_count;
     alloc.tpc_count = tpc_count;
@@ -2234,7 +2267,9 @@ fn boot_gm107_gr_nonsecure(
     match boot_res {
         Ok(main_ctx_size) => Ok((main_ctx_size, alloc)),
         Err(err) => {
-            halt_gm107_gr_engines(guard);
+            if !halt_gm107_gr_engines(guard) {
+                *quarantine_out = true;
+            }
             Err(err)
         }
     }
@@ -2242,21 +2277,30 @@ fn boot_gm107_gr_nonsecure(
 
 /// Halts GM107 FECS/GPCCS, disables GRFIFO, and holds PGRAPH in reset (`NV_PMC_ENABLE` bit 12 = 0)
 /// on any failure path after PGRAPH programming/boot begins so neither Falcon stays running.
+/// Returns `true` only when `NV_PMC_ENABLE` write + readback confirm bit 12 is clear (rejecting
+/// `u32::MAX` and `0xbad0_0000..=0xbadf_ffff` PRI sentinels).
 #[inline(never)]
-fn halt_gm107_gr_engines(guard: &mut LockedGpuRegisters) {
+fn halt_gm107_gr_engines(guard: &mut LockedGpuRegisters) -> bool {
     let _ = guard.write(0x40_9614, 0x70);
     if let Ok(ctl) = guard.read(0x40_0500) {
         if ctl != u32::MAX && (ctl & 0xfff0_0000) != 0xbad0_0000 {
             let _ = guard.write(0x40_0500, ctl & !0x0001_0001);
         }
     }
-    if let Ok(pmc_cur) = guard.read(0x200) {
-        if pmc_cur != u32::MAX && (pmc_cur & 0xfff0_0000) != 0xbad0_0000 {
-            let _ = guard.write(0x200, pmc_cur & !(1u32 << 12));
-            let _ = guard.read(0x200);
-            unsafe { nv_rs_os_busy_us(20) };
-        }
+    let Ok(pmc_cur) = guard.read(0x200) else {
+        return false;
+    };
+    if pmc_cur == u32::MAX || (pmc_cur & 0xfff0_0000) == 0xbad0_0000 {
+        return false;
     }
+    if guard.write(0x200, pmc_cur & !(1u32 << 12)).is_err() {
+        return false;
+    }
+    unsafe { nv_rs_os_busy_us(20) };
+    let Ok(rb) = guard.read(0x200) else {
+        return false;
+    };
+    rb != u32::MAX && (rb & 0xfff0_0000) != 0xbad0_0000 && (rb & (1u32 << 12)) == 0
 }
 
 /// Loads and runs the REA-verified Maxwell/Pascal ACR HS Falcon binary from the packed
@@ -2828,13 +2872,26 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // runtime teardown remains pending on this GPU.
     #[cfg(not(nv_rs_edu_guest))]
     {
-        let _api = unsafe { ApiGuard::acquire() };
-        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
-            let _reg = unsafe { lease.lock_register_io() }?;
-            unsafe { crate::rmapi_node::clear_gm107_quarantine(pci)? };
+        let mut release_uuid: Option<[u8; 16]> = None;
+        {
+            let _api = unsafe { ApiGuard::acquire() };
+            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
+                let _reg = unsafe { lease.lock_register_io() }?;
+                unsafe { crate::rmapi_node::clear_gm107_quarantine(pci)? };
+            }
+            if unsafe { crate::rmapi_node::has_incomplete_teardown(pci) } {
+                let _reg = unsafe { lease.lock_register_io() }?;
+                if !unsafe { crate::rmapi_node::retry_incomplete_teardown(pci) } {
+                    return Err(-5);
+                }
+                release_uuid = unsafe { crate::rmapi_node::gpu_uuid_for_pci(pci) };
+            }
         }
-        if unsafe { crate::rmapi_node::has_incomplete_teardown(pci) } {
-            return Err(-5);
+        if let Some(uuid) = release_uuid {
+            unsafe extern "C" {
+                fn nv_rs_uvm_release_retained_backing_uuid(uuid: *const u8);
+            }
+            unsafe { nv_rs_uvm_release_retained_backing_uuid(uuid.as_ptr()) };
         }
     }
     unsafe {
@@ -2993,6 +3050,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
 
+    let mut gm107_quarantine = false;
     let init_res: Result<(u64, Option<Gm107NetlistAlloc>), i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
@@ -3037,7 +3095,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             return Err(-22);
                         }
                     };
-                    match boot_gm107_gr_nonsecure(&mut guard, &pack) {
+                    match boot_gm107_gr_nonsecure(&mut guard, &pack, &mut gm107_quarantine) {
                         Ok((sz, alloc)) => {
                             gm107_ctx_size = Some(sz);
                             gm107_netlist = Some(alloc);
@@ -3111,6 +3169,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     clear_retained_gddr5x_baseline(pci);
                 }
             }
+            drop(guard);
+            #[cfg(not(nv_rs_edu_guest))]
+            if gm107_quarantine {
+                let _api = unsafe { ApiGuard::acquire() };
+                unsafe { crate::rmapi_node::record_gm107_quarantine(pci) };
+            }
+            #[cfg(nv_rs_edu_guest)]
+            let _ = gm107_quarantine;
             return Err(err);
         }
     };
@@ -3143,8 +3209,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     golden.as_ref(),
                 ) {
                     if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
-                        if let Ok(mut g) = lease.lock_register_io() {
-                            halt_gm107_gr_engines(&mut g);
+                        let halted = lease
+                            .lock_register_io()
+                            .is_ok_and(|mut g| halt_gm107_gr_engines(&mut g));
+                        if !halted {
+                            crate::rmapi_node::record_gm107_quarantine(pci);
                         }
                     }
                     return Err(err);
@@ -3550,12 +3619,26 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
             lease.with_open_power(|| {
                 open_trace_note(lease.pci_token(), 0x03);
                 // Refuse to re-enable Bus Master on any GPU (GV100, legacy, or GSP-RM) whose
-                // previous deactivation could not confirm channel/runlist/PGRAPH quiescence.
+                // previous deactivation could not confirm channel/runlist/PGRAPH quiescence,
+                // retrying the retained teardown first so transient timeouts can recover.
                 #[cfg(not(nv_rs_edu_guest))]
                 {
-                    let _api = ApiGuard::acquire();
-                    if crate::rmapi_node::has_incomplete_teardown(lease.pci_token()) {
-                        return Err(-5);
+                    let mut release_uuid: Option<[u8; 16]> = None;
+                    {
+                        let _api = ApiGuard::acquire();
+                        if crate::rmapi_node::has_incomplete_teardown(lease.pci_token()) {
+                            let _reg = lease.lock_register_io()?;
+                            if !crate::rmapi_node::retry_incomplete_teardown(lease.pci_token()) {
+                                return Err(-5);
+                            }
+                            release_uuid = crate::rmapi_node::gpu_uuid_for_pci(lease.pci_token());
+                        }
+                    }
+                    if let Some(uuid) = release_uuid {
+                        unsafe extern "C" {
+                            fn nv_rs_uvm_release_retained_backing_uuid(uuid: *const u8);
+                        }
+                        nv_rs_uvm_release_retained_backing_uuid(uuid.as_ptr());
                     }
                 }
                 // Detect architecture from (PMC_BOOT_0, PMC_BOOT_42):

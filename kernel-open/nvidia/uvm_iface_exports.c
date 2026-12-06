@@ -23,6 +23,8 @@ extern bool nv_rs_uvm_bridge_gpu_is_quiesced(const u8 *uuid);
 extern bool nv_rs_uvm_bridge_purge_quiesced_channels(const u8 *uuid);
 extern bool nv_rs_uvm_bridge_channel_is_retained(u64 channel);
 extern bool nv_rs_uvm_bridge_channel_is_live(u64 channel, u64 tsg);
+extern void nv_rs_uvm_bridge_mark_gpu_removing(const u8 *uuid);
+extern u64 nv_rs_uvm_bridge_gpu_bar0_epoch(const u8 *uuid, u64 bar0_vaddr);
 extern bool nv_rs_uvm_bridge_vas_gpu_uuid(u64 va_space, u8 *uuid_out);
 extern bool nv_rs_uvm_bridge_tsg_gpu_uuid(u64 tsg, u8 *uuid_out);
 extern u32 nv_rs_uvm_iface_session_create(u64 *session_out, void *platform_out);
@@ -37,7 +39,7 @@ extern u32 nv_rs_uvm_iface_query_caps(u64 device, void *out_caps);
 extern u32 nv_rs_uvm_iface_query_copy_engines_caps(u64 device, void *out_caps);
 extern u32 nv_rs_uvm_iface_memory_alloc_fb(u64 va_space, u64 length, u64 *gpu_va_out, void *alloc_info);
 extern u32 nv_rs_uvm_iface_memory_alloc_sys(u64 va_space, u64 length, const u64 *page_phys_list, u64 page_count, u64 *gpu_va_out, void *alloc_info);
-extern void nv_rs_uvm_iface_memory_free(u64 va_space, u64 gpu_va);
+extern u32 nv_rs_uvm_iface_memory_free(u64 va_space, u64 gpu_va);
 extern u32 nv_rs_uvm_iface_service_device_interrupts_rm(u64 device);
 extern u32 nv_rs_uvm_iface_own_page_fault_intr(u64 device, bool own);
 extern u32 nv_rs_uvm_iface_address_space_create(u64 device, u64 va_base, u64 va_size, bool enable_ats, u64 *va_space_out, void *info_out);
@@ -116,6 +118,7 @@ EXPORT_SYMBOL(nv_rs_uvm_bridge_gpu_is_quiesced);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_purge_quiesced_channels);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_channel_is_retained);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_channel_is_live);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_gpu_bar0_epoch);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_vas_gpu_uuid);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_tsg_gpu_uuid);
 EXPORT_SYMBOL(nv_rs_uvm_iface_session_create);
@@ -241,6 +244,9 @@ void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid)
 {
 	if (!uuid)
 		return;
+	/* Mark GPU removing in Rust UVM state FIRST so concurrent registrations or
+	 * BAR0 publications fail closed before draining the bridge poller. */
+	nv_rs_uvm_bridge_mark_gpu_removing(uuid);
 	mutex_lock(&nv_rs_quiesce_cb_lock);
 	if (nv_rs_uvm_remove_cb)
 		nv_rs_uvm_remove_cb(uuid);
@@ -268,11 +274,11 @@ static void nv_rs_uvm_release_retained_list_uuid(const u8 *uuid)
 
 	if (!uuid)
 		return;
-	/* Hold nv_rs_retained_uvm_lock continuously across the quiescence check and
-	 * list detach so no record committed by a newly activated runtime can enter
-	 * the list and be detached by an earlier quiescence notification. */
+	/* Hold nv_rs_retained_uvm_lock continuously across the atomic quiescence check,
+	 * stale teardown-failed channel purge, and list detach so no newly activated
+	 * runtime's record can be detached by an earlier quiescence notification. */
 	mutex_lock(&nv_rs_retained_uvm_lock);
-	if (nv_rs_uvm_bridge_gpu_is_quiesced(uuid)) {
+	if (nv_rs_uvm_bridge_purge_quiesced_channels(uuid)) {
 		list_for_each_entry_safe(entry, tmp, &nv_rs_retained_uvm_list, node) {
 			if (entry->has_uuid && memcmp(entry->uuid, uuid, sizeof(entry->uuid)) == 0)
 				list_move_tail(&entry->node, &to_free);
@@ -297,7 +303,6 @@ void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid)
 {
 	if (!uuid)
 		return;
-	(void)nv_rs_uvm_bridge_purge_quiesced_channels(uuid);
 	nv_rs_uvm_release_retained_list_uuid(uuid);
 	mutex_lock(&nv_rs_quiesce_cb_lock);
 	if (nv_rs_uvm_quiesce_cb)
@@ -318,7 +323,7 @@ void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t
 		return;
 	}
 	mutex_lock(&nv_rs_retained_uvm_lock);
-	if (uuid && nv_rs_uvm_bridge_gpu_is_quiesced(uuid)) {
+	if (uuid && nv_rs_uvm_bridge_purge_quiesced_channels(uuid)) {
 		quiesced = true;
 	} else if (entry) {
 		if (uuid) {

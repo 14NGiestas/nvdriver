@@ -1682,10 +1682,37 @@ pub(crate) unsafe fn channel_vaspace_page_dir(
     }
 }
 
-/// Returns the committed VRAM root physical address for an RM VA space handle (`0` if unset,
-/// missing, or sysmem). Caller holds `nv_rs_rm_api_lock`.
+/// Executes `f` while holding `nv_rs_rmapi_lock` (`nv_rs_rmapi_node_lock`), guaranteeing
+/// unlock on return. Callers holding `nv_rs_rm_api_lock` respect strict
+/// `nv_rs_rm_api_lock -> nv_rs_rmapi_lock` ordering.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn rm_vaspace_vram_root(client: u32, handle: u32) -> u64 {
+#[inline]
+pub(crate) unsafe fn with_rmapi_node_lock<R>(f: impl FnOnce() -> R) -> R {
+    unsafe extern "C" {
+        fn nv_rs_rmapi_node_lock();
+        fn nv_rs_rmapi_node_unlock();
+    }
+    struct NodeLockGuard;
+    impl Drop for NodeLockGuard {
+        fn drop(&mut self) {
+            unsafe { nv_rs_rmapi_node_unlock() };
+        }
+    }
+    unsafe { nv_rs_rmapi_node_lock() };
+    let _guard = NodeLockGuard;
+    f()
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[inline]
+pub(crate) unsafe fn with_rmapi_node_lock<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// Returns the committed VRAM root physical address for an RM VA space handle (`0` if unset,
+/// missing, or sysmem). Caller MUST already hold `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn rm_vaspace_vram_root_locked(client: u32, handle: u32) -> u64 {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
@@ -1700,35 +1727,54 @@ pub(crate) unsafe fn rm_vaspace_vram_root(client: u32, handle: u32) -> u64 {
 }
 
 #[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn rm_vaspace_vram_root_locked(_client: u32, _handle: u32) -> u64 {
+    0
+}
+
+/// Returns the committed VRAM root physical address for an RM VA space handle (`0` if unset,
+/// missing, or sysmem), acquiring `nv_rs_rmapi_lock` to serialize against RM ioctl mutations.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn rm_vaspace_vram_root(client: u32, handle: u32) -> u64 {
+    unsafe { with_rmapi_node_lock(|| rm_vaspace_vram_root_locked(client, handle)) }
+}
+
+#[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn rm_vaspace_vram_root(_client: u32, _handle: u32) -> u64 {
     0
 }
 
 /// Returns `true` if any live RM channel on `gpu_id` still has `root` installed as its primary
-/// or secondary VEID VRAM page directory. Caller holds `nv_rs_rm_api_lock`.
+/// or secondary VEID VRAM page directory. Caller MUST already hold `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn rm_has_live_channel_using_root(gpu_id: u32, root: u64) -> bool {
+pub(crate) unsafe fn rm_has_live_channel_using_root_locked(gpu_id: u32, root: u64) -> bool {
     unsafe {
         if root == 0 {
             return false;
         }
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-            fn nv_rs_rmapi_node_unlock();
-        }
-        nv_rs_rmapi_node_lock();
         let ptr = RMAPI_NODE_PTR;
-        let used = if ptr.is_null() {
+        if ptr.is_null() {
             false
         } else {
             (&*ptr).classes.channels.has_channel_using_root(gpu_id, root)
-        };
-        nv_rs_rmapi_node_unlock();
-        used
+        }
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn rm_has_live_channel_using_root_locked(_gpu_id: u32, _root: u64) -> bool {
+    false
+}
+
+/// Returns `true` if any live RM channel on `gpu_id` still has `root` installed as its primary
+/// or secondary VEID VRAM page directory. Caller holds `nv_rs_rm_api_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+pub(crate) unsafe fn rm_has_live_channel_using_root(gpu_id: u32, root: u64) -> bool {
+    unsafe { with_rmapi_node_lock(|| rm_has_live_channel_using_root_locked(gpu_id, root)) }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
 pub(crate) unsafe fn rm_has_live_channel_using_root(_gpu_id: u32, _root: u64) -> bool {
     false
 }
@@ -1739,25 +1785,20 @@ pub(crate) unsafe fn rm_has_live_channel_using_root(_gpu_id: u32, _root: u64) ->
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn reserve_uvm_channel_initial_root(gpu_id: u32, root: u64) -> Option<usize> {
     unsafe {
-        if gpu_id == 0 || root == 0 {
+        if root == 0 {
             return Some(usize::MAX);
         }
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-            fn nv_rs_rmapi_node_unlock();
-        }
-        nv_rs_rmapi_node_lock();
-        let ptr = RMAPI_NODE_PTR;
-        let slot = if ptr.is_null() {
-            Some(usize::MAX)
-        } else {
-            (&mut *ptr)
-                .classes
-                .channels
-                .reserve_external_channel_root(gpu_id, root)
-        };
-        nv_rs_rmapi_node_unlock();
-        slot
+        with_rmapi_node_lock(|| {
+            let ptr = RMAPI_NODE_PTR;
+            if ptr.is_null() {
+                Some(usize::MAX)
+            } else {
+                (&mut *ptr)
+                    .classes
+                    .channels
+                    .reserve_external_channel_root(gpu_id, root)
+            }
+        })
     }
 }
 
@@ -1777,22 +1818,18 @@ pub(crate) unsafe fn commit_uvm_channel_initial_root(
     root: u64,
 ) {
     unsafe {
-        if slot_idx == usize::MAX || gpu_id == 0 || inst_addr == 0 || root == 0 {
+        if slot_idx == usize::MAX || inst_addr == 0 || root == 0 {
             return;
         }
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-            fn nv_rs_rmapi_node_unlock();
-        }
-        nv_rs_rmapi_node_lock();
-        let ptr = RMAPI_NODE_PTR;
-        if !ptr.is_null() {
-            (&mut *ptr)
-                .classes
-                .channels
-                .commit_external_channel_root(slot_idx, gpu_id, inst_addr, root);
-        }
-        nv_rs_rmapi_node_unlock();
+        with_rmapi_node_lock(|| {
+            let ptr = RMAPI_NODE_PTR;
+            if !ptr.is_null() {
+                (&mut *ptr)
+                    .classes
+                    .channels
+                    .commit_external_channel_root(slot_idx, gpu_id, inst_addr, root);
+            }
+        });
     }
 }
 
@@ -1809,22 +1846,18 @@ pub(crate) unsafe fn commit_uvm_channel_initial_root(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn cancel_uvm_channel_initial_root(slot_idx: usize, gpu_id: u32, root: u64) {
     unsafe {
-        if slot_idx == usize::MAX || gpu_id == 0 || root == 0 {
+        if slot_idx == usize::MAX || root == 0 {
             return;
         }
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-            fn nv_rs_rmapi_node_unlock();
-        }
-        nv_rs_rmapi_node_lock();
-        let ptr = RMAPI_NODE_PTR;
-        if !ptr.is_null() {
-            (&mut *ptr)
-                .classes
-                .channels
-                .cancel_external_channel_root(slot_idx, gpu_id, root);
-        }
-        nv_rs_rmapi_node_unlock();
+        with_rmapi_node_lock(|| {
+            let ptr = RMAPI_NODE_PTR;
+            if !ptr.is_null() {
+                (&mut *ptr)
+                    .classes
+                    .channels
+                    .cancel_external_channel_root(slot_idx, gpu_id, root);
+            }
+        });
     }
 }
 
@@ -1843,19 +1876,15 @@ pub(crate) unsafe fn update_channel_installed_directories(
         if inst_addrs.is_empty() {
             return;
         }
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-            fn nv_rs_rmapi_node_unlock();
-        }
-        nv_rs_rmapi_node_lock();
-        let ptr = RMAPI_NODE_PTR;
-        if !ptr.is_null() {
-            (&mut *ptr)
-                .classes
-                .channels
-                .update_installed_directory_for_instances(gpu_id, inst_addrs, dir);
-        }
-        nv_rs_rmapi_node_unlock();
+        with_rmapi_node_lock(|| {
+            let ptr = RMAPI_NODE_PTR;
+            if !ptr.is_null() {
+                (&mut *ptr)
+                    .classes
+                    .channels
+                    .update_installed_directory_for_instances(gpu_id, inst_addrs, dir);
+            }
+        });
     }
 }
 
@@ -1869,21 +1898,17 @@ pub(crate) unsafe fn update_channel_installed_directories(
 
 /// Marks a displaced VRAM root for deferred eviction (and optional engine-owned Maxwell root
 /// reclamation) once the last live RM channel referencing `root` retires.
+/// Caller MUST already hold `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn mark_displaced_global_root(
+pub(crate) unsafe fn mark_displaced_global_root_locked(
     gpu_id: u32,
     root: u64,
     destroy_engine_vas: bool,
 ) {
     unsafe {
-        if gpu_id == 0 || root == 0 {
+        if root == 0 {
             return;
         }
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-            fn nv_rs_rmapi_node_unlock();
-        }
-        nv_rs_rmapi_node_lock();
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr)
@@ -1891,11 +1916,33 @@ pub(crate) unsafe fn mark_displaced_global_root(
                 .channels
                 .mark_displaced_global_root(gpu_id, root, destroy_engine_vas);
         }
-        nv_rs_rmapi_node_unlock();
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn mark_displaced_global_root_locked(
+    _gpu_id: u32,
+    _root: u64,
+    _destroy_engine_vas: bool,
+) {
+}
+
+/// Marks a displaced VRAM root for deferred eviction (and optional engine-owned Maxwell root
+/// reclamation) once the last live RM channel referencing `root` retires.
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+pub(crate) unsafe fn mark_displaced_global_root(
+    gpu_id: u32,
+    root: u64,
+    destroy_engine_vas: bool,
+) {
+    unsafe {
+        with_rmapi_node_lock(|| mark_displaced_global_root_locked(gpu_id, root, destroy_engine_vas))
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
 pub(crate) unsafe fn mark_displaced_global_root(
     _gpu_id: u32,
     _root: u64,
@@ -1907,22 +1954,18 @@ pub(crate) unsafe fn mark_displaced_global_root(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn unmark_displaced_global_root(gpu_id: u32, root: u64) {
     unsafe {
-        if gpu_id == 0 || root == 0 {
+        if root == 0 {
             return;
         }
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-            fn nv_rs_rmapi_node_unlock();
-        }
-        nv_rs_rmapi_node_lock();
-        let ptr = RMAPI_NODE_PTR;
-        if !ptr.is_null() {
-            (&mut *ptr)
-                .classes
-                .channels
-                .unmark_displaced_global_root(gpu_id, root);
-        }
-        nv_rs_rmapi_node_unlock();
+        with_rmapi_node_lock(|| {
+            let ptr = RMAPI_NODE_PTR;
+            if !ptr.is_null() {
+                (&mut *ptr)
+                    .classes
+                    .channels
+                    .unmark_displaced_global_root(gpu_id, root);
+            }
+        });
     }
 }
 
@@ -2014,12 +2057,99 @@ pub(crate) unsafe fn has_incomplete_teardown(pci: *mut core::ffi::c_void) -> boo
         if gpu_id == u32::MAX {
             return false;
         }
-        (&*ptr::addr_of!(LIVE_ENGINES)).has_incomplete_teardown(gpu_id)
+        with_rmapi_node_lock(|| (&*ptr::addr_of!(LIVE_ENGINES)).has_incomplete_teardown(gpu_id))
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn has_incomplete_teardown(_pci: *mut core::ffi::c_void) -> bool {
+    false
+}
+
+/// Retries an incomplete runtime teardown on `pci`'s GPU using a fresh live PCI lease.
+/// Caller holds `nv_rs_rm_api_lock` and register I/O serialization (`owner->operation`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn retry_incomplete_teardown(pci: *mut core::ffi::c_void) -> bool {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return false;
+        }
+        with_rmapi_node_lock(|| {
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).retry_incomplete_teardown(gpu_id, pci)
+        })
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn retry_incomplete_teardown(_pci: *mut core::ffi::c_void) -> bool {
+    true
+}
+
+/// Resolves the non-zero 16-byte GPU UUID for `pci` from either the UVM interface registry
+/// or `GpuFacts`. Caller holds `nv_rs_rm_api_lock`, NOT `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_uuid_for_pci(pci: *mut core::ffi::c_void) -> Option<[u8; 16]> {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return None;
+        }
+        crate::uvm_interface_ffi::gpu_uuid_for_id(gpu_id).or_else(|| gpu_facts_uuid(gpu_id))
+    }
+}
+
+/// C entry point invoked during PCI removal (under `owner->operation`, before PCI removal
+/// marks the lease removed) to retry any incomplete runtime teardown or GM107 reset quarantine
+/// while the device is still physically reachable.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_retry_incomplete_teardown(
+    pci: *mut core::ffi::c_void,
+) -> bool {
+    unsafe {
+        if pci.is_null() {
+            return false;
+        }
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return false;
+        }
+        with_rmapi_node_lock(|| {
+            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            let teardown_ok = engines.retry_incomplete_teardown(gpu_id, pci);
+            let gm107_ok = engines.clear_gm107_quarantine(gpu_id, pci).is_ok();
+            teardown_ok && gm107_ok
+        })
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_retry_incomplete_teardown(
+    _pci: *mut core::ffi::c_void,
+) -> bool {
+    true
+}
+
+/// Returns `true` when `gpu_id` currently has an active `LiveEngine` slot.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_has_active_live_engine(gpu_id: u32) -> bool {
+    unsafe { with_rmapi_node_lock(|| (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some()) }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn gpu_has_active_live_engine(_gpu_id: u32) -> bool {
     false
 }
 
@@ -2458,6 +2588,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
+        let mut legacy_ecc_enabled = false;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             let rd = |off: u64| -> u32 {
                 let mut v = 0u32;
@@ -2564,15 +2695,18 @@ pub(crate) unsafe fn activate_legacy_runtime(
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
+            legacy_ecc_enabled = facts.ecc_enabled;
         }
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
-        crate::uvm_interface_ffi::register_live_gv100(
+        crate::uvm_interface_ffi::register_live_legacy(
             gpu_id,
+            profile,
             legacy_uuid,
             legacy_pci_dev_id,
             total_vram,
+            legacy_ecc_enabled,
             0,
             0,
             0,
@@ -2621,7 +2755,8 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             if crate::gsp_bringup::has_active_session(gpu_id) {
                 crate::gsp_bringup::teardown_gsp_rm(gpu_id);
             }
-            let quiesced = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
+            let quiesced =
+                (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu_with_pci(gpu_id, pci);
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
@@ -2661,6 +2796,27 @@ pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys);
     }
 }
+
+/// Flushes the MMU TLB for the exact `gpu_id` (including valid GPU ID `0`) without
+/// broadcasting to other GPUs, acquiring `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn flush_gpu_tlb_exact(gpu_id: u32, pdb_phys: u64) {
+    unsafe {
+        if pdb_phys == 0 {
+            return;
+        }
+        with_rmapi_node_lock(|| {
+            if crate::gsp_route::ga10x_flush(gpu_id).is_some() {
+                return;
+            }
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb_exact(gpu_id, pdb_phys);
+        });
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn flush_gpu_tlb_exact(_gpu_id: u32, _pdb_phys: u64) {}
 
 /// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold
 /// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
@@ -2718,7 +2874,7 @@ pub(crate) unsafe fn uvm_hw_create_vas(_gpu_id: u32) -> Option<(u64, u64)> {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn uvm_hw_destroy_vas(gpu_id: u32, engine_owned_root: u64) {
+pub(crate) unsafe fn uvm_hw_destroy_vas_locked(gpu_id: u32, engine_owned_root: u64) {
     unsafe {
         if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
             eng.uvm_destroy_vas(engine_owned_root);
@@ -2727,6 +2883,16 @@ pub(crate) unsafe fn uvm_hw_destroy_vas(gpu_id: u32, engine_owned_root: u64) {
 }
 
 #[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_destroy_vas_locked(_gpu_id: u32, _engine_owned_root: u64) {}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+pub(crate) unsafe fn uvm_hw_destroy_vas(gpu_id: u32, engine_owned_root: u64) {
+    unsafe { with_rmapi_node_lock(|| uvm_hw_destroy_vas_locked(gpu_id, engine_owned_root)) }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
 pub(crate) unsafe fn uvm_hw_destroy_vas(_gpu_id: u32, _engine_owned_root: u64) {}
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2770,10 +2936,12 @@ pub(crate) unsafe fn uvm_hw_map_pages(
     page_phys: &[u64],
 ) -> UvmMapOutcome {
     unsafe {
-        let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
-            return UvmMapOutcome::FailedRolledBack;
-        };
-        eng.uvm_map_pages(pde3, pde0, va_base, page_phys)
+        with_rmapi_node_lock(|| {
+            let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
+                return UvmMapOutcome::FailedRolledBack;
+            };
+            eng.uvm_map_pages(pde3, pde0, va_base, page_phys)
+        })
     }
 }
 
@@ -2787,6 +2955,45 @@ pub(crate) unsafe fn uvm_hw_map_pages(
     _page_phys: &[u64],
 ) -> UvmMapOutcome {
     UvmMapOutcome::Ok
+}
+
+/// Unmaps hardware MMU v2 PTEs previously installed by [`uvm_hw_map_pages`], returning `true`
+/// only when PTE clearing, bus flush, and TLB invalidation on both `pde3` and `cur_vram_pde3`
+/// succeed (or when `page_count == 0`).
+#[cfg(not(nv_rs_edu_guest))]
+#[must_use]
+pub(crate) unsafe fn uvm_hw_unmap_pages(
+    gpu_id: u32,
+    pde3: u64,
+    cur_vram_pde3: u64,
+    pde0: u64,
+    va_base: u64,
+    page_count: u64,
+) -> bool {
+    if page_count == 0 {
+        return true;
+    }
+    unsafe {
+        with_rmapi_node_lock(|| {
+            let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
+                return false;
+            };
+            eng.uvm_unmap_pages(pde3, cur_vram_pde3, pde0, va_base, page_count)
+        })
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[must_use]
+pub(crate) unsafe fn uvm_hw_unmap_pages(
+    _gpu_id: u32,
+    _pde3: u64,
+    _cur_vram_pde3: u64,
+    _pde0: u64,
+    _va_base: u64,
+    _page_count: u64,
+) -> bool {
+    true
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2901,6 +3108,24 @@ pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
     nv_rs_core::rmapi::status::OK
 }
 
+/// Records a GM107 PGRAPH-reset quarantine on `pci`'s GPU when a pre-activation boot/halt or
+/// PFIFO/CE rollback cannot confirm reset via readback. Caller holds `nv_rs_rm_api_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn record_gm107_quarantine(pci: *mut core::ffi::c_void) {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return;
+        }
+        with_rmapi_node_lock(|| {
+            let _ = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).record_gm107_quarantine(gpu_id);
+        });
+    }
+}
+
 /// Confirms PGRAPH reset and clears any GM107 quarantine owned by `pci`'s GPU BEFORE loading
 /// firmware, booting FECS/GPCCS, or reusing scratch VRAM. Caller holds `nv_rs_rm_api_lock` and
 /// register I/O serialization.
@@ -2914,7 +3139,9 @@ pub(crate) unsafe fn clear_gm107_quarantine(pci: *mut core::ffi::c_void) -> Resu
         if gpu_id == u32::MAX {
             return Err(-19);
         }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_gm107_quarantine(gpu_id, pci)
+        with_rmapi_node_lock(|| {
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_gm107_quarantine(gpu_id, pci)
+        })
     }
 }
 
@@ -2926,25 +3153,20 @@ pub(crate) unsafe fn reserve_channel_unconfirmed_root(
     inserted_out: &mut [u64],
 ) -> Option<usize> {
     unsafe {
-        if gpu_id == 0 || root == 0 || inst_addrs.is_empty() {
+        if root == 0 || inst_addrs.is_empty() {
             return Some(0);
         }
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-            fn nv_rs_rmapi_node_unlock();
-        }
-        nv_rs_rmapi_node_lock();
-        let ptr = RMAPI_NODE_PTR;
-        let res = if ptr.is_null() {
-            Some(0)
-        } else {
-            (&mut *ptr)
-                .classes
-                .channels
-                .reserve_secondary_roots_for_instances(gpu_id, inst_addrs, root, inserted_out)
-        };
-        nv_rs_rmapi_node_unlock();
-        res
+        with_rmapi_node_lock(|| {
+            let ptr = RMAPI_NODE_PTR;
+            if ptr.is_null() {
+                Some(0)
+            } else {
+                (&mut *ptr)
+                    .classes
+                    .channels
+                    .reserve_secondary_roots_for_instances(gpu_id, inst_addrs, root, inserted_out)
+            }
+        })
     }
 }
 
@@ -2961,22 +3183,18 @@ pub(crate) unsafe fn reserve_channel_unconfirmed_root(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn release_channel_unconfirmed_root(gpu_id: u32, inst_addrs: &[u64], root: u64) {
     unsafe {
-        if gpu_id == 0 || root == 0 || inst_addrs.is_empty() {
+        if root == 0 || inst_addrs.is_empty() {
             return;
         }
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-            fn nv_rs_rmapi_node_unlock();
-        }
-        nv_rs_rmapi_node_lock();
-        let ptr = RMAPI_NODE_PTR;
-        if !ptr.is_null() {
-            (&mut *ptr)
-                .classes
-                .channels
-                .release_reserved_secondary_roots(gpu_id, inst_addrs, root);
-        }
-        nv_rs_rmapi_node_unlock();
+        with_rmapi_node_lock(|| {
+            let ptr = RMAPI_NODE_PTR;
+            if !ptr.is_null() {
+                (&mut *ptr)
+                    .classes
+                    .channels
+                    .release_reserved_secondary_roots(gpu_id, inst_addrs, root);
+            }
+        });
     }
 }
 
@@ -2991,22 +3209,18 @@ pub(crate) unsafe fn release_channel_unconfirmed_root(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn mark_channel_unconfirmed_roots(gpu_id: u32, inst_addrs: &[u64], root: u64) {
     unsafe {
-        if gpu_id == 0 || root == 0 || inst_addrs.is_empty() {
+        if root == 0 || inst_addrs.is_empty() {
             return;
         }
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-            fn nv_rs_rmapi_node_unlock();
-        }
-        nv_rs_rmapi_node_lock();
-        let ptr = RMAPI_NODE_PTR;
-        if !ptr.is_null() {
-            (&mut *ptr)
-                .classes
-                .channels
-                .mark_secondary_roots_unconfirmed(gpu_id, inst_addrs, root);
-        }
-        nv_rs_rmapi_node_unlock();
+        with_rmapi_node_lock(|| {
+            let ptr = RMAPI_NODE_PTR;
+            if !ptr.is_null() {
+                (&mut *ptr)
+                    .classes
+                    .channels
+                    .mark_secondary_roots_unconfirmed(gpu_id, inst_addrs, root);
+            }
+        });
     }
 }
 
@@ -3025,23 +3239,19 @@ pub(crate) unsafe fn replace_uvm_channel_roots(
     new_vidmem_root: Option<u64>,
 ) {
     unsafe {
-        if gpu_id == 0 || inst_addrs.is_empty() {
+        if inst_addrs.is_empty() {
             return;
         }
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-            fn nv_rs_rmapi_node_unlock();
-        }
-        nv_rs_rmapi_node_lock();
-        let ptr = RMAPI_NODE_PTR;
-        if !ptr.is_null() {
-            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            (&mut *ptr)
-                .classes
-                .channels
-                .replace_external_channel_roots(engines, gpu_id, inst_addrs, new_vidmem_root);
-        }
-        nv_rs_rmapi_node_unlock();
+        with_rmapi_node_lock(|| {
+            let ptr = RMAPI_NODE_PTR;
+            if !ptr.is_null() {
+                let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+                (&mut *ptr)
+                    .classes
+                    .channels
+                    .replace_external_channel_roots(engines, gpu_id, inst_addrs, new_vidmem_root);
+            }
+        });
     }
 }
 
@@ -3056,23 +3266,19 @@ pub(crate) unsafe fn replace_uvm_channel_roots(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn retire_uvm_channel_instance(gpu_id: u32, inst_addr: u64) {
     unsafe {
-        if gpu_id == 0 || inst_addr == 0 {
+        if inst_addr == 0 {
             return;
         }
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-            fn nv_rs_rmapi_node_unlock();
-        }
-        nv_rs_rmapi_node_lock();
-        let ptr = RMAPI_NODE_PTR;
-        if !ptr.is_null() {
-            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            (&mut *ptr)
-                .classes
-                .channels
-                .retire_external_channel_instance(engines, gpu_id, inst_addr);
-        }
-        nv_rs_rmapi_node_unlock();
+        with_rmapi_node_lock(|| {
+            let ptr = RMAPI_NODE_PTR;
+            if !ptr.is_null() {
+                let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+                (&mut *ptr)
+                    .classes
+                    .channels
+                    .retire_external_channel_instance(engines, gpu_id, inst_addr);
+            }
+        });
     }
 }
 
@@ -3177,7 +3383,7 @@ pub(crate) unsafe fn uvm_hw_has_mapped_global_root(_gpu_id: u32, _pde3: u64) -> 
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn uvm_hw_forget_global_ctx_root(gpu_id: u32, pde3: u64) {
+pub(crate) unsafe fn uvm_hw_forget_global_ctx_root_locked(gpu_id: u32, pde3: u64) {
     unsafe {
         if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
             eng.forget_mapped_global_root(pde3);
@@ -3186,6 +3392,16 @@ pub(crate) unsafe fn uvm_hw_forget_global_ctx_root(gpu_id: u32, pde3: u64) {
 }
 
 #[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_forget_global_ctx_root_locked(_gpu_id: u32, _pde3: u64) {}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+pub(crate) unsafe fn uvm_hw_forget_global_ctx_root(gpu_id: u32, pde3: u64) {
+    unsafe { with_rmapi_node_lock(|| uvm_hw_forget_global_ctx_root_locked(gpu_id, pde3)) }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
 pub(crate) unsafe fn uvm_hw_forget_global_ctx_root(_gpu_id: u32, _pde3: u64) {}
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4487,7 +4703,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             None
         };
         #[cfg(not(nv_rs_edu_guest))]
-        let value = (&mut *node).execute_full(
+        let value = (&mut *node).execute_full_kernel(
             &mut KernelOs,
             &mut *ptr::addr_of_mut!(LIVE_ENGINES),
             &call,
@@ -4497,7 +4713,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             &mut pending,
         );
         #[cfg(nv_rs_edu_guest)]
-        let value = (&mut *node).execute_full(
+        let value = (&mut *node).execute_full_kernel(
             &mut KernelOs,
             &mut nv_rs_core::rmapi::channel::NoEngine,
             &call,
