@@ -2333,9 +2333,11 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
         }
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id != u32::MAX {
+            let mut gpu_uuid = crate::uvm_interface_ffi::gpu_uuid_for_id(gpu_id);
             nv_rs_rm_api_unlock();
             unsafe extern "C" {
                 fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
+                fn nv_rs_uvm_release_retained_backing_uuid(uuid: *const u8);
             }
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
             nv_rs_rmapi_node_lock();
@@ -2347,14 +2349,19 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+                    if gpu_uuid.is_none() && facts.uuid.iter().any(|&b| b != 0) {
+                        gpu_uuid = Some(facts.uuid);
+                    }
                     facts.video = None;
                 }
             }
             nv_rs_rmapi_node_unlock();
-            nv_rs_rm_api_lock();
             if quiesced {
-                crate::uvm_interface_ffi::release_retained_uvm_backing_for_gpu(gpu_id);
+                if let Some(uuid) = gpu_uuid {
+                    nv_rs_uvm_release_retained_backing_uuid(uuid.as_ptr());
+                }
             }
+            nv_rs_rm_api_lock();
         }
     }
 }
@@ -2618,7 +2625,36 @@ pub(crate) unsafe fn clear_gm107_quarantine(pci: *mut core::ffi::c_void) -> Resu
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn record_channel_unconfirmed_root(gpu_id: u32, inst_addrs: &[u64], root: u64) {
+pub(crate) unsafe fn reserve_channel_unconfirmed_root(
+    gpu_id: u32,
+    inst_addrs: &[u64],
+    root: u64,
+    inserted_out: &mut [u64],
+) -> Option<usize> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() || gpu_id == 0 || root == 0 || inst_addrs.is_empty() {
+            return Some(0);
+        }
+        (&mut *ptr)
+            .classes
+            .channels
+            .reserve_secondary_roots_for_instances(gpu_id, inst_addrs, root, inserted_out)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn reserve_channel_unconfirmed_root(
+    _gpu_id: u32,
+    _inst_addrs: &[u64],
+    _root: u64,
+    _inserted_out: &mut [u64],
+) -> Option<usize> {
+    Some(0)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn release_channel_unconfirmed_root(gpu_id: u32, inst_addrs: &[u64], root: u64) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() || gpu_id == 0 || root == 0 || inst_addrs.is_empty() {
@@ -2627,17 +2663,35 @@ pub(crate) unsafe fn record_channel_unconfirmed_root(gpu_id: u32, inst_addrs: &[
         (&mut *ptr)
             .classes
             .channels
-            .record_secondary_root_for_instances(gpu_id, inst_addrs, root);
+            .release_reserved_secondary_roots(gpu_id, inst_addrs, root);
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn record_channel_unconfirmed_root(
+pub(crate) unsafe fn release_channel_unconfirmed_root(
     _gpu_id: u32,
     _inst_addrs: &[u64],
     _root: u64,
 ) {
 }
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn retire_uvm_channel_instance(gpu_id: u32, inst_addr: u64) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() || gpu_id == 0 || inst_addr == 0 {
+            return;
+        }
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        (&mut *ptr)
+            .classes
+            .channels
+            .retire_external_channel_instance(engines, gpu_id, inst_addr);
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn retire_uvm_channel_instance(_gpu_id: u32, _inst_addr: u64) {}
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_set_page_directory(

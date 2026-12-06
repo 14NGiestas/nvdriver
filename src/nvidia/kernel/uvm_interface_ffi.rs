@@ -222,18 +222,11 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_tsg_gpu_uuid(tsg: u64, uuid_out: *mut 
     }
 }
 
-/// Releases any bridge-transferred host DMA backing retained in `nvidia_rs.ko` for `gpu_id`
-/// once `deactivate_runtime` has confirmed hardware quiescence. Caller holds `nv_rs_rm_api_lock`.
+/// Resolves the 16-byte GPU UUID registered for `gpu_id` in the UVM registry.
+/// Caller holds `nv_rs_rm_api_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn release_retained_uvm_backing_for_gpu(gpu_id: u32) {
-    unsafe {
-        unsafe extern "C" {
-            fn nv_rs_uvm_release_retained_backing_uuid(uuid: *const u8);
-        }
-        if let Some(uuid) = iface_mut().gpu_uuid_by_id(gpu_id) {
-            nv_rs_uvm_release_retained_backing_uuid(uuid.as_ptr());
-        }
-    }
+pub(crate) unsafe fn gpu_uuid_for_id(gpu_id: u32) -> Option<[u8; 16]> {
+    unsafe { iface_mut().gpu_uuid_by_id(gpu_id) }
 }
 
 #[unsafe(no_mangle)]
@@ -389,7 +382,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_create(
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) {
+pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) -> u32 {
     unsafe {
         static mut DEVICE_VAS_ROOTS: [VasCleanupRoots; 64] = [VasCleanupRoots {
             gpu_id: 0,
@@ -402,8 +395,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) {
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         while let Some(ch) = iface.next_channel_in_device(device) {
-            if destroy_channel_hw(iface, ch) != NvStatus::OK.0 {
-                return;
+            let st = destroy_channel_hw(iface, ch);
+            if st != NvStatus::OK.0 {
+                return st;
             }
         }
         while let Some((dev1, dev2)) = iface.take_p2p_object_for_device(device) {
@@ -415,6 +409,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) {
         });
         iface.device_destroy(device);
         cleanup_vas_roots(iface, &scratch[..n]);
+        NvStatus::OK.0
     }
 }
 
@@ -774,11 +769,26 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
             // mutating state. Preserve the engine-owned copy source across UNSET so fresh
             // VRAM roots still receive the engine's `PDE3[0]` mapping branch.
             if gpu_id != 0 && phys_address != 0 {
+                static mut UVM_RESERVED_ROOT_INSTS: [u64; 64] = [0; 64];
                 let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
                 let (n, complete) = iface.collect_vas_channel_insts(va_space, scratch);
                 if !complete {
                     return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
                 }
+                let reserved_scratch = &mut *ptr::addr_of_mut!(UVM_RESERVED_ROOT_INSTS);
+                let reserved_n = if vidmem_aperture && n > 0 {
+                    let Some(k) = crate::rmapi_node::reserve_channel_unconfirmed_root(
+                        gpu_id,
+                        &scratch[..n],
+                        phys_address,
+                        reserved_scratch,
+                    ) else {
+                        return nv_rs_core::rmapi::status::NO_MEMORY.0;
+                    };
+                    k
+                } else {
+                    0
+                };
                 let engine_owned_root = iface.vas_engine_owned_root(va_space);
                 let copy_src_vram = if prev_hw_vidmem && old_pde3 != 0 {
                     old_pde3
@@ -797,23 +807,41 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                     vidmem_aperture,
                     &scratch[..n],
                 ) {
-                    crate::rmapi_engine::SetPageDirOutcome::Ok => {}
-                    crate::rmapi_engine::SetPageDirOutcome::Unsupported => {
-                        return NV_ERR_NOT_SUPPORTED.0;
-                    }
-                    crate::rmapi_engine::SetPageDirOutcome::FailedRolledBack => {
-                        return nv_rs_core::rmapi::status::INVALID_STATE.0;
-                    }
-                    crate::rmapi_engine::SetPageDirOutcome::FailedUnconfirmed => {
-                        // Hardware restoration could not be confirmed: channels in `scratch[..n]`
-                        // may still reference the proposed VRAM root in hardware, so keep it pinned
-                        // as a secondary/displaced root until those channels retire and return 0x65.
-                        if vidmem_aperture && phys_address != 0 {
-                            crate::rmapi_node::record_channel_unconfirmed_root(
+                    crate::rmapi_node::SetPageDirOutcome::Ok => {
+                        if reserved_n > 0 {
+                            crate::rmapi_node::release_channel_unconfirmed_root(
                                 gpu_id,
-                                &scratch[..n],
+                                &reserved_scratch[..reserved_n],
                                 phys_address,
                             );
+                        }
+                    }
+                    crate::rmapi_node::SetPageDirOutcome::Unsupported => {
+                        if reserved_n > 0 {
+                            crate::rmapi_node::release_channel_unconfirmed_root(
+                                gpu_id,
+                                &reserved_scratch[..reserved_n],
+                                phys_address,
+                            );
+                        }
+                        return NV_ERR_NOT_SUPPORTED.0;
+                    }
+                    crate::rmapi_node::SetPageDirOutcome::FailedRolledBack => {
+                        if reserved_n > 0 {
+                            crate::rmapi_node::release_channel_unconfirmed_root(
+                                gpu_id,
+                                &reserved_scratch[..reserved_n],
+                                phys_address,
+                            );
+                        }
+                        return nv_rs_core::rmapi::status::INVALID_STATE.0;
+                    }
+                    crate::rmapi_node::SetPageDirOutcome::FailedUnconfirmed => {
+                        // Hardware restoration could not be confirmed: the pre-reserved secondary
+                        // root records for `scratch[..n]` stay pinned in `channel_secondary_roots`
+                        // until those channels retire, and `displaced_global_roots` has guaranteed
+                        // capacity reserved above.
+                        if vidmem_aperture && phys_address != 0 {
                             crate::rmapi_node::mark_displaced_global_root(
                                 gpu_id,
                                 phys_address,
@@ -1130,6 +1158,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
 #[inline(never)]
 unsafe fn destroy_channel_hw(iface: &mut UvmInterfaceRegistry, channel: u64) -> u32 {
     unsafe {
+        let hw_inst = iface.channel_hw_inst_phys(channel);
         if let Some((gpu_id, runlist, hw_tsg_id, hw_chid)) = iface.channel_hw_info(channel) {
             let st = crate::rmapi_node::uvm_hw_disable_preempt_ce_channel(
                 gpu_id,
@@ -1150,7 +1179,13 @@ unsafe fn destroy_channel_hw(iface: &mut UvmInterfaceRegistry, channel: u64) -> 
                 return st.0;
             }
         }
-        iface.channel_destroy(channel).0
+        let st = iface.channel_destroy(channel);
+        if st == NvStatus::OK {
+            if let Some((gpu_id, inst_phys)) = hw_inst {
+                crate::rmapi_node::retire_uvm_channel_instance(gpu_id, inst_phys);
+            }
+        }
+        st.0
     }
 }
 

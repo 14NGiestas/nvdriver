@@ -2110,6 +2110,17 @@ impl UvmInterfaceRegistry {
         })
     }
 
+    /// Returns `(hw_gpu_id, hw_inst_phys)` for a hardware-bound UVM CE channel handle.
+    pub fn channel_hw_inst_phys(&self, channel: u64) -> Option<(u32, u64)> {
+        self.channels.iter().flatten().find_map(|c| {
+            if c.handle == channel && c.hw_gpu_id != 0 && c.hw_inst_phys != 0 {
+                Some((c.hw_gpu_id, c.hw_inst_phys))
+            } else {
+                None
+            }
+        })
+    }
+
     /// Returns the next channel handle belonging to `tsg` (for FFI hardware unbind before destroy).
     pub fn next_channel_in_tsg(&self, tsg: u64) -> Option<u64> {
         self.channels

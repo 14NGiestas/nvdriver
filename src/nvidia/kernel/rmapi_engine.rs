@@ -1989,8 +1989,7 @@ impl LiveEngine {
             let bus_ok = if self.arch_mode.is_maxwell() {
                 self.flush_pascal_bar1().is_ok()
             } else {
-                self.flush_bus();
-                true
+                self.flush_bus_checked()
             };
             let old_tlb_ok = !(old_pde3 != 0 && old_vidmem) || self.flush_tlb(old_pde3);
             let new_tlb_ok = !vidmem || self.flush_tlb(new_pde3);
@@ -2006,34 +2005,36 @@ impl LiveEngine {
                     continue;
                 }
                 let [w0, w1, w2, w3] = saved_insts[idx];
-                if !self.pramin_write32_checked(inst + 0x200, w0)
-                    || !self.pramin_write32_checked(inst + 0x204, w1)
-                    || !self.pramin_write32_checked(inst + 0x2a0, w2)
-                    || !self.pramin_write32_checked(inst + 0x2a4, w3)
-                {
+                let restored = [
+                    self.pramin_write32_checked(inst + 0x200, w0),
+                    self.pramin_write32_checked(inst + 0x204, w1),
+                    self.pramin_write32_checked(inst + 0x2a0, w2),
+                    self.pramin_write32_checked(inst + 0x2a4, w3),
+                ];
+                if restored.contains(&false) {
                     rollback_ok = false;
                 }
             }
             if wrote_new_pde3_0 {
                 if let Some((_, _, prev_lo, prev_hi)) = copy_words {
-                    if !self.pramin_write32_checked(new_pde3, prev_lo)
-                        || !self.pramin_write32_checked(new_pde3 + 4, prev_hi)
-                    {
+                    let lo_ok = self.pramin_write32_checked(new_pde3, prev_lo);
+                    let hi_ok = self.pramin_write32_checked(new_pde3 + 4, prev_hi);
+                    if !(lo_ok && hi_ok) {
                         rollback_ok = false;
                     }
                 }
             }
-            if self.arch_mode.is_maxwell() {
-                if self.flush_pascal_bar1().is_err() {
-                    rollback_ok = false;
-                }
+            let bus_ok = if self.arch_mode.is_maxwell() {
+                self.flush_pascal_bar1().is_ok()
             } else {
-                self.flush_bus();
-            }
-            if old_pde3 != 0 && old_vidmem && !self.flush_tlb(old_pde3) {
+                self.flush_bus_checked()
+            };
+            if !bus_ok {
                 rollback_ok = false;
             }
-            if vidmem && !self.flush_tlb(new_pde3) {
+            let old_tlb_ok = !(old_pde3 != 0 && old_vidmem) || self.flush_tlb(old_pde3);
+            let new_tlb_ok = !vidmem || self.flush_tlb(new_pde3);
+            if !(old_tlb_ok && new_tlb_ok) {
                 rollback_ok = false;
             }
             return if rollback_ok {
@@ -2691,13 +2692,25 @@ impl LiveEngine {
     }
 
     fn flush_bus(&self) {
-        self.wr32(BUS_FLUSH_REG, 1);
+        let _ = self.flush_bus_checked();
+    }
+
+    fn flush_bus_checked(&self) -> bool {
+        if self.write_pascal_register(BUS_FLUSH_REG, 1).is_err() {
+            return false;
+        }
         for _ in 0..10_000 {
-            let v = self.rd32(BUS_FLUSH_REG);
-            if v == u32::MAX || v & 1 == 0 {
-                break;
+            let Some(v) = self.read_pci_checked(BUS_FLUSH_REG) else {
+                return false;
+            };
+            if v == u32::MAX {
+                return false;
+            }
+            if v & 1 == 0 {
+                return true;
             }
         }
+        false
     }
 
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB
@@ -3957,23 +3970,31 @@ impl LiveEngine {
                         cache_level: 0,
                     });
                 for op in ops {
-                    if let MmioOp::Poll32 { mask, expect, .. } = op {
-                        let v = self.exec_legacy_mmio(op);
-                        if v == u32::MAX || (v & mask) != expect {
-                            return false;
+                    match op {
+                        MmioOp::Write32 { reg, val } => {
+                            if self.write_pascal_register(u64::from(reg), val).is_err() {
+                                return false;
+                            }
                         }
-                    } else {
-                        self.exec_legacy_mmio(op);
+                        MmioOp::Poll32 { reg, mask, expect } => {
+                            if !self.poll_legacy_mmio_checked(reg, mask, expect) {
+                                return false;
+                            }
+                        }
+                        _ => {
+                            self.exec_legacy_mmio(op);
+                        }
                     }
                 }
-                self.flush_bus();
-                return true;
+                return self.flush_bus_checked();
             }
             EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => {}
         }
         let mut ready = false;
         for _ in 0..10_000 {
-            let v = self.rd32(0x10_0c80);
+            let Some(v) = self.read_pci_checked(0x10_0c80) else {
+                return false;
+            };
             if v == u32::MAX {
                 return false;
             }
@@ -3987,12 +4008,17 @@ impl LiveEngine {
         }
         let lo = (((pdb_phys >> 12) as u32) << 4) | 0x2;
         let hi = ((pdb_phys >> 40) & 0xf_ffff) as u32;
-        self.wr32(0x10_0cb8, lo);
-        self.wr32(0x10_0cec, hi);
-        self.wr32(0x10_0cbc, 0x8000_00c3);
+        if self.write_pascal_register(0x10_0cb8, lo).is_err()
+            || self.write_pascal_register(0x10_0cec, hi).is_err()
+            || self.write_pascal_register(0x10_0cbc, 0x8000_00c3).is_err()
+        {
+            return false;
+        }
         let mut acked = false;
         for _ in 0..10_000 {
-            let v = self.rd32(0x10_0c80);
+            let Some(v) = self.read_pci_checked(0x10_0c80) else {
+                return false;
+            };
             if v == u32::MAX {
                 return false;
             }
@@ -4005,9 +4031,7 @@ impl LiveEngine {
             return false;
         }
         // GV100 requires 2 post-invalidate membars to flush HSHUB (`uvm_volta.c:73-76`, bug 1975028).
-        self.flush_bus();
-        self.flush_bus();
-        true
+        self.flush_bus_checked() && self.flush_bus_checked()
     }
 
     /// Executes one `legacy_hal::MmioOp` against this GPU's BAR0 space.

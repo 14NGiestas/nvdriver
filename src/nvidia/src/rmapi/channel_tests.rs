@@ -5693,6 +5693,104 @@ fn gv11b_sysmem_userd_orphan_retained_while_retire_pending_and_released_on_recov
     assert_eq!(world.os.freed.iter().filter(|&&t| t == 1).count(), 1);
 }
 
+#[test]
+fn channel_alloc_tracks_same_address_vram_sibling_when_primary_is_sysmem() {
+    let mut world = World::new();
+    let client = world.client;
+    const SPACE_VRAM: u32 = 0x5c00_0091;
+    const SHARE_VRAM: u32 = 0x5c00_0092;
+    const SHARED_ADDR: u64 = 0x00dd_0000;
+
+    let space_params = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    assert_eq!(
+        world
+            .alloc_in(
+                client,
+                DEVICE,
+                SPACE_VRAM,
+                vaspace::CLASS_VASPACE,
+                &space_params
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world.node.classes.set_page_directory(
+            client,
+            SPACE,
+            Some(channel::PageDir {
+                address: SHARED_ADDR,
+                entries: 512,
+                sysmem: true,
+            })
+        ),
+        status::OK
+    );
+    assert_eq!(
+        world.node.classes.set_page_directory(
+            client,
+            SPACE_VRAM,
+            Some(channel::PageDir {
+                address: SHARED_ADDR,
+                entries: 512,
+                sysmem: false,
+            })
+        ),
+        status::OK
+    );
+
+    assert_eq!(
+        world
+            .alloc(DEVICE, TSG, channel::CLASS_GROUP, &group_params(0, 0, 1))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(TSG, SHARE, channel::CLASS_SHARE, &share_params(SPACE, 1, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                TSG,
+                SHARE_VRAM,
+                channel::CLASS_SHARE,
+                &share_params(SPACE_VRAM, 1, 1)
+            )
+            .0,
+        0
+    );
+
+    let p0 = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0000_0000,
+        flags: 0,
+        share: SHARE,
+        space: 0,
+        userd: USERD,
+        userd_offset: 0,
+    }
+    .bytes();
+    assert_eq!(world.alloc(TSG, CH0, channel::CLASS_CHANNEL, &p0).0, 0);
+
+    // Primary directory is sysmem at SHARED_ADDR, so has_channel_using_root(GPU, SHARED_ADDR)
+    // is true ONLY if channel_alloc recorded the VRAM sibling VEID root in channel_secondary_roots.
+    assert!(world
+        .node
+        .classes
+        .channels
+        .has_channel_using_root(GPU, SHARED_ADDR));
+
+    assert_eq!(world.free(CH0), 0);
+    assert!(!world
+        .node
+        .classes
+        .channels
+        .has_channel_using_root(GPU, SHARED_ADDR));
+}
+
 /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record
 /// exists this only checks that the path is given.
 #[test]
