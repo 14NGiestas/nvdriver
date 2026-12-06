@@ -2398,14 +2398,25 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) use crate::rmapi_engine::UvmMapOutcome;
+pub(crate) use crate::rmapi_engine::{SetPageDirOutcome, UvmMapOutcome};
 
 #[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UvmMapOutcome {
     Ok,
     FailedRolledBack,
     FailedUnconfirmedRollback,
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SetPageDirOutcome {
+    Ok,
+    Unsupported,
+    FailedRolledBack,
+    FailedUnconfirmed,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2607,26 +2618,50 @@ pub(crate) unsafe fn clear_gm107_quarantine(pci: *mut core::ffi::c_void) -> Resu
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn record_channel_unconfirmed_root(gpu_id: u32, inst_addrs: &[u64], root: u64) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() || gpu_id == 0 || root == 0 || inst_addrs.is_empty() {
+            return;
+        }
+        (&mut *ptr)
+            .classes
+            .channels
+            .record_secondary_root_for_instances(gpu_id, inst_addrs, root);
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn record_channel_unconfirmed_root(
+    _gpu_id: u32,
+    _inst_addrs: &[u64],
+    _root: u64,
+) {
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_set_page_directory(
     gpu_id: u32,
     old_pde3: u64,
     old_vidmem: bool,
     copy_src_vram_pde3: u64,
+    require_v2_branch: bool,
     new_pde3: u64,
     vidmem: bool,
     channel_insts: &[u64],
-) -> bool {
+) -> SetPageDirOutcome {
     unsafe {
         match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
             Some(eng) => eng.uvm_set_page_directory(
                 old_pde3,
                 old_vidmem,
                 copy_src_vram_pde3,
+                require_v2_branch,
                 new_pde3,
                 vidmem,
                 channel_insts,
             ),
-            None => true,
+            None => SetPageDirOutcome::Ok,
         }
     }
 }
@@ -2637,11 +2672,12 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
     _old_pde3: u64,
     _old_vidmem: bool,
     _copy_src_vram_pde3: u64,
+    _require_v2_branch: bool,
     _new_pde3: u64,
     _vidmem: bool,
     _channel_insts: &[u64],
-) -> bool {
-    true
+) -> SetPageDirOutcome {
+    SetPageDirOutcome::Ok
 }
 
 #[cfg(not(nv_rs_edu_guest))]

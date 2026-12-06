@@ -1802,6 +1802,33 @@ impl UvmInterfaceRegistry {
             .map_or(0, |s| s.last_vram_pde3)
     }
 
+    /// Returns the engine-owned initial VRAM `PDE3` root created for `va_space` (`0` for
+    /// external/non-HW VA spaces), preserved across `UNSET` so a subsequent `SET` to a fresh
+    /// VRAM root can still copy the engine's `PDE3[0]` mapping branch.
+    pub fn vas_engine_owned_root(&self, va_space: u64) -> u64 {
+        self.address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == va_space)
+            .map_or(0, |s| s.engine_owned_root)
+    }
+
+    /// Returns the authoritative 16-byte GPU UUID for a live UVM VA space handle.
+    pub fn vas_gpu_uuid(&self, va_space: u64) -> Option<[u8; 16]> {
+        let vas = self
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == va_space)?;
+        self.device_uuid(vas.device_handle)
+    }
+
+    /// Returns the authoritative 16-byte GPU UUID for a live UVM TSG handle.
+    pub fn tsg_gpu_uuid(&self, tsg: u64) -> Option<[u8; 16]> {
+        let t = self.tsgs.iter().flatten().find(|t| t.handle == tsg)?;
+        self.vas_gpu_uuid(t.va_space_handle)
+    }
+
     /// Clears `last_vram_pde3` when `unset_page_directory` detaches the VA space.
     pub fn clear_vas_last_vram_pde3(&mut self, va_space: u64) {
         for slot in self.address_spaces.iter_mut().flatten() {
@@ -3455,5 +3482,44 @@ mod tests {
         let mut exact = [0u64; 3];
         assert_eq!(reg.collect_vas_channel_insts(vas, &mut exact), (3, true));
         assert_eq!(exact, insts);
+    }
+
+    #[test]
+    fn vas_engine_owned_root_and_authoritative_gpu_uuid_survive_unset_and_clear_on_cascade() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x99u8; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+        desc.gpu_id = 11;
+        reg.add_probed_gpu(desc).unwrap();
+        let (s, _) = reg.session_create().unwrap();
+        let d = reg.device_create(s, &uuid).unwrap();
+        let (vas, _) = reg
+            .address_space_create(d, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        let tsg = reg
+            .tsg_allocate(
+                vas,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(reg.vas_gpu_uuid(vas), Some(uuid));
+        assert_eq!(reg.tsg_gpu_uuid(tsg), Some(uuid));
+
+        // Simulate engine-owned PDB + committed root R1, then UNSET clears last_vram_pde3
+        // while preserving engine_owned_root so a subsequent SET can still copy PDE0.
+        reg.set_vas_hw_pdb(vas, 0xaa_0000, 0xbb_0000);
+        assert!(reg.set_page_directory(vas, 0xcc_0000, 512, true, 0).is_ok());
+        reg.clear_vas_last_vram_pde3(vas);
+        assert_eq!(reg.vas_last_vram_pde3(vas), 0);
+        assert_eq!(reg.vas_engine_owned_root(vas), 0xaa_0000);
+
+        // Cascaded session teardown removes VA space and TSG UUIDs cleanly.
+        assert_eq!(reg.session_destroy(s), NvStatus::OK);
+        assert_eq!(reg.vas_gpu_uuid(vas), None);
+        assert_eq!(reg.tsg_gpu_uuid(tsg), None);
     }
 }

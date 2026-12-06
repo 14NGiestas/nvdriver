@@ -1976,7 +1976,10 @@ impl<A: RmAlloc> Table<A> {
                 let Some(sec_dir) = sec_space.directory else {
                     continue;
                 };
-                if sec_dir.sysmem || sec_dir.address == 0 || sec_dir.address == directory.address {
+                if sec_dir.sysmem
+                    || sec_dir.address == 0
+                    || (!directory.sysmem && sec_dir.address == directory.address)
+                {
                     continue;
                 }
                 let already = self.channel_secondary_roots.iter().flatten().any(|r| {
@@ -4488,6 +4491,32 @@ impl<A: RmAlloc> Table<A> {
                 .any(|r| r.gpu == gpu && r.root == root))
     }
 
+    /// Records an unconfirmed proposed VRAM root on every live channel in `inst_addrs` when
+    /// a failed page-directory switch could not verify hardware restoration, keeping the
+    /// proposed root pinned in `channel_secondary_roots` until those channels retire.
+    pub fn record_secondary_root_for_instances(&mut self, gpu: u32, inst_addrs: &[u64], root: u64) {
+        if gpu == 0 || root == 0 || inst_addrs.is_empty() {
+            return;
+        }
+        for &inst in inst_addrs {
+            if inst == 0 {
+                continue;
+            }
+            let already = self
+                .channel_secondary_roots
+                .iter()
+                .flatten()
+                .any(|r| r.gpu == gpu && r.instance_addr == inst && r.root == root);
+            if !already {
+                let _ = self.channel_secondary_roots.insert(ChannelSecondaryRoot {
+                    gpu,
+                    instance_addr: inst,
+                    root,
+                });
+            }
+        }
+    }
+
     /// Updates `installed_directory` ONLY for channels on `gpu` whose hardware instance block
     /// addresses appear in `inst_addrs` (after `uvm_hw_set_page_directory` rewrote them).
     pub fn update_installed_directory_for_instances(
@@ -6527,5 +6556,25 @@ mod unit_tests {
             &[(5, 0xbb_0000), (5, 0xaa_0000)]
         );
         assert_eq!(&eng.destroyed[..eng.destroyed_len], &[(5, 0xaa_0000)]);
+
+        // A sysmem primary root at 0xdd_0000 must NOT suppress tracking an unconfirmed
+        // VRAM secondary root at the same numerical address 0xdd_0000.
+        let ch3 = 0x13u32;
+        let mut c3 = mk_ch(ch3, 3, 0x3000, 0xdd_0000);
+        c3.installed_directory = Some(PageDir {
+            address: 0xdd_0000,
+            entries: 512,
+            sysmem: true,
+        });
+        table.channels.insert(c3);
+        table.record_secondary_root_for_instances(5, &[0x3000], 0xdd_0000);
+        assert!(table.has_channel_using_root(5, 0xdd_0000));
+        table.mark_displaced_global_root(5, 0xdd_0000, false);
+        table.channel_free(&mut eng, client, ch3);
+        assert!(!table.has_channel_using_root(5, 0xdd_0000));
+        assert_eq!(
+            &eng.forgotten[..eng.forgotten_len],
+            &[(5, 0xbb_0000), (5, 0xaa_0000), (5, 0xdd_0000)]
+        );
     }
 }

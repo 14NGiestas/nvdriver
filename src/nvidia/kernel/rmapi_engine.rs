@@ -451,6 +451,14 @@ pub(crate) enum UvmMapOutcome {
     FailedUnconfirmedRollback,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SetPageDirOutcome {
+    Ok,
+    Unsupported,
+    FailedRolledBack,
+    FailedUnconfirmed,
+}
+
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
     pub active: bool,
@@ -1882,30 +1890,35 @@ impl LiveEngine {
     /// Migrates a UVM VA space's top-level PDE3 to UVM's externally allocated page directory
     /// (`nvUvmInterfaceSetPageDirectory`): copies RM's `copy_src_vram_pde3[0]` (`0..128 TB`)
     /// into `new_pde3[0]` when targeting a VRAM root, updates the PDB + subcontext 0 in every
-    /// channel instance block using checked PRAMIN I/O, and verifies MMU TLB invalidation.
+    /// bound channel instance block using checked PRAMIN I/O, and verifies MMU TLB invalidation.
     /// Pre-saves `new_pde3[0]` and every channel instance's prior 4 words before writing, and
-    /// restores all mutated words if any PRAMIN write or TLB flush fails.
+    /// verifies restoration on failure so callers distinguish clean rollback (`FailedRolledBack`)
+    /// from unconfirmed hardware state (`FailedUnconfirmed`).
     #[inline(never)]
-    pub fn uvm_set_page_directory(
+    pub(crate) fn uvm_set_page_directory(
         &mut self,
         old_pde3: u64,
         old_vidmem: bool,
         copy_src_vram_pde3: u64,
+        require_v2_branch: bool,
         new_pde3: u64,
         vidmem: bool,
         channel_insts: &[u64],
-    ) -> bool {
+    ) -> SetPageDirOutcome {
         // Serialized under `nv_rs_rm_api_lock`; keeps per-instance rollback words off the kernel stack.
         static mut SAVED_INST_WORDS: [[u32; 4]; 256] = [[0; 4]; 256];
 
         if !self.active || self.pci.is_null() || new_pde3 == 0 {
-            return true;
+            return SetPageDirOutcome::Ok;
         }
         if self.arch_mode.is_maxwell() && (!vidmem || (old_pde3 != 0 && !old_vidmem)) {
-            return false;
+            return SetPageDirOutcome::Unsupported;
+        }
+        if !self.arch_mode.is_maxwell() && require_v2_branch && vidmem && copy_src_vram_pde3 == 0 {
+            return SetPageDirOutcome::FailedRolledBack;
         }
         if channel_insts.len() > 256 {
-            return false;
+            return SetPageDirOutcome::FailedRolledBack;
         }
         let copy_pde3_0 = copy_src_vram_pde3 != 0 && vidmem && copy_src_vram_pde3 != new_pde3;
         let copy_words = if copy_pde3_0 {
@@ -1915,7 +1928,7 @@ impl LiveEngine {
                 self.pramin_read32_checked(new_pde3),
                 self.pramin_read32_checked(new_pde3 + 4),
             ) else {
-                return false;
+                return SetPageDirOutcome::FailedRolledBack;
             };
             Some((src_lo, src_hi, prev_lo, prev_hi))
         } else {
@@ -1932,7 +1945,7 @@ impl LiveEngine {
                 self.pramin_read32_checked(inst + 0x2a0),
                 self.pramin_read32_checked(inst + 0x2a4),
             ) else {
-                return false;
+                return SetPageDirOutcome::FailedRolledBack;
             };
             saved_insts[idx] = [w0, w1, w2, w3];
         }
@@ -1987,32 +2000,49 @@ impl LiveEngine {
         }
 
         if failed {
+            let mut rollback_ok = true;
             for (idx, &inst) in channel_insts[..written_insts].iter().enumerate() {
                 if inst == 0 {
                     continue;
                 }
                 let [w0, w1, w2, w3] = saved_insts[idx];
-                let _ = self.pramin_write32_checked(inst + 0x200, w0);
-                let _ = self.pramin_write32_checked(inst + 0x204, w1);
-                let _ = self.pramin_write32_checked(inst + 0x2a0, w2);
-                let _ = self.pramin_write32_checked(inst + 0x2a4, w3);
+                if !self.pramin_write32_checked(inst + 0x200, w0)
+                    || !self.pramin_write32_checked(inst + 0x204, w1)
+                    || !self.pramin_write32_checked(inst + 0x2a0, w2)
+                    || !self.pramin_write32_checked(inst + 0x2a4, w3)
+                {
+                    rollback_ok = false;
+                }
             }
             if wrote_new_pde3_0 {
                 if let Some((_, _, prev_lo, prev_hi)) = copy_words {
-                    let _ = self.pramin_write32_checked(new_pde3, prev_lo);
-                    let _ = self.pramin_write32_checked(new_pde3 + 4, prev_hi);
+                    if !self.pramin_write32_checked(new_pde3, prev_lo)
+                        || !self.pramin_write32_checked(new_pde3 + 4, prev_hi)
+                    {
+                        rollback_ok = false;
+                    }
                 }
             }
-            self.flush_bus();
-            if old_pde3 != 0 && old_vidmem {
-                let _ = self.flush_tlb(old_pde3);
+            if self.arch_mode.is_maxwell() {
+                if self.flush_pascal_bar1().is_err() {
+                    rollback_ok = false;
+                }
+            } else {
+                self.flush_bus();
             }
-            if vidmem {
-                let _ = self.flush_tlb(new_pde3);
+            if old_pde3 != 0 && old_vidmem && !self.flush_tlb(old_pde3) {
+                rollback_ok = false;
             }
-            return false;
+            if vidmem && !self.flush_tlb(new_pde3) {
+                rollback_ok = false;
+            }
+            return if rollback_ok {
+                SetPageDirOutcome::FailedRolledBack
+            } else {
+                SetPageDirOutcome::FailedUnconfirmed
+            };
         }
-        true
+        SetPageDirOutcome::Ok
     }
 
     #[inline(never)]
@@ -3596,7 +3626,9 @@ impl LiveEngine {
                 }
                 let mut tsg_drained = false;
                 for _ in 0..50_000 {
-                    let v = self.rd32(TSG_PREEMPT_REG);
+                    let Some(v) = self.read_pci_checked(TSG_PREEMPT_REG) else {
+                        break;
+                    };
                     if v == u32::MAX {
                         break;
                     }
@@ -3614,8 +3646,10 @@ impl LiveEngine {
             //    disable scheduling (`0x2630`), submit empty runlists (`entries = 0`),
             //    runlist preempt (`0x2638 = mask`, poll `0x2638 & mask == 0`), re-enable `0x2630`.
             if self.used_runlists != 0 {
-                let sched = self.rd32(SCHED_DISABLE_REG);
-                if sched != u32::MAX {
+                if let Some(sched) = self
+                    .read_pci_checked(SCHED_DISABLE_REG)
+                    .filter(|&v| v != u32::MAX)
+                {
                     if self
                         .write_pascal_register(SCHED_DISABLE_REG, sched | self.used_runlists)
                         .is_err()
@@ -3647,7 +3681,9 @@ impl LiveEngine {
                     }
                     let mut rl_drained = false;
                     for _ in 0..50_000 {
-                        let v = self.rd32(RUNLIST_PREEMPT_REG);
+                        let Some(v) = self.read_pci_checked(RUNLIST_PREEMPT_REG) else {
+                            break;
+                        };
                         if v == u32::MAX {
                             break;
                         }
@@ -3685,8 +3721,10 @@ impl LiveEngine {
                             quiesced = false;
                         }
                     }
-                    let sched = self.rd32(SCHED_DISABLE_REG);
-                    if sched != u32::MAX {
+                    if let Some(sched) = self
+                        .read_pci_checked(SCHED_DISABLE_REG)
+                        .filter(|&v| v != u32::MAX)
+                    {
                         let _ = self
                             .write_pascal_register(SCHED_DISABLE_REG, sched & !self.used_runlists);
                     }

@@ -20,6 +20,8 @@ extern void nv_rs_uvm_iface_deregister_uvm_ops(void);
 extern u32 nv_rs_uvm_iface_register_gpu(const u8 *uuid, void *out_info);
 extern void nv_rs_uvm_iface_unregister_gpu(const u8 *uuid);
 extern bool nv_rs_uvm_bridge_gpu_is_quiesced(const u8 *uuid);
+extern bool nv_rs_uvm_bridge_vas_gpu_uuid(u64 va_space, u8 *uuid_out);
+extern bool nv_rs_uvm_bridge_tsg_gpu_uuid(u64 tsg, u8 *uuid_out);
 extern u32 nv_rs_uvm_iface_session_create(u64 *session_out, void *platform_out);
 extern u32 nv_rs_uvm_iface_session_destroy(u64 session);
 extern u32 nv_rs_uvm_iface_device_create(u64 session, const u8 *uuid, u64 *device_out);
@@ -103,6 +105,8 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_deregister_uvm_ops);
 EXPORT_SYMBOL(nv_rs_uvm_iface_register_gpu);
 EXPORT_SYMBOL(nv_rs_uvm_iface_unregister_gpu);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_gpu_is_quiesced);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_vas_gpu_uuid);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_tsg_gpu_uuid);
 EXPORT_SYMBOL(nv_rs_uvm_iface_session_create);
 EXPORT_SYMBOL(nv_rs_uvm_iface_session_destroy);
 EXPORT_SYMBOL(nv_rs_uvm_iface_device_create);
@@ -179,9 +183,10 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_alloc);
 EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_free);
 EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_dump);
 
-/* Quarantine handoff owner that survives nvidia_rs_uvm_bridge.ko unload: unresolved
- * host DMA allocations are transferred here on bridge exit and released only once
- * nvidia_rs.ko confirms hardware quiescence for the owning GPU UUID. */
+/* Quarantine handoff owner that survives nvidia_rs_uvm_bridge.ko unload: records are
+ * pre-allocated via nv_rs_uvm_retain_alloc() BEFORE host backing becomes GPU-visible,
+ * so nv_rs_uvm_retain_commit() performs zero allocation during unload and can never lose
+ * ownership under memory pressure. */
 struct nv_rs_retained_uvm_backing {
 	struct list_head node;
 	u8 uuid[16];
@@ -193,6 +198,20 @@ struct nv_rs_retained_uvm_backing {
 
 static DEFINE_MUTEX(nv_rs_retained_uvm_lock);
 static LIST_HEAD(nv_rs_retained_uvm_list);
+
+void *nv_rs_uvm_retain_alloc(void);
+void *nv_rs_uvm_retain_alloc(void)
+{
+	return kzalloc(sizeof(struct nv_rs_retained_uvm_backing), GFP_KERNEL);
+}
+EXPORT_SYMBOL(nv_rs_uvm_retain_alloc);
+
+void nv_rs_uvm_retain_free(void *handle);
+void nv_rs_uvm_retain_free(void *handle)
+{
+	kfree(handle);
+}
+EXPORT_SYMBOL(nv_rs_uvm_retain_free);
 
 void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
 void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid)
@@ -220,28 +239,33 @@ void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid)
 	}
 }
 
-void nv_rs_uvm_retain_host_backing(const u8 *uuid, void *cpu_ptr, size_t alloc_size,
-				   bool pages_exact);
-void nv_rs_uvm_retain_host_backing(const u8 *uuid, void *cpu_ptr, size_t alloc_size,
-				   bool pages_exact)
+void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t alloc_size,
+			     bool pages_exact);
+void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t alloc_size,
+			     bool pages_exact)
 {
-	struct nv_rs_retained_uvm_backing *entry;
+	struct nv_rs_retained_uvm_backing *entry = handle;
 
-	if (!cpu_ptr)
+	if (!cpu_ptr) {
+		kfree(entry);
 		return;
+	}
 	if (uuid && nv_rs_uvm_bridge_gpu_is_quiesced(uuid)) {
 		if (pages_exact)
 			free_pages_exact(cpu_ptr, alloc_size);
 		else
 			kvfree(cpu_ptr);
+		kfree(entry);
 		return;
 	}
-	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
 	if (!entry)
 		return;
 	if (uuid) {
 		memcpy(entry->uuid, uuid, sizeof(entry->uuid));
 		entry->has_uuid = true;
+	} else {
+		memset(entry->uuid, 0, sizeof(entry->uuid));
+		entry->has_uuid = false;
 	}
 	entry->cpu_ptr = cpu_ptr;
 	entry->alloc_size = alloc_size;
@@ -252,6 +276,6 @@ void nv_rs_uvm_retain_host_backing(const u8 *uuid, void *cpu_ptr, size_t alloc_s
 	if (uuid && nv_rs_uvm_bridge_gpu_is_quiesced(uuid))
 		nv_rs_uvm_release_retained_backing_uuid(uuid);
 }
-EXPORT_SYMBOL(nv_rs_uvm_retain_host_backing);
+EXPORT_SYMBOL(nv_rs_uvm_retain_commit);
 EXPORT_SYMBOL(nv_rs_uvm_iface_register_uvm_events);
 EXPORT_SYMBOL(nv_rs_uvm_iface_deregister_uvm_events);

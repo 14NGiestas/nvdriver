@@ -170,11 +170,55 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_is_quiesced(uuid: *const [u8; 16])
         if uuid.is_null() {
             return false;
         }
-        let _guard = LockGuard::acquire();
-        let Some(gpu_id) = iface_mut().gpu_id_by_uuid(&*uuid) else {
-            return false;
+        let gpu_id = {
+            let _guard = LockGuard::acquire();
+            iface_mut().gpu_id_by_uuid(&*uuid)
         };
-        crate::rmapi_node::is_gpu_confirmed_quiesced(gpu_id)
+        match gpu_id {
+            Some(gid) if gid != 0 => crate::rmapi_node::is_gpu_confirmed_quiesced(gid),
+            _ => false,
+        }
+    }
+}
+
+/// Resolves the authoritative 16-byte GPU UUID owning `va_space` in the Rust UVM registry.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_vas_gpu_uuid(
+    va_space: u64,
+    uuid_out: *mut [u8; 16],
+) -> bool {
+    unsafe {
+        if uuid_out.is_null() {
+            return false;
+        }
+        let _guard = LockGuard::acquire();
+        match iface_mut().vas_gpu_uuid(va_space) {
+            Some(uuid) => {
+                *uuid_out = uuid;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Resolves the authoritative 16-byte GPU UUID owning `tsg` in the Rust UVM registry.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_tsg_gpu_uuid(tsg: u64, uuid_out: *mut [u8; 16]) -> bool {
+    unsafe {
+        if uuid_out.is_null() {
+            return false;
+        }
+        let _guard = LockGuard::acquire();
+        match iface_mut().tsg_gpu_uuid(tsg) {
+            Some(uuid) => {
+                *uuid_out = uuid;
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -724,37 +768,60 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
             if rm_st != NvStatus::OK {
                 return rm_st.0;
             }
-        } else if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
+        } else if let Some((gpu_id, _bar0, old_pde3, pde0)) = prev_hw {
             // Run hardware migration BEFORE committing the registry so unsupported internal
             // transitions (e.g., sysmem roots on Maxwell) or PRAMIN/TLB errors fail without
-            // mutating state.
+            // mutating state. Preserve the engine-owned copy source across UNSET so fresh
+            // VRAM roots still receive the engine's `PDE3[0]` mapping branch.
             if gpu_id != 0 && phys_address != 0 {
                 let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
                 let (n, complete) = iface.collect_vas_channel_insts(va_space, scratch);
                 if !complete {
                     return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
                 }
+                let engine_owned_root = iface.vas_engine_owned_root(va_space);
                 let copy_src_vram = if prev_hw_vidmem && old_pde3 != 0 {
                     old_pde3
-                } else {
+                } else if prev_last_vram != 0 {
                     prev_last_vram
+                } else {
+                    engine_owned_root
                 };
-                if !crate::rmapi_node::uvm_hw_set_page_directory(
+                match crate::rmapi_node::uvm_hw_set_page_directory(
                     gpu_id,
                     old_pde3,
                     prev_hw_vidmem,
                     copy_src_vram,
+                    pde0 != 0,
                     phys_address,
                     vidmem_aperture,
                     &scratch[..n],
                 ) {
-                    return if (!vidmem_aperture || (old_pde3 != 0 && !prev_hw_vidmem))
-                        && crate::rmapi_node::gpu_is_maxwell(gpu_id)
-                    {
-                        NV_ERR_NOT_SUPPORTED.0
-                    } else {
-                        nv_rs_core::rmapi::status::INVALID_STATE.0
-                    };
+                    crate::rmapi_engine::SetPageDirOutcome::Ok => {}
+                    crate::rmapi_engine::SetPageDirOutcome::Unsupported => {
+                        return NV_ERR_NOT_SUPPORTED.0;
+                    }
+                    crate::rmapi_engine::SetPageDirOutcome::FailedRolledBack => {
+                        return nv_rs_core::rmapi::status::INVALID_STATE.0;
+                    }
+                    crate::rmapi_engine::SetPageDirOutcome::FailedUnconfirmed => {
+                        // Hardware restoration could not be confirmed: channels in `scratch[..n]`
+                        // may still reference the proposed VRAM root in hardware, so keep it pinned
+                        // as a secondary/displaced root until those channels retire and return 0x65.
+                        if vidmem_aperture && phys_address != 0 {
+                            crate::rmapi_node::record_channel_unconfirmed_root(
+                                gpu_id,
+                                &scratch[..n],
+                                phys_address,
+                            );
+                            crate::rmapi_node::mark_displaced_global_root(
+                                gpu_id,
+                                phys_address,
+                                false,
+                            );
+                        }
+                        return 0x65;
+                    }
                 }
                 migrated_insts = n;
             }
@@ -1552,7 +1619,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
                         } else {
                             return nv_rs_core::rmapi::status::INVALID_STATE.0;
                         };
-                        crate::rmapi_node::unmark_displaced_global_root(gpu_id, target_root);
                         let was_mapped =
                             crate::rmapi_node::uvm_hw_has_mapped_global_root(gpu_id, target_root);
                         match crate::rmapi_node::uvm_hw_map_global_ctx_in_pde3(gpu_id, target_root)
