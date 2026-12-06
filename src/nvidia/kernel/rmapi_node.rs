@@ -2120,10 +2120,62 @@ pub(crate) unsafe fn activate_legacy_runtime(
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
                 facts.bios_version = bver;
                 facts.bios_oem_version = oem;
+                facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd);
+                facts.vbios_ecc_capable =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
+            } else if let Some(mut page) = crate::devinit_bringup::HeapBuf::alloc(4096) {
+                unsafe extern "C" {
+                    fn nv_rs_rom_acpi_read(
+                        pci: *mut core::ffi::c_void,
+                        offset: u32,
+                        bytes: u32,
+                        destination: *mut core::ffi::c_void,
+                        status: *mut u32,
+                    ) -> i32;
+                }
+                let mut cached_page = u32::MAX;
+                let mut acpi_rd = |addr: u64| -> u32 {
+                    let Some(off) = addr.checked_sub(0x30_0000) else {
+                        return 0;
+                    };
+                    if off >= 0x10_0000 {
+                        return 0;
+                    }
+                    let off = off as u32;
+                    let pg = off & !0xfff;
+                    if pg != cached_page {
+                        let mut st = 0xffffu32;
+                        let rc = nv_rs_rom_acpi_read(
+                            pci,
+                            pg,
+                            4096,
+                            page.as_mut_slice().as_mut_ptr().cast(),
+                            &mut st,
+                        );
+                        if rc != 0 || st != 0 {
+                            return 0;
+                        }
+                        cached_page = pg;
+                    }
+                    let idx = (off & 0xfff) as usize;
+                    let s = page.as_slice();
+                    if idx + 4 <= s.len() {
+                        u32::from_le_bytes([s[idx], s[idx + 1], s[idx + 2], s[idx + 3]])
+                    } else {
+                        0
+                    }
+                };
+                if let Some((bver, oem)) =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&mut acpi_rd)
+                {
+                    facts.bios_version = bver;
+                    facts.bios_oem_version = oem;
+                    facts.vbios_clocks =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&mut acpi_rd);
+                    facts.vbios_ecc_capable =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&mut acpi_rd);
+                }
             }
-            facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd);
-            facts.vbios_ecc_capable =
-                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
             if profile.id.is_pascal() {
                 let ecc_ctl = rd(0x9a_050c);
                 if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
