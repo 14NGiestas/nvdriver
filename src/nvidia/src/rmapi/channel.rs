@@ -938,6 +938,8 @@ pub struct Channel {
     /// Teardown could not yet confirm runlist removal because an earlier runlist submission was
     /// still pending; `unbind` and `instance_free` are deferred until recovery completes both.
     pub retire_pending: bool,
+    /// Page directory actually programmed into this channel's instance block at construction.
+    pub installed_directory: Option<PageDir>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -966,6 +968,7 @@ pub struct ChannelInfo {
     pub space: u32,
     pub instance: Instance,
     pub context_bound: bool,
+    pub installed_directory: Option<PageDir>,
 }
 
 /// Interleave mode actually submitted for a runlist build.
@@ -1997,6 +2000,7 @@ impl<A: RmAlloc> Table<A> {
             flag_3b0,
             rm_group,
             retire_pending: false,
+            installed_directory: (directory.address != 0).then_some(directory),
         });
         if group.in_use && !flag_3b0 {
             // `_nv019338rm` step 5: a channel that joins a group in use is scheduled by
@@ -4391,7 +4395,20 @@ impl<A: RmAlloc> Table<A> {
             space: channel.space,
             instance: channel.instance,
             context_bound: channel.context_bound,
+            installed_directory: channel.installed_directory,
         })
+    }
+
+    /// Returns `true` if any live channel on `gpu` still uses `root` as its installed
+    /// VRAM page directory.
+    pub fn has_channel_using_root(&self, gpu: u32, root: u64) -> bool {
+        root != 0
+            && self.channels.iter().flatten().any(|ch| {
+                ch.gpu == gpu
+                    && ch
+                        .installed_directory
+                        .is_some_and(|d| !d.sysmem && d.address == root)
+            })
     }
 }
 
@@ -4703,6 +4720,7 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                installed_directory: None,
             });
         }
 
@@ -4974,6 +4992,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            installed_directory: None,
         });
     }
 
@@ -5157,6 +5176,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            installed_directory: None,
         });
 
         eng2.fail_submit = None;
@@ -5384,6 +5404,7 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                installed_directory: None,
             });
         }
 
@@ -5626,6 +5647,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            installed_directory: None,
         });
 
         // 1. Ordinary rebuild hits the pending-runlist guard (returns 0x65).
@@ -5701,6 +5723,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            installed_directory: None,
         });
         eng.pending_blocked = true;
         eng.wait_clears_pending = true;
@@ -6030,6 +6053,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            installed_directory: None,
         });
         let c2 = table.channels.alloc_slot().unwrap();
         table.channels[c2] = Some(Channel {
@@ -6070,6 +6094,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            installed_directory: None,
         });
 
         let mut eng = PendingRecoveryEngine {

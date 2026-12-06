@@ -172,6 +172,7 @@ struct AddressSpaceSlot {
     page_dir_vidmem: bool,
     page_dir_pasid: u32,
     hw_pde3: u64,
+    hw_pde3_vidmem: bool,
     hw_pde0: u64,
     engine_owned_root: u64,
     user_client: u32,
@@ -735,6 +736,7 @@ impl UvmInterfaceRegistry {
                     page_dir_vidmem: false,
                     page_dir_pasid: 0,
                     hw_pde3: 0,
+                    hw_pde3_vidmem: false,
                     hw_pde0: 0,
                     engine_owned_root: 0,
                     user_client: 0,
@@ -1759,6 +1761,7 @@ impl UvmInterfaceRegistry {
         for slot in self.address_spaces.iter_mut().flatten() {
             if slot.handle == va_space {
                 slot.hw_pde3 = pde3;
+                slot.hw_pde3_vidmem = pde3 != 0;
                 slot.hw_pde0 = pde0;
                 slot.engine_owned_root = pde3;
                 return;
@@ -1766,38 +1769,143 @@ impl UvmInterfaceRegistry {
         }
     }
 
-    /// Returns `(gpu_id, hw_pde3, committed_vidmem_root, engine_owned_root)` for a VA space.
-    pub fn vas_roots_for_cleanup(&self, va_space: u64) -> Option<(u32, u64, u64, u64)> {
+    /// Returns `true` if any surviving UVM VA space on `gpu_id` still references VRAM `root`,
+    /// checking both the local UVM registry and `rm_root(user_client, user_va_space)` for
+    /// external VA spaces whose shared RM `space_id` may have committed `root` via an alias.
+    pub fn any_vas_uses_root_with<F>(&self, gpu_id: u32, root: u64, mut rm_root: F) -> bool
+    where
+        F: FnMut(u32, u32) -> u64,
+    {
+        if gpu_id == 0 || root == 0 {
+            return false;
+        }
+        for vas in self.address_spaces.iter().flatten() {
+            let Some((gid, _)) = self.device_hw_ids(vas.device_handle) else {
+                continue;
+            };
+            if gid != gpu_id {
+                continue;
+            }
+            if (vas.hw_pde3_vidmem && vas.hw_pde3 == root)
+                || (vas.page_dir_vidmem && vas.page_dir_phys == Some(root))
+                || vas.engine_owned_root == root
+            {
+                return true;
+            }
+            if vas.user_client != 0
+                && vas.user_va_space != 0
+                && rm_root(vas.user_client, vas.user_va_space) == root
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if any surviving UVM VA space on `gpu_id` still references VRAM `root`.
+    pub fn any_vas_uses_root(&self, gpu_id: u32, root: u64) -> bool {
+        self.any_vas_uses_root_with(gpu_id, root, |_, _| 0)
+    }
+
+    /// Returns `true` when `va_space`'s installed hardware root (`hw_pde3`) resides in VRAM.
+    pub fn vas_hw_root_is_vidmem(&self, va_space: u64) -> bool {
+        self.address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == va_space)
+            .is_some_and(|s| s.hw_pde3 != 0 && s.hw_pde3_vidmem)
+    }
+
+    /// Returns `(gpu_id, hw_pde3, committed_vidmem_root, engine_owned_root)` for a VA space,
+    /// consulting `rm_root(user_client, user_va_space)` when an aliased external handle has not
+    /// committed a directory directly through this UVM handle.
+    pub fn vas_roots_for_cleanup_with<F>(
+        &self,
+        va_space: u64,
+        mut rm_root: F,
+    ) -> Option<(u32, u64, u64, u64)>
+    where
+        F: FnMut(u32, u32) -> u64,
+    {
         let vas = self
             .address_spaces
             .iter()
             .flatten()
             .find(|s| s.handle == va_space)?;
         let (gpu_id, _) = self.device_hw_ids(vas.device_handle)?;
-        let committed = if vas.page_dir_vidmem {
+        let mut committed = if vas.page_dir_vidmem {
             vas.page_dir_phys.unwrap_or(0)
         } else {
             0
         };
-        Some((gpu_id, vas.hw_pde3, committed, vas.engine_owned_root))
+        if committed == 0 && vas.user_client != 0 && vas.user_va_space != 0 {
+            committed = rm_root(vas.user_client, vas.user_va_space);
+        }
+        let hw_root = if vas.hw_pde3_vidmem { vas.hw_pde3 } else { 0 };
+        Some((gpu_id, hw_root, committed, vas.engine_owned_root))
+    }
+
+    /// Returns `(gpu_id, hw_pde3, committed_vidmem_root, engine_owned_root)` for a VA space.
+    pub fn vas_roots_for_cleanup(&self, va_space: u64) -> Option<(u32, u64, u64, u64)> {
+        self.vas_roots_for_cleanup_with(va_space, |_, _| 0)
     }
 
     /// Collects `(gpu_id, hw_pde3, committed_vidmem_root, engine_owned_root)` for all VA spaces
-    /// owned by `device`, prior to cascade removal.
-    pub fn collect_device_vas_roots(&self, device: u64, out: &mut [(u32, u64, u64, u64)]) -> usize {
+    /// owned by `device`, prior to cascade removal, consulting `rm_root` for aliased external
+    /// handles.
+    pub fn collect_device_vas_roots_with<F>(
+        &self,
+        device: u64,
+        out: &mut [(u32, u64, u64, u64)],
+        mut rm_root: F,
+    ) -> usize
+    where
+        F: FnMut(u32, u32) -> u64,
+    {
         let Some((gpu_id, _)) = self.device_hw_ids(device) else {
             return 0;
         };
         let mut n = 0usize;
         for vas in self.address_spaces.iter().flatten() {
             if vas.device_handle == device && n < out.len() {
-                let committed = if vas.page_dir_vidmem {
+                let mut committed = if vas.page_dir_vidmem {
                     vas.page_dir_phys.unwrap_or(0)
                 } else {
                     0
                 };
-                out[n] = (gpu_id, vas.hw_pde3, committed, vas.engine_owned_root);
+                if committed == 0 && vas.user_client != 0 && vas.user_va_space != 0 {
+                    committed = rm_root(vas.user_client, vas.user_va_space);
+                }
+                let hw_root = if vas.hw_pde3_vidmem { vas.hw_pde3 } else { 0 };
+                out[n] = (gpu_id, hw_root, committed, vas.engine_owned_root);
                 n += 1;
+            }
+        }
+        n
+    }
+
+    /// Collects `(gpu_id, hw_pde3, committed_vidmem_root, engine_owned_root)` for all VA spaces
+    /// owned by `device`, prior to cascade removal.
+    pub fn collect_device_vas_roots(&self, device: u64, out: &mut [(u32, u64, u64, u64)]) -> usize {
+        self.collect_device_vas_roots_with(device, out, |_, _| 0)
+    }
+
+    /// Collects `(gpu_id, hw_pde3, committed_vidmem_root, engine_owned_root)` for all VA spaces
+    /// across all devices in `session`, prior to cascade removal, consulting `rm_root` for
+    /// aliased external handles.
+    pub fn collect_session_vas_roots_with<F>(
+        &self,
+        session: u64,
+        out: &mut [(u32, u64, u64, u64)],
+        mut rm_root: F,
+    ) -> usize
+    where
+        F: FnMut(u32, u32) -> u64,
+    {
+        let mut n = 0usize;
+        for d in self.devices.iter().flatten() {
+            if d.session_handle == session && n < out.len() {
+                n += self.collect_device_vas_roots_with(d.handle, &mut out[n..], &mut rm_root);
             }
         }
         n
@@ -1810,13 +1918,7 @@ impl UvmInterfaceRegistry {
         session: u64,
         out: &mut [(u32, u64, u64, u64)],
     ) -> usize {
-        let mut n = 0usize;
-        for d in self.devices.iter().flatten() {
-            if d.session_handle == session && n < out.len() {
-                n += self.collect_device_vas_roots(d.handle, &mut out[n..]);
-            }
-        }
-        n
+        self.collect_session_vas_roots_with(session, out, |_, _| 0)
     }
 
     /// Returns `(gpu_id, bar0_vaddr, hw_pde3, hw_pde0)` for a UVM VA space.
@@ -2018,14 +2120,20 @@ impl UvmInterfaceRegistry {
         n
     }
 
-    /// Updates only `hw_pde3` on a VA space after `nvUvmInterfaceSetPageDirectory`.
-    pub fn set_vas_hw_pde3(&mut self, va_space: u64, new_pde3: u64) {
+    /// Updates `hw_pde3` and its aperture on a VA space after `nvUvmInterfaceSetPageDirectory`.
+    pub fn set_vas_hw_pde3_with_aperture(&mut self, va_space: u64, new_pde3: u64, vidmem: bool) {
         for slot in self.address_spaces.iter_mut().flatten() {
             if slot.handle == va_space {
                 slot.hw_pde3 = new_pde3;
+                slot.hw_pde3_vidmem = new_pde3 != 0 && vidmem;
                 return;
             }
         }
+    }
+
+    /// Updates only `hw_pde3` on a VA space after `nvUvmInterfaceSetPageDirectory`.
+    pub fn set_vas_hw_pde3(&mut self, va_space: u64, new_pde3: u64) {
+        self.set_vas_hw_pde3_with_aperture(va_space, new_pde3, new_pde3 != 0);
     }
 
     /// `nvUvmInterfaceDestroyFaultInfo` (`nv_uvm_interface.c:956-968`).
@@ -3138,5 +3246,72 @@ mod tests {
             NvStatus::OK
         );
         assert!(ok_pages[1] > ok_pages[0]);
+    }
+
+    #[test]
+    fn hw_pde3_aperture_and_shared_session_root_tracking() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb([0x66; 16]);
+        desc.gpu_id = 7;
+        desc.bar0_vaddr = 0xffff_8880_0000_0000;
+        reg.add_probed_gpu(desc).unwrap();
+
+        let (s1, _) = reg.session_create().unwrap();
+        let (s2, _) = reg.session_create().unwrap();
+        let d1 = reg.device_create(s1, &[0x66; 16]).unwrap();
+        let d2 = reg.device_create(s2, &[0x66; 16]).unwrap();
+
+        // Internal VA space: sysmem SET keeps non-zero hw_pde3 for later vidmem migration
+        // while marking vas_hw_root_is_vidmem() == false.
+        let (vas_int, _) = reg
+            .address_space_create(d1, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        reg.set_vas_hw_pdb(vas_int, 0x10_0000, 0x20_0000);
+        assert!(reg.vas_hw_root_is_vidmem(vas_int));
+        reg.set_vas_hw_pde3_with_aperture(vas_int, 0x30_0000, false);
+        assert!(!reg.vas_hw_root_is_vidmem(vas_int));
+        assert_eq!(
+            reg.vas_hw_info(vas_int),
+            Some((7, 0xffff_8880_0000_0000, 0x30_0000, 0x20_0000))
+        );
+        // Cleanup does not treat sysmem hw_pde3 as a VRAM global-context root.
+        assert_eq!(
+            reg.vas_roots_for_cleanup(vas_int),
+            Some((7, 0, 0, 0x10_0000))
+        );
+        // Subsequent vidmem SET restores vidmem aperture.
+        reg.set_vas_hw_pde3_with_aperture(vas_int, 0x40_0000, true);
+        assert!(reg.vas_hw_root_is_vidmem(vas_int));
+
+        // Two sessions duping aliased RM handles for the same space_id (root 0x50_0000):
+        // only s1 commits via SetPageDirectory, s2 resolves 0x50_0000 via RM.
+        let (vas1, _) = reg.dup_address_space(d1, 0xc1d0_0001, 0x1001).unwrap();
+        let (_vas2, _) = reg.dup_address_space(d2, 0xc1d0_0002, 0x2002).unwrap();
+        reg.set_page_directory(vas1, 0x50_0000, 512, true, 0)
+            .unwrap();
+        reg.set_vas_hw_pde3_with_aperture(vas1, 0x50_0000, true);
+
+        let rm_lookup = |cli: u32, h: u32| -> u64 {
+            if (cli == 0xc1d0_0001 && h == 0x1001) || (cli == 0xc1d0_0002 && h == 0x2002) {
+                0x50_0000
+            } else {
+                0
+            }
+        };
+
+        // Tear down s1: surviving s2 still resolves 0x50_0000 via rm_lookup, so root stays live.
+        let mut s1_roots = [(0u32, 0u64, 0u64, 0u64); 8];
+        let n1 = reg.collect_session_vas_roots_with(s1, &mut s1_roots, rm_lookup);
+        assert_eq!(n1, 2);
+        assert_eq!(reg.session_destroy(s1), NvStatus::OK);
+        assert!(reg.any_vas_uses_root_with(7, 0x50_0000, rm_lookup));
+
+        // Tear down s2: snapshot captures 0x50_0000 via rm_lookup, and after destroy no user remains.
+        let mut s2_roots = [(0u32, 0u64, 0u64, 0u64); 8];
+        let n2 = reg.collect_session_vas_roots_with(s2, &mut s2_roots, rm_lookup);
+        assert_eq!(n2, 1);
+        assert_eq!(s2_roots[0], (7, 0, 0x50_0000, 0));
+        assert_eq!(reg.session_destroy(s2), NvStatus::OK);
+        assert!(!reg.any_vas_uses_root_with(7, 0x50_0000, rm_lookup));
     }
 }

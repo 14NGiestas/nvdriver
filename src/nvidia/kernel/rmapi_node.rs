@@ -1661,8 +1661,9 @@ pub(crate) unsafe fn channel_gpu_id(client: u32, handle: u32) -> Result<u32, nv_
     }
 }
 
-/// Resolves the active RM page directory for the channel's shared address space (`space_id`),
-/// so aliased UVM handles always observe the latest committed directory.
+/// Resolves the page directory actually installed in the channel's hardware instance block
+/// at construction (not merely the latest mutable RM space metadata), so an existing channel
+/// built on `R1` does not mis-map `R2` after an aliased `SetPageDirectory`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn channel_vaspace_page_dir(
     client: u32,
@@ -1676,8 +1677,48 @@ pub(crate) unsafe fn channel_vaspace_page_dir(
         let Some(info) = (&*ptr).classes.channels.channel_info(client, handle) else {
             return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
         };
-        Ok((&*ptr).classes.page_directory(client, info.space))
+        Ok(info.installed_directory)
     }
+}
+
+/// Returns the committed VRAM root physical address for an RM VA space handle (`0` if unset,
+/// missing, or sysmem). Caller holds `nv_rs_rm_api_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn rm_vaspace_vram_root(client: u32, handle: u32) -> u64 {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return 0;
+        }
+        (&*ptr)
+            .classes
+            .page_directory(client, handle)
+            .filter(|d| !d.sysmem)
+            .map_or(0, |d| d.address)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn rm_vaspace_vram_root(_client: u32, _handle: u32) -> u64 {
+    0
+}
+
+/// Returns `true` if any live RM channel on `gpu_id` still has `root` installed as its VRAM
+/// page directory. Caller holds `nv_rs_rm_api_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn rm_has_live_channel_using_root(gpu_id: u32, root: u64) -> bool {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() || root == 0 {
+            return false;
+        }
+        (&*ptr).classes.channels.has_channel_using_root(gpu_id, root)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn rm_has_live_channel_using_root(_gpu_id: u32, _root: u64) -> bool {
+    false
 }
 
 /// Marks a channel context-bound (`bIsContextBound`) and promotes its virtual context
@@ -2444,17 +2485,38 @@ pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
     nv_rs_core::rmapi::status::OK
 }
 
+/// Confirms PGRAPH reset and clears any GM107 quarantine owned by `pci`'s GPU BEFORE loading
+/// firmware, booting FECS/GPCCS, or reusing scratch VRAM. Caller holds `nv_rs_rm_api_lock` and
+/// register I/O serialization.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn clear_gm107_quarantine(pci: *mut core::ffi::c_void) -> Result<(), i32> {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return Err(-19);
+        }
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_gm107_quarantine(gpu_id, pci)
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_set_page_directory(
     gpu_id: u32,
     old_pde3: u64,
+    old_vidmem: bool,
     new_pde3: u64,
     vidmem: bool,
     channel_insts: &[u64],
-) {
+) -> bool {
     unsafe {
-        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            eng.uvm_set_page_directory(old_pde3, new_pde3, vidmem, channel_insts);
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(eng) => {
+                eng.uvm_set_page_directory(old_pde3, old_vidmem, new_pde3, vidmem, channel_insts)
+            }
+            None => true,
         }
     }
 }
@@ -2463,10 +2525,12 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
 pub(crate) unsafe fn uvm_hw_set_page_directory(
     _gpu_id: u32,
     _old_pde3: u64,
+    _old_vidmem: bool,
     _new_pde3: u64,
     _vidmem: bool,
     _channel_insts: &[u64],
-) {
+) -> bool {
+    true
 }
 
 #[cfg(not(nv_rs_edu_guest))]

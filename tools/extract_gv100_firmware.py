@@ -223,9 +223,20 @@ def pack_has_descriptor(path: Path, target_descriptor: int) -> bool:
                 0 < decoded_size <= GM107_NETLIST_MAX_BYTES
             ):
                 return False
+            stored = data[offset:offset + stored_bytes]
             expected_sha = data[base + 32:base + 64]
-            if hashlib.sha256(data[offset:offset + stored_bytes]).digest() != expected_sha:
+            if hashlib.sha256(stored).digest() != expected_sha:
                 return False
+            if target_descriptor == GM107_NETLIST_DESCRIPTOR and (flags & 1) != 0:
+                inflater = zlib.decompressobj(-15)
+                try:
+                    decoded = inflater.decompress(stored, GM107_NETLIST_MAX_BYTES + 1)
+                    if not inflater.eof:
+                        decoded += inflater.flush()
+                except zlib.error:
+                    return False
+                if not inflater.eof or len(decoded) != decoded_size:
+                    return False
             target_valid = True
     return target_valid
 
