@@ -1792,7 +1792,11 @@ fn load_gm107_falcon_dmem_imem(
     imem: &[u8],
 ) -> Result<(), i32> {
     // `_nv027341rm` / `_nv029616rm`: non-secure DMEM + IMEM load with auto-increment & tag writes.
-    let imem_blocks = guard.read(imem_size_reg)? & 0xff;
+    let imem_cap = guard.read(imem_size_reg)?;
+    if imem_cap == u32::MAX || (imem_cap & 0xfff0_0000) == 0xbad0_0000 {
+        return Err(-5);
+    }
+    let imem_blocks = imem_cap & 0xff;
     let imem_limit_bytes = (imem_blocks as usize) << 8;
     if imem_limit_bytes == 0 || imem.len() > imem_limit_bytes || !imem.len().is_multiple_of(4) {
         return Err(-22);
@@ -2104,122 +2108,144 @@ fn boot_gm107_gr_nonsecure(
     guard.write(0x40_910c, 0)?;
     guard.write(0x41_a10c, 0)?;
     guard.write(0x41_a100, 2)?;
-    guard.write(0x40_9100, 2)?;
+    let post_boot: Result<u64, i32> = (|| {
+        guard.write(0x40_9100, 2)?;
 
-    // Wait for FECS boot handshake (`_nv027644rm`: poll `0x409800 == 1`).
-    let mut ready = false;
-    for _ in 0..20_000 {
-        let mb0 = guard.read(0x40_9800)?;
-        if mb0 == 1 {
-            ready = true;
-            break;
+        // Wait for FECS boot handshake (`_nv027644rm`: poll `0x409800 == 1`).
+        let mut ready = false;
+        for _ in 0..20_000 {
+            let mb0 = guard.read(0x40_9800)?;
+            if mb0 == 1 {
+                ready = true;
+                break;
+            }
+            if mb0 == u32::MAX || (mb0 & 0xfff0_0000) == 0xbad0_0000 {
+                return Err(-5);
+            }
+            unsafe { nv_rs_os_busy_us(5) };
         }
-        if mb0 == u32::MAX || (mb0 & 0xfff0_0000) == 0xbad0_0000 {
-            return Err(-5);
+        if !ready {
+            return Err(-110);
         }
-        unsafe { nv_rs_os_busy_us(5) };
-    }
-    if !ready {
-        return Err(-110);
-    }
 
-    // `_nv033527rm`: SET_WATCHDOG_TIMEOUT (method `0x21`, data `0x3fff_ffff`).
-    guard.write(0x40_9800, 0)?;
-    guard.write(0x40_9500, 0x3fff_ffff)?;
-    guard.write(0x40_9504, 0x21)?;
+        // `_nv033527rm`: SET_WATCHDOG_TIMEOUT (method `0x21`, data `0x3fff_ffff`).
+        guard.write(0x40_9800, 0)?;
+        guard.write(0x40_9500, 0x3fff_ffff)?;
+        guard.write(0x40_9504, 0x21)?;
 
-    // `_nv033345rm`: FECS method `0x0c` (init ctxsw state), poll `0x409800 == 1`.
-    guard.write(0x40_9800, 0)?;
-    guard.write(0x40_9500, 0)?;
-    guard.write(0x40_9504, 0x0c)?;
-    let mut init_ok = false;
-    for _ in 0..20_000 {
-        let mb0 = guard.read(0x40_9800)?;
-        if mb0 == 1 {
-            init_ok = true;
-            break;
+        // `_nv033345rm`: FECS method `0x0c` (init ctxsw state), poll `0x409800 == 1`.
+        guard.write(0x40_9800, 0)?;
+        guard.write(0x40_9500, 0)?;
+        guard.write(0x40_9504, 0x0c)?;
+        let mut init_ok = false;
+        for _ in 0..20_000 {
+            let mb0 = guard.read(0x40_9800)?;
+            if mb0 == 1 {
+                init_ok = true;
+                break;
+            }
+            if mb0 == u32::MAX || (mb0 & 0xfff0_0000) == 0xbad0_0000 {
+                return Err(-5);
+            }
+            unsafe { nv_rs_os_busy_us(5) };
         }
-        if mb0 == u32::MAX || (mb0 & 0xfff0_0000) == 0xbad0_0000 {
-            return Err(-5);
+        if !init_ok {
+            return Err(-110);
         }
-        unsafe { nv_rs_os_busy_us(5) };
-    }
-    if !init_ok {
-        return Err(-110);
-    }
 
-    // FECS method `0x10` (`DISCOVER_IMAGE_SIZE`), poll `0x409800 != 0`.
-    guard.write(0x40_9800, 0)?;
-    guard.write(0x40_9500, 0)?;
-    guard.write(0x40_9504, 0x10)?;
-    let mut img_sz = 0u32;
-    for _ in 0..20_000 {
-        let mb0 = guard.read(0x40_9800)?;
-        if mb0 == u32::MAX || (mb0 & 0xfff0_0000) == 0xbad0_0000 {
-            return Err(-5);
+        // FECS method `0x10` (`DISCOVER_IMAGE_SIZE`), poll `0x409800 != 0`.
+        guard.write(0x40_9800, 0)?;
+        guard.write(0x40_9500, 0)?;
+        guard.write(0x40_9504, 0x10)?;
+        let mut img_sz = 0u32;
+        for _ in 0..20_000 {
+            let mb0 = guard.read(0x40_9800)?;
+            if mb0 == u32::MAX || (mb0 & 0xfff0_0000) == 0xbad0_0000 {
+                return Err(-5);
+            }
+            if mb0 != 0 {
+                img_sz = mb0;
+                break;
+            }
+            unsafe { nv_rs_os_busy_us(5) };
         }
-        if mb0 != 0 {
-            img_sz = mb0;
-            break;
-        }
-        unsafe { nv_rs_os_busy_us(5) };
-    }
-    let main_ctx_size = if img_sz >= 0x1000 {
-        u64::from(img_sz)
-    } else {
-        return Err(-110);
-    };
+        let main_ctx_size = if img_sz >= 0x1000 {
+            u64::from(img_sz)
+        } else {
+            return Err(-110);
+        };
 
-    // `_nv033298rm` (`64055f`..`6410ef`): AFTER `_nv033633rm` (FECS boot), clear/route
-    // GR interrupts, arm per-unit HWW ESRs, and write `_nv033426rm` (`0x400054 = 0x2c35_0f63`).
-    guard.write(0x40_0100, 0xffff_ffff)?;
-    guard.write(0x40_013c, 0xffff_ffff)?;
-    guard.write(0x40_0124, 2)?;
-    guard.write(0x40_9c24, 0x000e_0000)?;
-    let ds_esr2 = guard.read(0x40_584c).unwrap_or(0);
-    guard.write(0x40_584c, ds_esr2 | 2)?;
-    for reg in [
-        0x40_4000, 0x40_4600, 0x40_8030, 0x40_6018, 0x40_4490, 0x40_5840,
-    ] {
-        guard.write(reg, 0xc000_0000)?;
-    }
-    guard.write(0x40_7020, 0x4000_0000)?;
-    guard.write(0x40_5844, 0x00ff_ffff)?;
-    for g in 0..usize::from(gpc_count) {
-        let gpc_base = 0x50_0000 + (g as u32) * 0x8000;
-        guard.write(gpc_base + 0x3038, 0xc000_0000)?;
-        guard.write(gpc_base + 0x0420, 0xc000_0000)?;
-        guard.write(gpc_base + 0x0900, 0xc000_0000)?;
-        guard.write(gpc_base + 0x1028, 0xc000_0000)?;
-        guard.write(gpc_base + 0x0824, 0xc000_0000)?;
-        for t in 0..u32::from(alloc.gpc_tpc_counts[g]) {
-            let tpc_base = gpc_base + 0x4000 + t * 0x800;
-            guard.write(tpc_base + 0x508, 0xffff_ffff)?;
-            guard.write(tpc_base + 0x50c, 0xffff_ffff)?;
-            guard.write(tpc_base + 0x084, 0xc000_0000)?;
-            guard.write(tpc_base + 0x430, 0xc000_0000)?;
-            guard.write(tpc_base + 0x644, 0x00df_fffe)?;
-            guard.write(tpc_base + 0x64c, 5)?;
+        // `_nv033298rm` (`64055f`..`6410ef`): AFTER `_nv033633rm` (FECS boot), clear/route
+        // GR interrupts, arm per-unit HWW ESRs, and write `_nv033426rm` (`0x400054 = 0x2c35_0f63`).
+        guard.write(0x40_0100, 0xffff_ffff)?;
+        guard.write(0x40_013c, 0xffff_ffff)?;
+        guard.write(0x40_0124, 2)?;
+        guard.write(0x40_9c24, 0x000e_0000)?;
+        let ds_esr2 = guard.read(0x40_584c).unwrap_or(0);
+        guard.write(0x40_584c, ds_esr2 | 2)?;
+        for reg in [
+            0x40_4000, 0x40_4600, 0x40_8030, 0x40_6018, 0x40_4490, 0x40_5840,
+        ] {
+            guard.write(reg, 0xc000_0000)?;
         }
-        guard.write(gpc_base + 0x2c90, 0xffff_ffff)?;
-        guard.write(gpc_base + 0x2c94, 0xffff_ffff)?;
+        guard.write(0x40_7020, 0x4000_0000)?;
+        guard.write(0x40_5844, 0x00ff_ffff)?;
+        for g in 0..usize::from(gpc_count) {
+            let gpc_base = 0x50_0000 + (g as u32) * 0x8000;
+            guard.write(gpc_base + 0x3038, 0xc000_0000)?;
+            guard.write(gpc_base + 0x0420, 0xc000_0000)?;
+            guard.write(gpc_base + 0x0900, 0xc000_0000)?;
+            guard.write(gpc_base + 0x1028, 0xc000_0000)?;
+            guard.write(gpc_base + 0x0824, 0xc000_0000)?;
+            for t in 0..u32::from(alloc.gpc_tpc_counts[g]) {
+                let tpc_base = gpc_base + 0x4000 + t * 0x800;
+                guard.write(tpc_base + 0x508, 0xffff_ffff)?;
+                guard.write(tpc_base + 0x50c, 0xffff_ffff)?;
+                guard.write(tpc_base + 0x084, 0xc000_0000)?;
+                guard.write(tpc_base + 0x430, 0xc000_0000)?;
+                guard.write(tpc_base + 0x644, 0x00df_fffe)?;
+                guard.write(tpc_base + 0x64c, 5)?;
+            }
+            guard.write(gpc_base + 0x2c90, 0xffff_ffff)?;
+            guard.write(gpc_base + 0x2c94, 0xffff_ffff)?;
+        }
+        for i in 0..ltc_cnt {
+            let be = 0x41_0144 + i * 0x400;
+            guard.write(be, 0x4000_0000)?;
+            guard.write(be - 0xd4, 0x4000_0000)?;
+            guard.write(be + 0xc0, 0xffff_ffff)?;
+            guard.write(be + 0xc4, 0xffff_ffff)?;
+        }
+        for reg in [
+            0x40_0108, 0x40_0138, 0x40_0118, 0x40_0130, 0x40_011c, 0x40_0134,
+        ] {
+            guard.write(reg, 0xffff_ffff)?;
+        }
+        // `_nv033426rm` (GM107 slot `+0x10b0`); slot `+0x1230` (`_nv033718rm`) is a no-op on GM107.
+        guard.write(0x40_0054, 0x2c35_0f63)?;
+        Ok(main_ctx_size)
+    })();
+    match post_boot {
+        Ok(main_ctx_size) => Ok((main_ctx_size, alloc)),
+        Err(err) => {
+            // Halt FECS & GPCCS and hold PGRAPH in reset (`NV_PMC_ENABLE` bit 12 = 0) before
+            // returning so neither Falcon remains active across teardown or a later open.
+            let _ = guard.write(0x40_9614, 0x70);
+            if let Ok(ctl) = guard.read(0x40_0500) {
+                if ctl != u32::MAX && (ctl & 0xfff0_0000) != 0xbad0_0000 {
+                    let _ = guard.write(0x40_0500, ctl & !0x0001_0001);
+                }
+            }
+            if let Ok(pmc_cur) = guard.read(0x200) {
+                if pmc_cur != u32::MAX && (pmc_cur & 0xfff0_0000) != 0xbad0_0000 {
+                    let _ = guard.write(0x200, pmc_cur & !(1u32 << 12));
+                    let _ = guard.read(0x200);
+                    unsafe { nv_rs_os_busy_us(20) };
+                }
+            }
+            Err(err)
+        }
     }
-    for i in 0..ltc_cnt {
-        let be = 0x41_0144 + i * 0x400;
-        guard.write(be, 0x4000_0000)?;
-        guard.write(be - 0xd4, 0x4000_0000)?;
-        guard.write(be + 0xc0, 0xffff_ffff)?;
-        guard.write(be + 0xc4, 0xffff_ffff)?;
-    }
-    for reg in [
-        0x40_0108, 0x40_0138, 0x40_0118, 0x40_0130, 0x40_011c, 0x40_0134,
-    ] {
-        guard.write(reg, 0xffff_ffff)?;
-    }
-    // `_nv033426rm` (GM107 slot `+0x10b0`); slot `+0x1230` (`_nv033718rm`) is a no-op on GM107.
-    guard.write(0x40_0054, 0x2c35_0f63)?;
-
-    Ok((main_ctx_size, alloc))
 }
 
 /// Loads and runs the REA-verified Maxwell/Pascal ACR HS Falcon binary from the packed

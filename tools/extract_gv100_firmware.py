@@ -197,23 +197,31 @@ def pack_has_descriptor(path: Path, target_descriptor: int) -> bool:
     if len(data) < 48 or data[:8] != MAGIC:
         return False
     version, count = struct.unpack_from("<II", data, 8)
-    if version != 1 or data[16:48] != bytes.fromhex(DIGEST):
+    if version != 1 or count == 0 or count > 4096 or data[16:48] != bytes.fromhex(DIGEST):
         return False
     table_end = 48 + 64 * count
     if table_end > len(data):
         return False
+    seen = set()
+    target_valid = False
     for index in range(count):
         base = 48 + 64 * index
-        desc, _bundle, _tag, _decoded, stored_bytes, _flags, offset, _rsvd = (
+        desc, _bundle, _tag, decoded_size, stored_bytes, flags, offset, _rsvd = (
             struct.unpack_from("<8I", data, base)
         )
-        if desc != target_descriptor:
-            continue
+        if desc in seen:
+            return False
+        seen.add(desc)
         if offset < table_end or offset + stored_bytes > len(data):
             return False
-        expected_sha = data[base + 32:base + 64]
-        return hashlib.sha256(data[offset:offset + stored_bytes]).digest() == expected_sha
-    return False
+        if (flags & 1) == 0 and decoded_size != stored_bytes:
+            return False
+        if desc == target_descriptor:
+            expected_sha = data[base + 32:base + 64]
+            if hashlib.sha256(data[offset:offset + stored_bytes]).digest() != expected_sha:
+                return False
+            target_valid = True
+    return target_valid
 
 
 def parse_args(argv=None):

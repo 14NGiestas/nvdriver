@@ -1752,6 +1752,17 @@ impl UvmInterfaceRegistry {
         Some((gpu_id, bar0, vas.hw_pde3, vas.hw_pde0))
     }
 
+    /// Returns `(page_dir_phys, page_dir_entries, page_dir_vidmem)` committed via
+    /// `set_page_directory` for a UVM VA space.
+    pub fn vas_page_dir_info(&self, va_space: u64) -> Option<(Option<u64>, u32, bool)> {
+        let vas = self
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == va_space)?;
+        Some((vas.page_dir_phys, vas.page_dir_entries, vas.page_dir_vidmem))
+    }
+
     /// Allocates an aligned internal GPU VA inside `[0x1_0000_0000, 0x1_2000_0000)` for GPFIFO.
     pub fn alloc_internal_gpu_va(&mut self, bytes: u64, align: u64) -> Option<u64> {
         let align = align.max(0x1000);

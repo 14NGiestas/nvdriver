@@ -769,6 +769,9 @@ pub struct GoldenOutcome {
     pub step: u32,
     pub fecs_mailbox0: u32,
     pub gr_status: u32,
+    /// True when FECS context retirement failed (bind timeout or failed cleanup/step-6 unload),
+    /// signalling that the caller must quiesce/reset GR before releasing scratch state.
+    pub unload_failed: bool,
 }
 
 /// Complete GV100 golden context creation sequence with per-step diagnostics.
@@ -783,6 +786,7 @@ pub fn create_golden_diag<I: Io>(
         step,
         fecs_mailbox0: io.read32(FECS_MAILBOX0),
         gr_status: io.read32(GR_STATUS),
+        unload_failed: false,
     };
     let st = wait_gr_idle(io);
     if st != NvStatus::OK {
@@ -1023,11 +1027,12 @@ pub fn create_golden_diag_gm107<I: Io>(
     regions: &GoldenRegions<'_>,
     global_cbs: &GlobalCtxBuffers,
 ) -> GoldenOutcome {
-    let finish = |io: &mut I, status: NvStatus, step: u32| GoldenOutcome {
+    let finish = |io: &mut I, status: NvStatus, step: u32, unload_failed: bool| GoldenOutcome {
         status,
         step,
         fecs_mailbox0: io.read32(FECS_MAILBOX0),
         gr_status: io.read32(GR_STATUS),
+        unload_failed,
     };
     if let Err(st) = validate_regions_gm107(regions) {
         return GoldenOutcome {
@@ -1035,39 +1040,52 @@ pub fn create_golden_diag_gm107<I: Io>(
             step: 0,
             fecs_mailbox0: 0,
             gr_status: 0,
+            unload_failed: false,
         };
     }
     let st = wait_gr_idle(io);
     if st != NvStatus::OK {
-        return finish(io, st, 1);
+        return finish(io, st, 1, false);
     }
     let st = ctxsw_reset_gm107(io);
     if st != NvStatus::OK {
-        return finish(io, st, 2);
+        return finish(io, st, 2, false);
     }
     io.write32(0x40_802c, 1);
     let st = fecs_bind(io, inst_block_phys);
     if st != NvStatus::OK {
-        return finish(io, st, 3);
+        // Bind may have already been accepted by FECS before polling failed; reset ctxsw
+        // and flag `unload_failed` so the caller quiesces GR before releasing scratch state.
+        let diag = finish(io, st, 3, true);
+        let _ = ctxsw_reset_gm107(io);
+        return diag;
     }
     let st = replay_init_lists_gm107(io, regions, global_cbs);
     if st != NvStatus::OK {
-        let diag = finish(io, st, 4);
-        let _ = fecs_unload_ctx(io, inst_block_phys);
+        let mut diag = finish(io, st, 4, false);
+        if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK {
+            diag.unload_failed = true;
+            let _ = ctxsw_reset_gm107(io);
+        }
         return diag;
     }
     let st = fecs_golden_save(io, inst_block_phys);
     if st != NvStatus::OK {
-        let diag = finish(io, st, 5);
-        let _ = fecs_unload_ctx(io, inst_block_phys);
+        let mut diag = finish(io, st, 5, false);
+        if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK {
+            diag.unload_failed = true;
+            let _ = ctxsw_reset_gm107(io);
+        }
         return diag;
     }
     let st = fecs_unload_ctx(io, inst_block_phys);
     if st != NvStatus::OK {
-        return finish(io, st, 6);
+        let diag = finish(io, st, 6, true);
+        let _ = ctxsw_reset_gm107(io);
+        return diag;
     }
     let st = wait_gr_idle(io);
-    finish(io, st, 7)
+    finish(io, st, 7, false)
 }
 
 /// Complete GV100 golden context creation sequence:
@@ -1827,6 +1845,7 @@ mod tests {
         assert_ne!(out.status, NvStatus::OK);
         assert_eq!(out.step, 5);
         assert_eq!(out.fecs_mailbox0, 0xbad0_0001);
+        assert!(!out.unload_failed);
         let save_pos = gr
             .inner
             .writes
@@ -1840,5 +1859,48 @@ mod tests {
             .position(|&w| w == (FECS_METHOD_PUSH, FECS_METHOD_SAVE))
             .expect("bound scratch context unloaded on golden save failure");
         assert!(save_pos < unload_pos);
+
+        // If cleanup unload ALSO fails, `unload_failed` is flagged and `ctxsw_reset_gm107` runs.
+        struct FailSaveAndUnload {
+            inner: FakeGr,
+            last_method: u32,
+        }
+        impl Io for FailSaveAndUnload {
+            fn read32(&mut self, reg: u32) -> u32 {
+                if reg == FECS_MAILBOX0
+                    && matches!(self.last_method, FECS_METHOD_GOLDEN_SAVE | FECS_METHOD_SAVE)
+                {
+                    return 0xbad0_0002;
+                }
+                self.inner.read32(reg)
+            }
+            fn write32(&mut self, reg: u32, val: u32) {
+                if reg == FECS_METHOD_PUSH {
+                    self.last_method = val;
+                }
+                self.inner.write32(reg, val);
+            }
+            fn delay_us(&mut self, us: u32) {
+                self.inner.delay_us(us);
+            }
+        }
+        let mut gr2 = FailSaveAndUnload {
+            inner: FakeGr::new(),
+            last_method: 0,
+        };
+        let out2 = create_golden_diag_gm107(&mut gr2, 0x3f80_0000, &regions, &global_cbs);
+        assert_ne!(out2.status, NvStatus::OK);
+        assert_eq!(out2.step, 5);
+        assert!(out2.unload_failed);
+        let reset_count = gr2
+            .inner
+            .writes
+            .iter()
+            .filter(|&&w| w == (FECS_CTXSW_RESET_CTL, 0x70))
+            .count();
+        assert_eq!(
+            reset_count, 2,
+            "failed cleanup unload must trigger a recovery ctxsw reset"
+        );
     }
 }
