@@ -98,6 +98,13 @@ LEGACY_FAMILY_BUNDLES = {
     "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
 }
 
+# Direct (non-bundled) firmware descriptors required per legacy family:
+#   GM107 (`gm20x.fw`): netlist image `0x1147e08` (71,624 B decoded, 32 regions:
+#     FECS/GPCCS non-secure DMEM/IMEM + sw_bundle_init + sw_ctx_load + sw_non_ctx_load + sw_method_init).
+LEGACY_FAMILY_DIRECT = {
+    "gm20x": (0x1147e08,),
+}
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     existing_stat = None
@@ -334,6 +341,12 @@ def main(argv=None) -> int:
                 rec = descriptor(desc_addr, bundle, word(entry))
                 fam_records.append(rec)
                 fam_seen[desc_addr] = rec
+        for desc_addr in LEGACY_FAMILY_DIRECT.get(family_name, ()):
+            if desc_addr in fam_seen:
+                continue
+            rec = descriptor(desc_addr)
+            fam_records.append(rec)
+            fam_seen[desc_addr] = rec
         blob = pack_container(fam_records)
         out_path = arguments.out.parent / f"{family_name}.fw"
         if arguments.check:

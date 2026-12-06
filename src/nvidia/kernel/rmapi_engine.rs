@@ -480,6 +480,7 @@ pub struct LiveEngine {
     pub bundle_cb_phys: u64,
     pub pagepool_phys: u64,
     pub attrib_cb_phys: u64,
+    pub attrib_cb_size: u32,
     /// Tracking state for clean preemption/unbind on `deactivate()` (unbounded TSG/ChIDs).
     pub used_runlists: u32,
     pub tracked_tsgs: KernelVec<TsgTrack>,
@@ -557,6 +558,7 @@ impl LiveEngine {
             bundle_cb_phys: 0,
             pagepool_phys: 0,
             attrib_cb_phys: 0,
+            attrib_cb_size: GOLDEN_ATTRIB_CB_SIZE,
             used_runlists: 0,
             tracked_tsgs: KernelVec::new(),
             tracked_channels: KernelVec::new(),
@@ -1686,6 +1688,7 @@ impl LiveEngine {
         self.bundle_cb_phys = bundle_phys;
         self.pagepool_phys = pagepool_phys;
         self.attrib_cb_phys = attrib_phys;
+        self.attrib_cb_size = GOLDEN_ATTRIB_CB_SIZE;
 
         self.map_v2_range_in_pde0(pde0, GOLDEN_CTX_VA, ctx_vram, ctx_size)?;
         self.map_v2_range_in_pde0(
@@ -1747,6 +1750,156 @@ impl LiveEngine {
             pagepool_va: GOLDEN_PAGEPOOL_VA,
             attrib_cb_va: GOLDEN_ATTRIB_CB_VA,
             attrib_cb_size: GOLDEN_ATTRIB_CB_SIZE,
+        })
+    }
+
+    /// Builds a 2-level Maxwell MMU v1 page directory in VRAM mapping `ctx_vram`
+    /// and the GM107 global GR circular buffers (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`),
+    /// commits the v1 PDB (`_nv040835rm`), 40-bit VA limit (`_nv040839rm`),
+    /// `NV_RAMIN_ENGINE_WFI_PTR` (`MODE_VIRTUAL = 4`), and `RAMFC + 0xac = 0x3_0000`
+    /// into `scratch_inst`, and invalidates the MMU TLB.
+    #[inline(never)]
+    fn setup_golden_instance_block_v1(
+        &mut self,
+        scratch_inst: u64,
+        ctx_vram: u64,
+        ctx_size: u64,
+    ) -> Option<nv_rs_core::gpu::gr_golden::GlobalCtxBuffers> {
+        const GM107_ATTRIB_CB_SIZE: u32 = 0x20_0000; // 2 MiB (>= 0x13_f800 for 4-5 TPC GM107)
+
+        let mmu_ctrl = self.rd32(0x10_0c80);
+        let big_shift = if mmu_ctrl != u32::MAX && (mmu_ctrl & 1) != 0 {
+            16u8
+        } else {
+            17u8
+        };
+        let pde_shift = big_shift + 10;
+        let root_slots = 1u64 << (40 - pde_shift);
+        let root_bytes = root_slots * 8;
+        // All 4 GOLDEN_* VAs sit in [0x1_0000_0000 .. 0x1_0200_0000) (32 MiB span inside one PDE):
+        // 128K mode (128 MiB/PDE) -> Quarter (32 MiB = 8192 PTEs = 64 KiB);
+        //  64K mode ( 64 MiB/PDE) -> Half    (32 MiB = 8192 PTEs = 64 KiB).
+        let pde_size = if big_shift == 17 {
+            mmu_v1::PdeSize::Quarter
+        } else {
+            mmu_v1::PdeSize::Half
+        };
+        let pt_bytes = 8192u64 * 8;
+
+        let root_vram = self.alloc_vram(root_bytes, 0x1000)?;
+        let pt_vram = self.alloc_vram(pt_bytes, 0x1000)?;
+        self.pramin_zero(root_vram, root_bytes);
+        self.pramin_zero(pt_vram, pt_bytes);
+
+        let pde_idx = GOLDEN_BUNDLE_CB_VA >> pde_shift;
+        let pde = mmu_v1::encode_pde_multi(mmu_v1::PdeMultiParams {
+            aperture_big: mmu_v1::PdeAperture::Invalid,
+            size: pde_size,
+            addr_big: 0,
+            vol_big: false,
+            aperture_small: mmu_v1::PdeAperture::VideoMemory,
+            vol_small: false,
+            addr_small: pt_vram,
+        });
+        self.pramin_write64(root_vram + pde_idx * 8, pde);
+
+        let bundle_phys = self.alloc_vram(u64::from(GOLDEN_BUNDLE_CB_SIZE), 0x1000)?;
+        self.pramin_zero(bundle_phys, u64::from(GOLDEN_BUNDLE_CB_SIZE));
+        let pagepool_phys = self.alloc_vram(GOLDEN_PAGEPOOL_SIZE, 0x1000)?;
+        self.pramin_zero(pagepool_phys, GOLDEN_PAGEPOOL_SIZE);
+        let attrib_bytes = u64::from(GM107_ATTRIB_CB_SIZE);
+        let attrib_phys = self.alloc_vram(attrib_bytes, 0x1000)?;
+        self.pramin_zero(attrib_phys, attrib_bytes);
+        self.bundle_cb_phys = bundle_phys;
+        self.pagepool_phys = pagepool_phys;
+        self.attrib_cb_phys = attrib_phys;
+        self.attrib_cb_size = GM107_ATTRIB_CB_SIZE;
+
+        let pde_base_va = pde_idx << pde_shift;
+        let ranges = [
+            (GOLDEN_CTX_VA, ctx_vram, ctx_size),
+            (
+                GOLDEN_BUNDLE_CB_VA,
+                bundle_phys,
+                u64::from(GOLDEN_BUNDLE_CB_SIZE),
+            ),
+            (GOLDEN_PAGEPOOL_VA, pagepool_phys, GOLDEN_PAGEPOOL_SIZE),
+            (GOLDEN_ATTRIB_CB_VA, attrib_phys, attrib_bytes),
+        ];
+        for (va_start, phys_start, bytes) in ranges {
+            let pages = bytes.div_ceil(0x1000);
+            for p in 0..pages {
+                let va = va_start + p * 0x1000;
+                let slot = (va.checked_sub(pde_base_va)?) >> 12;
+                if slot >= 8192 {
+                    return None;
+                }
+                let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+                    valid: true,
+                    privilege: false,
+                    read_only: false,
+                    encrypted: false,
+                    phys_addr: phys_start + p * 0x1000,
+                    peer_id: 0,
+                    volatile: true,
+                    aperture: mmu_v1::PteAperture::VideoMemory,
+                    lock: false,
+                    kind: 0,
+                    comptagline: 0,
+                    read_disable: false,
+                    write_disable: false,
+                });
+                self.pramin_write64(pt_vram + slot * 8, pte);
+            }
+        }
+
+        let chip = match self.arch_mode {
+            EngineArchMode::Maxwell(id) => id,
+            _ => ChipId::Gm107,
+        };
+        let pdb = mmu_v1::encode_inst_pdb(
+            chip,
+            root_vram,
+            mmu_v1::PdeAperture::VideoMemory,
+            false,
+            big_shift == 16,
+            0,
+            (1u64 << 40) - 1,
+        );
+        self.pramin_write32(scratch_inst + 0x200, pdb.word_200);
+        self.pramin_write32(scratch_inst + 0x204, pdb.word_204);
+        self.pramin_write64(scratch_inst + 0x208, pdb.va_limit_208);
+        let wfi_lo = ((GOLDEN_CTX_VA as u32) & !0xfff) | 0x4;
+        let wfi_hi = ((GOLDEN_CTX_VA >> 32) as u32) & 0xff;
+        self.pramin_write32(scratch_inst + 0x210, wfi_lo);
+        self.pramin_write32(scratch_inst + 0x214, wfi_hi);
+        self.pramin_write32(scratch_inst + 0xac, 0x3_0000);
+        self.flush_bus();
+
+        // Publish VRAM-backed Maxwell MMU v1 PDB (`_nv040940rm` + `_nv040663rm`).
+        if self.wait_pascal_mmu(0x00ff_0000).is_ok() {
+            let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
+                pdb_phys: root_vram,
+                pdb_is_sysmem: false,
+                all_va: true,
+                all_pdb: true,
+                hubtlb_only: false,
+                sys_membar: true,
+                ack_type: 1,
+            });
+            for op in &ops[..2] {
+                self.exec_legacy_mmio(*op);
+            }
+            let _ = self.wait_pascal_mmu(1 << 15);
+            self.flush_bus();
+        }
+
+        Some(nv_rs_core::gpu::gr_golden::GlobalCtxBuffers {
+            bundle_cb_va: GOLDEN_BUNDLE_CB_VA,
+            bundle_cb_size: GOLDEN_BUNDLE_CB_SIZE,
+            pagepool_va: GOLDEN_PAGEPOOL_VA,
+            attrib_cb_va: GOLDEN_ATTRIB_CB_VA,
+            attrib_cb_size: GM107_ATTRIB_CB_SIZE,
         })
     }
 
@@ -2567,6 +2720,22 @@ impl LiveEngine {
                 ScrubCeOutcome::Done => {}
                 ScrubCeOutcome::Unavailable => {
                     self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
+                    if self.arch_mode.is_maxwell() {
+                        // Reset FECS MAIN header words on cloned context (`_nv033210rm` / `_nv031765rm`).
+                        for &(off, val) in &[
+                            (0x10u64, 0u32),
+                            (0x14, 0),
+                            (0x18, 0),
+                            (0x1c, 1),
+                            (0x20, 0),
+                            (0x28, 0),
+                            (0x2c, 0),
+                            (0xf4, 0),
+                            (0xf8, 0),
+                        ] {
+                            self.pramin_write32(vram + off, val);
+                        }
+                    }
                     self.flush_bus();
                 }
                 ScrubCeOutcome::RetirePending => {
@@ -2591,6 +2760,22 @@ impl LiveEngine {
             ScrubCeOutcome::Done => {}
             ScrubCeOutcome::Unavailable => {
                 self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
+                if self.arch_mode.is_maxwell() {
+                    // Reset FECS MAIN header words on cloned context (`_nv033210rm` / `_nv031765rm`).
+                    for &(off, val) in &[
+                        (0x10u64, 0u32),
+                        (0x14, 0),
+                        (0x18, 0),
+                        (0x1c, 1),
+                        (0x20, 0),
+                        (0x28, 0),
+                        (0x2c, 0),
+                        (0xf4, 0),
+                        (0xf8, 0),
+                    ] {
+                        self.pramin_write32(vram + off, val);
+                    }
+                }
                 self.flush_bus();
             }
             ScrubCeOutcome::RetirePending => return Err(NvStatus(0x65)),
@@ -2606,7 +2791,7 @@ impl LiveEngine {
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) referenced by the saved golden context.
     pub fn global_ctx_buffers_phys(&self) -> [(u64, u64, u64); 3] {
-        let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
+        let attrib_bytes = u64::from(self.attrib_cb_size).div_ceil(0x1000) * 0x1000;
         [
             (
                 GOLDEN_BUNDLE_CB_VA,
@@ -3371,6 +3556,7 @@ impl LiveEngine {
         main_ctx_size: u64,
         vram_bytes: u64,
         vram_probed: bool,
+        golden: Option<&nv_rs_core::gpu::gr_golden::GoldenRegions<'_>>,
     ) -> Result<(), i32> {
         self.gpu_id = gpu_id;
         self.pci = pci;
@@ -3415,7 +3601,7 @@ impl LiveEngine {
             self.runlist_pending[rl] = [false; 2];
         }
         let main_sz = if main_ctx_size != 0 {
-            main_ctx_size
+            main_ctx_size.div_ceil(0x1000) * 0x1000
         } else {
             0x18_0000
         };
@@ -3431,8 +3617,41 @@ impl LiveEngine {
         if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
+            if profile.id == ChipId::Gm107 {
+                if let Some(regions) = golden {
+                    self.pramin_write32(ctx_vram + 0x1c, 1);
+                    if let Some(scratch_inst) = self.alloc_vram(0x1000, 0x1000) {
+                        self.pramin_zero(scratch_inst, 0x1000);
+                        if let Some(global_cbs) =
+                            self.setup_golden_instance_block_v1(scratch_inst, ctx_vram, main_sz)
+                        {
+                            let out = nv_rs_core::gpu::gr_golden::create_golden_diag_gm107(
+                                self,
+                                scratch_inst,
+                                regions,
+                                &global_cbs,
+                            );
+                            unsafe {
+                                nv_rs_bringup_note(pci, NOTE_GOLDEN, out.status.0);
+                                nv_rs_bringup_note(pci, NOTE_GOLDEN_STEP, out.step);
+                                nv_rs_bringup_note(pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
+                                nv_rs_bringup_note(pci, NOTE_GOLDEN_STAT, out.gr_status);
+                            }
+                            self.wr32(0x40_0100, 0xffff_ffff);
+                            let ctl = self.rd32(0x40_0500);
+                            if ctl != u32::MAX {
+                                self.wr32(0x40_0500, ctl | 0x0001_0001);
+                            }
+                        }
+                    }
+                    self.flush_bus();
+                }
+            }
         }
         self.active = true;
+        if profile.id == ChipId::Gm107 && golden.is_some() {
+            self.arm_pgraph_irq();
+        }
         Ok(())
     }
 
@@ -4834,6 +5053,7 @@ impl LiveEnginePool {
         main_ctx_size: u64,
         vram_bytes: u64,
         vram_probed: bool,
+        golden: Option<&nv_rs_core::gpu::gr_golden::GoldenRegions<'_>>,
     ) -> Result<(), i32> {
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
@@ -4852,7 +5072,15 @@ impl LiveEnginePool {
             engine.gpu_id = 0;
         }
         let engine = self.engines.iter_mut().find(|e| !e.active && !e.has_pascal_userd_bar1()).ok_or(-28)?;
-        engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
+        engine.activate_legacy(
+            gpu_id,
+            pci,
+            profile,
+            main_ctx_size,
+            vram_bytes,
+            vram_probed,
+            golden,
+        )
     }
 
     /// Runs one dynamic PMU thermal/fan/power/P-state control tick across all active GPUs.
