@@ -28,6 +28,7 @@ use crate::{dma::LinuxDma, firmware_pack::LoadedPack, gpu::LockedGpuRegisters};
 unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    fn nv_rs_os_sleep_us(microseconds: u32);
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
@@ -850,13 +851,20 @@ pub(crate) fn gp104_runtime_vram(
     vbios_devinit::gp104_posted_vram_bytes(guard).map(Some).ok_or(-5)
 }
 
-/// Read ACPI `_ROM` and log `GM108` `BIT 'I'` table pointers for Maxwell 1 devinit.
+/// Read ACPI `_ROM` and run `GM108` `BIT 'I'` cold-boot devinit when needed.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) {
+pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
+    const MAX_POST_DELAY_US: u32 = 5_000_000;
+    let fb_before = guard.read(0x0010_f20c)?;
+    let devinit_done = (guard.read(0x0002_240c)? & 0x2) != 0;
+    if devinit_done && (fb_before >> 20) != 0xbad && fb_before != u32::MAX && fb_before != 0 {
+        return Ok(true);
+    }
+
     let pci = guard.pci_token();
     let Some(mut rom) = HeapBuf::alloc(0x1_0000) else {
-        return;
+        return Ok(false);
     };
     unsafe extern "C" {
         fn nv_rs_rom_acpi_read(
@@ -868,6 +876,7 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) {
         ) -> i32;
     }
     let buf = rom.as_mut_slice();
+    let mut rom_len = 0usize;
     for pg in (0..0x1_0000usize).step_by(4096) {
         let mut st = 0xffffu32;
         let rc = unsafe {
@@ -882,45 +891,72 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) {
         if rc != 0 || st != 0 {
             break;
         }
+        rom_len = pg + 4096;
     }
-    let rom_slice = rom.as_slice();
-    let fb_before = guard.read(0x0010_f20c).unwrap_or(0xdead_beef);
-    let devinit_done = (guard.read(0x0002_240c).unwrap_or(0) & 0x2) != 0;
-    if !devinit_done || (fb_before >> 20) == 0xbad || fb_before == u32::MAX || fb_before == 0 {
-        struct GuardIo<'a> {
-            guard: &'a mut LockedGpuRegisters,
+    if rom_len == 0 {
+        return Ok(false);
+    }
+    let rom_slice = &rom.as_slice()[..rom_len];
+
+    struct GuardIo<'a> {
+        guard: &'a mut LockedGpuRegisters,
+        total_delay_us: u32,
+    }
+    impl nv_rs_core::gpu::maxwell1_devinit::Io for GuardIo<'_> {
+        fn read32(&mut self, reg: u32) -> Result<u32, i32> {
+            self.guard.read(reg)
         }
-        impl nv_rs_core::gpu::maxwell1_devinit::Io for GuardIo<'_> {
-            fn read32(&mut self, reg: u32) -> u32 {
-                self.guard.read(reg).unwrap_or(0)
-            }
-            fn write32(&mut self, reg: u32, val: u32) {
-                let _ = self.guard.write(reg, val);
-            }
-            fn delay_us(&mut self, us: u32) {
-                if us > 0 {
-                    unsafe { nv_rs_os_busy_us(us) };
-                }
-            }
+        fn write32(&mut self, reg: u32, val: u32) -> Result<(), i32> {
+            self.guard.write(reg, val)
         }
-        let mut io = GuardIo { guard };
-        let res = nv_rs_core::gpu::maxwell1_devinit::exec_post(rom_slice, &mut io);
-        let code = match res {
-            Ok(steps) => steps as u32,
-            Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::UnknownOpcode { opcode, offset }) => {
-                0x8000_0000 | (u32::from(opcode) << 16) | u32::from(offset)
+        fn delay_us(&mut self, us: u32) -> Result<(), i32> {
+            if us == 0 {
+                return Ok(());
             }
-            Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::Truncated(off)) => {
-                0x9000_0000 | u32::from(off)
+            let next = self.total_delay_us.saturating_add(us);
+            if next > MAX_POST_DELAY_US {
+                return Err(-110);
             }
-            Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::DepthExceeded(off)) => {
-                0xa000_0000 | u32::from(off)
-            }
-            Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::MissingBitI) => 0xb000_0000,
-        };
-        unsafe {
-            nv_rs_bringup_note(pci, 0x4d31_0000, code);
-            nv_rs_bringup_note(pci, 0x4d31_0001, guard.read(0x0010_f20c).unwrap_or(0xdead_beef));
+            self.total_delay_us = next;
+            unsafe { nv_rs_os_sleep_us(us) };
+            Ok(())
         }
     }
+
+    let mut io = GuardIo {
+        guard,
+        total_delay_us: 0,
+    };
+    let res = nv_rs_core::gpu::maxwell1_devinit::exec_post(rom_slice, &mut io);
+    let code = match res {
+        Ok(steps) => steps as u32,
+        Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::UnknownOpcode { opcode, offset }) => {
+            0x8000_0000 | (u32::from(opcode) << 16) | u32::from(offset)
+        }
+        Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::UnsupportedOpcode { opcode, offset }) => {
+            0xc000_0000 | (u32::from(opcode) << 16) | u32::from(offset)
+        }
+        Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::InvalidOperand { opcode, offset }) => {
+            0xd000_0000 | (u32::from(opcode) << 16) | u32::from(offset)
+        }
+        Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::Truncated(off)) => {
+            0x9000_0000 | u32::from(off)
+        }
+        Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::DepthExceeded(off)) => {
+            0xa000_0000 | u32::from(off)
+        }
+        Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::MissingBitI) => 0xb000_0000,
+        Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::Io(err)) => {
+            0xe000_0000 | ((err as u32) & 0x0fff_ffff)
+        }
+    };
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4d31_0000, code);
+        nv_rs_bringup_note(
+            pci,
+            0x4d31_0001,
+            guard.read(0x0010_f20c).unwrap_or(0xdead_beef),
+        );
+    }
+    Ok(res.is_ok())
 }

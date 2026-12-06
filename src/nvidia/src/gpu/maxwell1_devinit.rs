@@ -6,9 +6,9 @@
 //! `PLLs`, and `PFIFO` out of cold-boot reset.
 
 pub trait Io {
-    fn read32(&mut self, reg: u32) -> u32;
-    fn write32(&mut self, reg: u32, val: u32);
-    fn delay_us(&mut self, us: u32);
+    fn read32(&mut self, reg: u32) -> Result<u32, i32>;
+    fn write32(&mut self, reg: u32, val: u32) -> Result<(), i32>;
+    fn delay_us(&mut self, us: u32) -> Result<(), i32>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,35 +80,39 @@ pub fn parse_init_tables(rom: &[u8]) -> Option<InitTables> {
     let bit_i = find_bit_entry(rom, b'I')?;
     let base = usize::from(bit_i.offset);
     let len = usize::from(bit_i.length);
-    let ptr_at = |rel: usize| -> u16 {
+    if len < 2 {
+        return None;
+    }
+    let script_table = rd16(rom, base)?;
+    let ptr_at = |rel: usize| -> Option<u16> {
         if len >= rel + 2 {
-            rd16(rom, base + rel).unwrap_or(0)
+            rd16(rom, base + rel)
         } else {
-            0
+            Some(0)
         }
     };
     Some(InitTables {
         offset: bit_i.offset,
         length: bit_i.length,
-        script_table: ptr_at(0x00),
-        macro_index_table: ptr_at(0x02),
-        macro_table: ptr_at(0x04),
-        condition_table: ptr_at(0x06),
-        io_condition_table: ptr_at(0x08),
-        io_flag_condition_table: ptr_at(0x0a),
-        function_table: ptr_at(0x0c),
-        extra_script: ptr_at(0x0e),
-        xlat_table: ptr_at(0x10),
+        script_table,
+        macro_index_table: ptr_at(0x02)?,
+        macro_table: ptr_at(0x04)?,
+        condition_table: ptr_at(0x06)?,
+        io_condition_table: ptr_at(0x08)?,
+        io_flag_condition_table: ptr_at(0x0a)?,
+        function_table: ptr_at(0x0c)?,
+        extra_script: ptr_at(0x0e)?,
+        xlat_table: ptr_at(0x10)?,
     })
 }
 
 /// Returns the `index`-th `u16` script pointer from `BIT 'I'` (`0` terminates).
-pub fn init_script_ptr(rom: &[u8], tables: &InitTables, index: usize) -> u16 {
+pub fn init_script_ptr(rom: &[u8], tables: &InitTables, index: usize) -> Result<u16, ExecError> {
     if tables.script_table == 0 {
-        return 0;
+        return Ok(0);
     }
     let off = usize::from(tables.script_table).saturating_add(index.saturating_mul(2));
-    rd16(rom, off).unwrap_or(0)
+    rd16(rom, off).ok_or(ExecError::Truncated(off as u16))
 }
 
 pub fn ramcfg_index(rom: &[u8], strap: u8) -> u8 {
@@ -168,7 +172,10 @@ pub enum ExecError {
     MissingBitI,
     Truncated(u16),
     UnknownOpcode { opcode: u8, offset: u16 },
+    UnsupportedOpcode { opcode: u8, offset: u16 },
+    InvalidOperand { opcode: u8, offset: u16 },
     DepthExceeded(u16),
+    Io(i32),
 }
 
 struct ExecCtx<'a, I: Io> {
@@ -219,42 +226,46 @@ impl<'a, I: Io> ExecCtx<'a, I> {
     }
 
     #[inline]
-    fn rd32_reg(&mut self, reg: u32) -> u32 {
+    fn rd32_reg(&mut self, reg: u32) -> Result<u32, ExecError> {
         if let Some(r) = self.nvreg(reg)
             && self.is_exec()
         {
-            self.io.read32(r)
+            self.io.read32(r).map_err(ExecError::Io)
         } else {
-            0
+            Ok(0)
         }
     }
 
     #[inline]
-    fn wr32_reg(&mut self, reg: u32, val: u32) {
+    fn wr32_reg(&mut self, reg: u32, val: u32) -> Result<(), ExecError> {
         if let Some(r) = self.nvreg(reg)
             && self.is_exec()
         {
-            self.io.write32(r, val);
+            self.io.write32(r, val).map_err(ExecError::Io)
+        } else {
+            Ok(())
         }
     }
 
     #[inline]
-    fn mask_reg(&mut self, reg: u32, mask: u32, val: u32) -> u32 {
+    fn mask_reg(&mut self, reg: u32, mask: u32, val: u32) -> Result<u32, ExecError> {
         if let Some(r) = self.nvreg(reg)
             && self.is_exec()
         {
-            let tmp = self.io.read32(r);
-            self.io.write32(r, (tmp & !mask) | val);
-            tmp
+            let tmp = self.io.read32(r).map_err(ExecError::Io)?;
+            self.io
+                .write32(r, (tmp & !mask) | val)
+                .map_err(ExecError::Io)?;
+            Ok(tmp)
         } else {
-            0
+            Ok(0)
         }
     }
 
-    fn condition_met(&mut self, cond: u8) -> bool {
+    fn condition_met(&mut self, cond: u8) -> Result<bool, ExecError> {
         let tbl = usize::from(self.tables.condition_table);
         if tbl == 0 {
-            return false;
+            return Ok(false);
         }
         let base = tbl + usize::from(cond) * 12;
         let (Some(reg), Some(msk), Some(val)) = (
@@ -262,25 +273,33 @@ impl<'a, I: Io> ExecCtx<'a, I> {
             rd32(self.rom, base + 4),
             rd32(self.rom, base + 8),
         ) else {
-            return false;
+            return Ok(false);
         };
-        (self.rd32_reg(reg) & msk) == val
+        Ok((self.rd32_reg(reg)? & msk) == val)
     }
 
-    fn ram_restrict(&mut self) -> u8 {
+    fn ram_restrict(&mut self) -> Result<u8, ExecError> {
         if self.ramcfg == 0 {
-            let strap = ((self.io.read32(0x10_1000) & 0x3c) >> 2) as u8;
+            let strap = ((self.io.read32(0x0010_1000).map_err(ExecError::Io)? & 0x3c) >> 2) as u8;
             let idx = ramcfg_index(self.rom, strap);
             self.ramcfg = 0x8000_0000 | u32::from(idx);
         }
-        (self.ramcfg & 0x7fff_ffff) as u8
+        Ok((self.ramcfg & 0x7fff_ffff) as u8)
     }
 
-    fn shift_val(val: u32, shift: u8) -> u32 {
+    fn shift_val(val: u32, shift: u8, opcode: u8, offset: u16) -> Result<u32, ExecError> {
         if (shift & 0x80) != 0 {
-            val << (0x100u32 - u32::from(shift))
+            let cnt = 0x100u32 - u32::from(shift);
+            if cnt >= 32 {
+                return Err(ExecError::InvalidOperand { opcode, offset });
+            }
+            Ok(val << cnt)
         } else {
-            val >> u32::from(shift)
+            let cnt = u32::from(shift);
+            if cnt >= 32 {
+                return Err(ExecError::InvalidOperand { opcode, offset });
+            }
+            Ok(val >> cnt)
         }
     }
 
@@ -308,7 +327,8 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                 return Err(ExecError::DepthExceeded(off as u16));
             }
             self.steps += 1;
-            let op = rd8(self.rom, off).ok_or(ExecError::Truncated(off as u16))?;
+            let op_off = off as u16;
+            let op = rd8(self.rom, off).ok_or(ExecError::Truncated(op_off))?;
             match op {
                 0x33 => {
                     // INIT_REPEAT
@@ -343,14 +363,14 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let reg = rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     let mask = rd32(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     off += 9;
-                    self.mask_reg(reg, mask, 0);
+                    self.mask_reg(reg, mask, 0)?;
                 }
                 0x48 => {
                     // INIT_OR_REG
                     let reg = rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     let mask = rd32(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     off += 9;
-                    self.mask_reg(reg, 0, mask);
+                    self.mask_reg(reg, 0, mask)?;
                 }
                 0x56 => {
                     // INIT_CONDITION_TIME
@@ -360,10 +380,10 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     if self.is_exec() {
                         let wait = (u32::from(retry) * 50).min(100);
                         for _ in 0..wait {
-                            if self.condition_met(cond) {
+                            if self.condition_met(cond)? {
                                 break;
                             }
-                            self.io.delay_us(20_000);
+                            self.io.delay_us(20_000).map_err(ExecError::Io)?;
                         }
                     }
                 }
@@ -372,7 +392,9 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let msec = rd16(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     off += 3;
                     if self.is_exec() {
-                        self.io.delay_us(u32::from(msec) * 1000);
+                        self.io
+                            .delay_us(u32::from(msec) * 1000)
+                            .map_err(ExecError::Io)?;
                     }
                 }
                 0x58 => {
@@ -383,7 +405,7 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     for _ in 0..count {
                         let data = rd32(self.rom, off).ok_or(ExecError::Truncated(off as u16))?;
                         off += 4;
-                        self.wr32_reg(base, data);
+                        self.wr32_reg(base, data)?;
                         base = base.wrapping_add(4);
                     }
                 }
@@ -413,8 +435,9 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let dreg = rd32(self.rom, off + 14).ok_or(ExecError::Truncated(off as u16))?;
                     let dmask = rd32(self.rom, off + 18).ok_or(ExecError::Truncated(off as u16))?;
                     off += 22;
-                    let data = Self::shift_val(self.rd32_reg(sreg), shift);
-                    self.mask_reg(dreg, !dmask, (data & smask) ^ sxor);
+                    let raw = self.rd32_reg(sreg)?;
+                    let data = Self::shift_val(raw, shift, op, op_off)?;
+                    self.mask_reg(dreg, !dmask, (data & smask) ^ sxor)?;
                 }
                 0x65 => {
                     // INIT_RESET
@@ -423,20 +446,32 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let data2 = rd32(self.rom, off + 9).ok_or(ExecError::Truncated(off as u16))?;
                     off += 13;
                     self.force_exec(true);
-                    let savepci19 = self.mask_reg(0x0018_4c, 0x0000_0f00, 0);
-                    self.wr32_reg(reg, data1);
-                    self.io.delay_us(10);
-                    self.wr32_reg(reg, data2);
-                    self.wr32_reg(0x0018_4c, savepci19);
-                    self.mask_reg(0x0018_50, 0x0000_0001, 0);
+                    let savepci19 = match self.mask_reg(0x0000_184c, 0x0000_0f00, 0) {
+                        Ok(val) => val,
+                        Err(e) => {
+                            self.force_exec(false);
+                            return Err(e);
+                        }
+                    };
+                    let res = (|| -> Result<(), ExecError> {
+                        self.wr32_reg(reg, data1)?;
+                        self.io.delay_us(10).map_err(ExecError::Io)?;
+                        self.wr32_reg(reg, data2)?;
+                        Ok(())
+                    })();
+                    let restore_res = self.wr32_reg(0x0000_184c, savepci19);
+                    let clear_res = self.mask_reg(0x0000_1850, 0x0000_0001, 0);
                     self.force_exec(false);
+                    res?;
+                    restore_res?;
+                    clear_res?;
                 }
                 0x6b => {
                     // INIT_SUB
                     let index = rd8(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     off += 2;
                     if self.is_exec() {
-                        let addr = init_script_ptr(self.rom, &self.tables, usize::from(index));
+                        let addr = init_script_ptr(self.rom, &self.tables, usize::from(index))?;
                         if addr != 0 {
                             self.exec_script(addr, depth + 1)?;
                         }
@@ -448,7 +483,7 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let mask = rd32(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     let data = rd32(self.rom, off + 9).ok_or(ExecError::Truncated(off as u16))?;
                     off += 13;
-                    self.mask_reg(reg, !mask, data);
+                    self.mask_reg(reg, !mask, data)?;
                 }
                 0x71 => {
                     // INIT_DONE
@@ -464,7 +499,7 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let mask = rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     let val = rd32(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     off += 9;
-                    if (self.rd32_reg(0x10_1000) & mask) != val {
+                    if (self.rd32_reg(0x0010_1000)? & mask) != val {
                         self.set_exec(false);
                     }
                 }
@@ -473,14 +508,14 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let usec = rd16(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     off += 3;
                     if self.is_exec() {
-                        self.io.delay_us(u32::from(usec));
+                        self.io.delay_us(u32::from(usec)).map_err(ExecError::Io)?;
                     }
                 }
                 0x75 => {
                     // INIT_CONDITION
                     let cond = rd8(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     off += 2;
-                    if !self.condition_met(cond) {
+                    if !self.condition_met(cond)? {
                         self.set_exec(false);
                     }
                 }
@@ -489,20 +524,30 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let addr = rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     let data = rd16(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     off += 7;
-                    self.wr32_reg(addr, u32::from(data));
+                    self.wr32_reg(addr, u32::from(data))?;
                 }
                 0x7a => {
                     // INIT_ZM_REG
                     let addr = rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     let mut data = rd32(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     off += 9;
-                    if addr == 0x0002_00 {
+                    if addr == 0x0000_0200 {
                         data |= 0x0000_0001;
                     }
-                    self.wr32_reg(addr, data);
+                    self.wr32_reg(addr, data)?;
                 }
-                0x8c | 0x8d | 0x8e | 0x92 => {
-                    // RESET_BEGUN / RESET_END / GPIO / RESERVED(1B)
+                0x8c | 0x8d | 0x92 => {
+                    // RESET_BEGUN / RESET_END / RESERVED(1B)
+                    off += 1;
+                }
+                0x8e => {
+                    // INIT_GPIO
+                    if self.is_exec() {
+                        return Err(ExecError::UnsupportedOpcode {
+                            opcode: op,
+                            offset: op_off,
+                        });
+                    }
                     off += 1;
                 }
                 0x8f => {
@@ -512,13 +557,19 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let num = rd8(self.rom, off + 6).ok_or(ExecError::Truncated(off as u16))?;
                     off += 7;
                     let count = ramcfg_count(self.rom);
-                    let index = self.ram_restrict();
+                    let index = self.ram_restrict()?;
+                    if self.is_exec() && index >= count {
+                        return Err(ExecError::InvalidOperand {
+                            opcode: op,
+                            offset: op_off,
+                        });
+                    }
                     for _ in 0..num {
                         for j in 0..count {
                             let data = rd32(self.rom, off).ok_or(ExecError::Truncated(off as u16))?;
                             off += 4;
                             if j == index {
-                                self.wr32_reg(addr, data);
+                                self.wr32_reg(addr, data)?;
                             }
                         }
                         addr = addr.wrapping_add(u32::from(incr));
@@ -529,8 +580,8 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let sreg = rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     let dreg = rd32(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     off += 9;
-                    let val = self.rd32_reg(sreg);
-                    self.wr32_reg(dreg, val);
+                    let val = self.rd32_reg(sreg)?;
+                    self.wr32_reg(dreg, val)?;
                 }
                 0x91 => {
                     // INIT_ZM_REG_GROUP
@@ -540,7 +591,7 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     for _ in 0..count {
                         let data = rd32(self.rom, off).ok_or(ExecError::Truncated(off as u16))?;
                         off += 4;
-                        self.wr32_reg(addr, data);
+                        self.wr32_reg(addr, data)?;
                     }
                 }
                 0x96 => {
@@ -553,12 +604,13 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let dmask = rd32(self.rom, off + 12).ok_or(ExecError::Truncated(off as u16))?;
                     let shift = rd8(self.rom, off + 16).ok_or(ExecError::Truncated(off as u16))?;
                     off += 17;
+                    let raw = self.rd32_reg(saddr)?;
                     let idx_off =
-                        (Self::shift_val(self.rd32_reg(saddr), sshift) & u32::from(smask)) as u8;
+                        (Self::shift_val(raw, sshift, op, op_off)? & u32::from(smask)) as u8;
                     let data = u32::from(self.xlat_lookup(index, idx_off))
                         .checked_shl(u32::from(shift))
                         .unwrap_or(0);
-                    self.mask_reg(daddr, !dmask, data);
+                    self.mask_reg(daddr, !dmask, data)?;
                 }
                 0x97 => {
                     // INIT_ZM_MASK_ADD
@@ -566,9 +618,9 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let mask = rd32(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     let add = rd32(self.rom, off + 9).ok_or(ExecError::Truncated(off as u16))?;
                     off += 13;
-                    let cur = self.rd32_reg(addr);
+                    let cur = self.rd32_reg(addr)?;
                     let next = (cur & mask) | (cur.wrapping_add(add) & !mask);
-                    self.wr32_reg(addr, next);
+                    self.wr32_reg(addr, next)?;
                 }
                 0xaa => {
                     // INIT_RESERVED (4 bytes)
@@ -577,6 +629,12 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                 0xa9 => {
                     // INIT_GPIO_NE
                     let count = rd8(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
+                    if self.is_exec() {
+                        return Err(ExecError::UnsupportedOpcode {
+                            opcode: op,
+                            offset: op_off,
+                        });
+                    }
                     off += 2 + usize::from(count);
                 }
                 _ => {
@@ -606,7 +664,7 @@ pub fn exec_post(rom: &[u8], io: &mut impl Io) -> Result<usize, ExecError> {
     };
     let mut idx = 0usize;
     loop {
-        let ptr = init_script_ptr(rom, &tables, idx);
+        let ptr = init_script_ptr(rom, &tables, idx)?;
         if ptr == 0 {
             break;
         }
@@ -632,16 +690,19 @@ mod tests {
     }
 
     impl Io for MockIo {
-        fn read32(&mut self, reg: u32) -> u32 {
-            if reg == 0x10_1000 { self.strap } else { 0 }
+        fn read32(&mut self, reg: u32) -> Result<u32, i32> {
+            Ok(if reg == 0x0010_1000 { self.strap } else { 0 })
         }
-        fn write32(&mut self, reg: u32, val: u32) {
+        fn write32(&mut self, reg: u32, val: u32) -> Result<(), i32> {
             if self.nwrites < self.writes.len() {
                 self.writes[self.nwrites] = (reg, val);
                 self.nwrites += 1;
             }
+            Ok(())
         }
-        fn delay_us(&mut self, _us: u32) {}
+        fn delay_us(&mut self, _us: u32) -> Result<(), i32> {
+            Ok(())
+        }
     }
 
     #[test]
@@ -758,5 +819,189 @@ mod tests {
         assert_eq!(ramcfg_count(&rom), 8);
         assert_eq!(ramcfg_index(&rom, 5), 2);
         assert_eq!(ramcfg_index(&rom, 3), 1);
+    }
+
+    fn make_bit_i_rom(script_off: u16) -> [u8; 256] {
+        let mut rom = [0u8; 256];
+        rom[0x20..0x26].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[0x28] = 12;
+        rom[0x29] = 6;
+        rom[0x2a] = 1;
+        let tok = 0x20 + 12;
+        rom[tok] = b'I';
+        rom[tok + 1] = 2;
+        rom[tok + 2..tok + 4].copy_from_slice(&0x12u16.to_le_bytes());
+        rom[tok + 4..tok + 6].copy_from_slice(&0x60u16.to_le_bytes());
+        rom[0x60..0x62].copy_from_slice(&0x80u16.to_le_bytes());
+        rom[0x80..0x82].copy_from_slice(&script_off.to_le_bytes());
+        rom
+    }
+
+    #[test]
+    fn truncated_script_list_returns_error() {
+        // Script table at 0x80 has 1 pointer (0x90), then ROM ends at 0x82 without a 0 terminator.
+        let mut rom = make_bit_i_rom(0x90);
+        rom[0x90] = 0x71; // INIT_DONE
+        let slice = &rom[..0x82];
+        let tables = parse_init_tables(slice).unwrap();
+        assert_eq!(init_script_ptr(slice, &tables, 0), Ok(0x90));
+        assert_eq!(
+            init_script_ptr(slice, &tables, 1),
+            Err(ExecError::Truncated(0x82))
+        );
+    }
+
+    #[test]
+    fn invalid_shift_count_returns_error_even_when_disabled() {
+        let mut rom = make_bit_i_rom(0x90);
+        // Disable execution via INIT_STRAP_CONDITION (0x101000 & 1 == 1, while strap=0)
+        rom[0x90] = 0x73;
+        rom[0x91..0x95].copy_from_slice(&1u32.to_le_bytes());
+        rom[0x95..0x99].copy_from_slice(&1u32.to_le_bytes());
+        // INIT_COPY_NV_REG with shift = 32 (invalid)
+        rom[0x99] = 0x5f;
+        rom[0x9a..0x9e].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        rom[0x9e] = 32;
+        rom[0xb0] = 0x71;
+
+        let mut io = MockIo {
+            writes: [(0, 0); 8],
+            nwrites: 0,
+            strap: 0,
+        };
+        assert_eq!(
+            exec_post(&rom, &mut io),
+            Err(ExecError::InvalidOperand {
+                opcode: 0x5f,
+                offset: 0x99,
+            })
+        );
+
+        // Also test negative shift -32 (0xe0)
+        rom[0x9e] = 0xe0;
+        assert_eq!(
+            exec_post(&rom, &mut io),
+            Err(ExecError::InvalidOperand {
+                opcode: 0x5f,
+                offset: 0x99,
+            })
+        );
+    }
+
+    #[test]
+    fn gpio_opcodes_return_unsupported_when_active() {
+        let mut rom = make_bit_i_rom(0x90);
+        rom[0x90] = 0x8e; // INIT_GPIO
+        rom[0x91] = 0x71;
+        let mut io = MockIo {
+            writes: [(0, 0); 8],
+            nwrites: 0,
+            strap: 0,
+        };
+        assert_eq!(
+            exec_post(&rom, &mut io),
+            Err(ExecError::UnsupportedOpcode {
+                opcode: 0x8e,
+                offset: 0x90,
+            })
+        );
+
+        rom[0x90] = 0xa9; // INIT_GPIO_NE
+        rom[0x91] = 2;
+        rom[0x94] = 0x71;
+        assert_eq!(
+            exec_post(&rom, &mut io),
+            Err(ExecError::UnsupportedOpcode {
+                opcode: 0xa9,
+                offset: 0x90,
+            })
+        );
+    }
+
+    #[test]
+    fn ram_restrict_rejects_out_of_range_index() {
+        let mut rom = [0u8; 256];
+        rom[0x20..0x26].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[0x28] = 12;
+        rom[0x29] = 6;
+        rom[0x2a] = 2;
+        let tok = 0x20 + 12;
+        rom[tok] = b'I';
+        rom[tok + 1] = 2;
+        rom[tok + 2..tok + 4].copy_from_slice(&0x12u16.to_le_bytes());
+        rom[tok + 4..tok + 6].copy_from_slice(&0x60u16.to_le_bytes());
+        rom[tok + 6] = b'M';
+        rom[tok + 7] = 2;
+        rom[tok + 8..tok + 10].copy_from_slice(&3u16.to_le_bytes());
+        rom[tok + 10..tok + 12].copy_from_slice(&0x74u16.to_le_bytes());
+        rom[0x74] = 2; // ramcfg_count = 2
+        rom[0x60..0x62].copy_from_slice(&0x80u16.to_le_bytes());
+        rom[0x80..0x82].copy_from_slice(&0x90u16.to_le_bytes());
+        // INIT_RAM_RESTRICT_ZM_REG_GROUP(addr=0x100000, incr=4, num=1)
+        rom[0x90] = 0x8f;
+        rom[0x91..0x95].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        rom[0x95] = 4;
+        rom[0x96] = 1;
+        rom[0x9f] = 0x71;
+
+        let mut io = MockIo {
+            writes: [(0, 0); 8],
+            nwrites: 0,
+            strap: 2 << 2, // strap 2 -> index 2 >= count 2
+        };
+        assert_eq!(
+            exec_post(&rom, &mut io),
+            Err(ExecError::InvalidOperand {
+                opcode: 0x8f,
+                offset: 0x90,
+            })
+        );
+    }
+
+    #[test]
+    fn io_failure_propagates_and_reset_cleans_up() {
+        struct FailWriteIo {
+            writes: [(u32, u32); 8],
+            nwrites: usize,
+            fail_reg: u32,
+        }
+        impl Io for FailWriteIo {
+            fn read32(&mut self, reg: u32) -> Result<u32, i32> {
+                Ok(if reg == 0x0000_184c { 0x1234_0500 } else { 0 })
+            }
+            fn write32(&mut self, reg: u32, val: u32) -> Result<(), i32> {
+                if self.nwrites < self.writes.len() {
+                    self.writes[self.nwrites] = (reg, val);
+                    self.nwrites += 1;
+                }
+                if reg == self.fail_reg {
+                    Err(-34)
+                } else {
+                    Ok(())
+                }
+            }
+            fn delay_us(&mut self, _us: u32) -> Result<(), i32> {
+                Ok(())
+            }
+        }
+
+        let mut rom = make_bit_i_rom(0x90);
+        rom[0x90] = 0x65; // INIT_RESET
+        rom[0x91..0x95].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        rom[0x95..0x99].copy_from_slice(&1u32.to_le_bytes());
+        rom[0x99..0x9d].copy_from_slice(&2u32.to_le_bytes());
+        rom[0x9d] = 0x71;
+
+        let mut io = FailWriteIo {
+            writes: [(0, 0); 8],
+            nwrites: 0,
+            fail_reg: 0x0010_0000,
+        };
+        assert_eq!(exec_post(&rom, &mut io), Err(ExecError::Io(-34)));
+        // Verify savepci19 restore (0x184c) and 0x1850 cleanup still ran after 0x100000 failed.
+        assert_eq!(io.writes[0], (0x0000_184c, 0x1234_0000));
+        assert_eq!(io.writes[1], (0x0010_0000, 1));
+        assert_eq!(io.writes[2], (0x0000_184c, 0x1234_0500));
+        assert_eq!(io.writes[3], (0x0000_1850, 0));
     }
 }
