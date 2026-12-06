@@ -1821,7 +1821,7 @@ fn load_gm107_falcon_dmem_imem(
     }
     let imem_blocks = imem_cap & 0xff;
     let imem_limit_bytes = (imem_blocks as usize) << 8;
-    if imem_limit_bytes == 0 || imem.len() > imem_limit_bytes || !imem.len().is_multiple_of(4) {
+    if imem_limit_bytes == 0 || imem.len() > imem_limit_bytes {
         return Err(-22);
     }
 
@@ -1831,7 +1831,7 @@ fn load_gm107_falcon_dmem_imem(
         guard.write(base + 0x1c4, w)?;
     }
 
-    let code_words = imem.len() / 4;
+    let code_words = imem.len().div_ceil(4);
     let padded_bytes = ((imem.len() & !0xff) + 0x200).min(imem_limit_bytes);
     let padded_words = padded_bytes / 4;
 
@@ -1842,7 +1842,14 @@ fn load_gm107_falcon_dmem_imem(
         }
         let w = if idx < code_words {
             let off = idx * 4;
-            u32::from_le_bytes([imem[off], imem[off + 1], imem[off + 2], imem[off + 3]])
+            let byte = |i: usize| -> u32 {
+                if off + i < imem.len() {
+                    u32::from(imem[off + i])
+                } else {
+                    0
+                }
+            };
+            byte(0) | (byte(1) << 8) | (byte(2) << 16) | (byte(3) << 24)
         } else {
             0
         };
@@ -2006,11 +2013,9 @@ fn boot_gm107_gr_nonsecure(
     if fecs_dmem.is_empty()
         || !fecs_dmem.len().is_multiple_of(4)
         || fecs_imem.is_empty()
-        || !fecs_imem.len().is_multiple_of(4)
         || gpccs_dmem.is_empty()
         || !gpccs_dmem.len().is_multiple_of(4)
         || gpccs_imem.is_empty()
-        || !gpccs_imem.len().is_multiple_of(4)
         || bundle_init.is_empty()
         || !bundle_init.len().is_multiple_of(8)
         || ctx_load.is_empty()
@@ -2633,6 +2638,9 @@ fn boot_maxwell_pascal_pre_gsp(
         }
     }
     let mut guard = unsafe { lease.lock_register_io()? };
+    if profile.id == ChipId::Gm108 {
+        crate::devinit_bringup::gm108_probe_bit_i(&mut guard);
+    }
     let _ = crate::gpu_registry::key_for(lease)?;
     PascalFlushOwnerStore::prepare(&mut guard)?;
     let page = match PascalFlushPage::allocate(&mut guard) {
@@ -3430,8 +3438,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             gm107_netlist = Some(alloc);
                         }
                         Err(err) => {
-                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, err as u32) };
-                            return Err(err);
+                            if err == -2
+                                && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm108
+                            {
+                                init_maxwell1_fifo_ce(&mut guard, &mut gm107_quarantine)?;
+                            } else {
+                                unsafe {
+                                    nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, err as u32)
+                                };
+                                return Err(err);
+                            }
                         }
                     }
                 }
