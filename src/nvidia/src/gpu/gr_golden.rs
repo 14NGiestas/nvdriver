@@ -859,7 +859,7 @@ pub fn program_cwd_floorsweep_gm107<I: Io>(io: &mut I, regions: &GoldenRegions<'
     for i in 0..8u32 {
         io.write32(0x40_64d0 + i * 4, 0);
     }
-    io.write32(0x40_6500, 0);
+    io.write32(0x40_6500, 1);
     io.write32(
         CWD_FS,
         (u32::from(regions.tpc_count) << 8) | u32::from(regions.gpc_count),
@@ -881,6 +881,26 @@ pub fn program_cwd_floorsweep_gm107<I: Io>(io: &mut I, regions: &GoldenRegions<'
     }
 }
 
+/// Validates required GM107 netlist init-list regions and record widths before touching GR:
+/// - Required: `sw_ctx_load` (non-empty, 12-byte records), `sw_bundle_init` (non-empty, 8-byte
+///   records), `sw_method_init` (non-empty, 8-byte records), and live GPC/TPC counts.
+/// - Optional on GM107: `sw_veid_bundle_init` (may be empty; if present, must be 8-byte aligned).
+pub fn validate_regions_gm107(regions: &GoldenRegions<'_>) -> Result<(), NvStatus> {
+    if regions.sw_ctx_load.is_empty()
+        || !regions.sw_ctx_load.len().is_multiple_of(12)
+        || regions.sw_bundle_init.is_empty()
+        || !regions.sw_bundle_init.len().is_multiple_of(8)
+        || regions.sw_method_init.is_empty()
+        || !regions.sw_method_init.len().is_multiple_of(8)
+        || !regions.sw_veid_bundle_init.len().is_multiple_of(8)
+        || regions.gpc_count == 0
+        || regions.tpc_count == 0
+    {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    Ok(())
+}
+
 /// GM107 init-list replay (`_nv033275rm` Maxwell 1 variant): replays `sw_ctx_load`,
 /// GM107 global CBs (`program_global_ctx_buffers_gm107`), `program_cwd_floorsweep_gm107`,
 /// `sw_bundle_init`, `sw_method_init`, and `_nv031590rm` (`0x418800`/`0x41be10`).
@@ -889,6 +909,9 @@ pub fn replay_init_lists_gm107<I: Io>(
     regions: &GoldenRegions<'_>,
     global_cbs: &GlobalCtxBuffers,
 ) -> NvStatus {
+    if let Err(st) = validate_regions_gm107(regions) {
+        return st;
+    }
     let st = wait_gr_idle(io);
     if st != NvStatus::OK {
         return st;
@@ -1006,6 +1029,14 @@ pub fn create_golden_diag_gm107<I: Io>(
         fecs_mailbox0: io.read32(FECS_MAILBOX0),
         gr_status: io.read32(GR_STATUS),
     };
+    if let Err(st) = validate_regions_gm107(regions) {
+        return GoldenOutcome {
+            status: st,
+            step: 0,
+            fecs_mailbox0: 0,
+            gr_status: 0,
+        };
+    }
     let st = wait_gr_idle(io);
     if st != NvStatus::OK {
         return finish(io, st, 1);
@@ -1021,11 +1052,15 @@ pub fn create_golden_diag_gm107<I: Io>(
     }
     let st = replay_init_lists_gm107(io, regions, global_cbs);
     if st != NvStatus::OK {
-        return finish(io, st, 4);
+        let diag = finish(io, st, 4);
+        let _ = fecs_unload_ctx(io, inst_block_phys);
+        return diag;
     }
     let st = fecs_golden_save(io, inst_block_phys);
     if st != NvStatus::OK {
-        return finish(io, st, 5);
+        let diag = finish(io, st, 5);
+        let _ = fecs_unload_ctx(io, inst_block_phys);
+        return diag;
     }
     let st = fecs_unload_ctx(io, inst_block_phys);
     if st != NvStatus::OK {
@@ -1570,8 +1605,20 @@ mod tests {
         assert!(!gr.writes.iter().any(|&(r, _)| r == FECS_FORCE_CLK));
         assert!(!gr.writes.iter().any(|&(r, _)| r == GPCCS_FORCE_CLK));
         assert!(!gr.writes.iter().any(|&(r, _)| r == BE_FORCE_CLK));
-        assert!(gr.writes.contains(&(FECS_CTXSW_RESET_CTL, 0x70)));
-        assert!(gr.writes.contains(&(FECS_CTXSW_RESET_CTL, 0x770)));
+        let reset_assert = gr
+            .writes
+            .iter()
+            .position(|&w| w == (FECS_CTXSW_RESET_CTL, 0x70))
+            .expect("reset assert written");
+        let reset_release = gr
+            .writes
+            .iter()
+            .position(|&w| w == (FECS_CTXSW_RESET_CTL, 0x770))
+            .expect("reset release written");
+        assert!(
+            reset_assert < reset_release,
+            "reset assert must precede release"
+        );
 
         // Global circular buffers (`_nv031695rm`, `_nv031693rm`, `_nv031690rm`, `_nv031684rm`).
         assert!(gr.writes.contains(&(SCC_RM_BUNDLE_CB_BASE, 0x0100_0060)));
@@ -1582,26 +1629,216 @@ mod tests {
         assert!(gr.writes.contains(&(0x50_30c0, 0xaa0 * 4)));
         assert!(gr.writes.contains(&(0x50_30e4, 0x1000 * 4)));
 
-        // CWD floorsweep & SM ID table for 1 GPC / 4 TPCs.
+        // CWD floorsweep & SM ID table for 1 GPC / 4 TPCs (`_nv033340rm` writes 1 to 0x406500).
+        assert!(gr.writes.contains(&(0x40_6500, 1)));
         assert!(gr.writes.contains(&(CWD_FS, (4 << 8) | 1)));
         assert!(gr.writes.contains(&(PD_GPC_TPC_ID_BASE, 4)));
         assert!(gr.writes.contains(&(CWD_SM_ID_BASE, 0x0302_0100)));
 
-        // Netlist replay: sw_ctx_load, sw_bundle_init, sw_method_init (`0xb0c0` accepted, `0x1234` skipped).
-        assert!(gr.writes.contains(&(0x40_5000, 0xdead_beef)));
-        assert!(gr.writes.contains(&(FE_BUNDLE_CONFIG, 0x8000_0000)));
-        assert!(gr.writes.contains(&(FE_METHOD_DATA, 0x5555_6666)));
-        assert!(gr.writes.contains(&(FE_METHOD_ADDR, 0x8001_b0c0)));
+        // Netlist replay: sw_ctx_load, sw_bundle_init (while broadcast enabled), sw_method_init.
+        let ctx_load_pos = gr
+            .writes
+            .iter()
+            .position(|&w| w == (0x40_5000, 0xdead_beef))
+            .expect("sw_ctx_load write");
+        let bundle_on = gr
+            .writes
+            .iter()
+            .position(|&w| w == (FE_BUNDLE_CONFIG, 0x8000_0000))
+            .expect("bundle broadcast enabled");
+        let bundle_data = gr
+            .writes
+            .iter()
+            .position(|&w| w == (FE_BUNDLE_DATA, 0x1111_2222))
+            .expect("fixture bundle data written");
+        let bundle_addr = gr
+            .writes
+            .iter()
+            .position(|&w| w == (FE_BUNDLE_ADDR, 0x0001_0004))
+            .expect("fixture bundle addr written");
+        let bundle_off = gr
+            .writes
+            .iter()
+            .skip(bundle_on + 1)
+            .position(|&w| w == (FE_BUNDLE_CONFIG, 0))
+            .map(|off| bundle_on + 1 + off)
+            .expect("bundle broadcast disabled");
+        assert!(
+            ctx_load_pos < bundle_on
+                && bundle_on < bundle_data
+                && bundle_data < bundle_addr
+                && bundle_addr < bundle_off,
+            "bundle data/addr must be submitted while FE_BUNDLE_CONFIG broadcast is enabled"
+        );
+        let method_data = gr
+            .writes
+            .iter()
+            .position(|&w| w == (FE_METHOD_DATA, 0x5555_6666))
+            .expect("method data written");
+        let method_addr = gr
+            .writes
+            .iter()
+            .position(|&w| w == (FE_METHOD_ADDR, 0x8001_b0c0))
+            .expect("method addr written");
+        assert!(bundle_off < method_data && method_data < method_addr);
         assert!(!gr
             .writes
             .iter()
             .any(|&(r, v)| r == FE_METHOD_ADDR && (v as u16) == 0x1234));
 
-        // FECS bind, golden save, and unload.
-        assert!(gr.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_BIND)));
-        assert!(gr
+        // FECS bind, golden save, and unload in exact order.
+        let fecs_bind_pos = gr
             .writes
-            .contains(&(FECS_METHOD_PUSH, FECS_METHOD_GOLDEN_SAVE)));
-        assert!(gr.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_SAVE)));
+            .iter()
+            .position(|&w| w == (FECS_METHOD_PUSH, FECS_METHOD_BIND))
+            .expect("FECS bind pushed");
+        let fecs_golden_pos = gr
+            .writes
+            .iter()
+            .position(|&w| w == (FECS_METHOD_PUSH, FECS_METHOD_GOLDEN_SAVE))
+            .expect("FECS golden save pushed");
+        let fecs_unload_pos = gr
+            .writes
+            .iter()
+            .position(|&w| w == (FECS_METHOD_PUSH, FECS_METHOD_SAVE))
+            .expect("FECS unload pushed");
+        assert!(
+            reset_release < fecs_bind_pos
+                && fecs_bind_pos < ctx_load_pos
+                && method_addr < fecs_golden_pos
+                && fecs_golden_pos < fecs_unload_pos,
+            "FECS bind -> replay -> golden save -> unload ordering violated"
+        );
+    }
+
+    #[test]
+    fn gm107_rejects_missing_or_malformed_required_regions_before_mmio() {
+        let valid_ctx = [0u8; 12];
+        let valid_bundle = [0u8; 8];
+        let valid_methods = [0u8; 8];
+        let mut gpc_tpc_counts = [0u8; 32];
+        gpc_tpc_counts[0] = 4;
+        let global_cbs = GlobalCtxBuffers {
+            bundle_cb_va: 0x1_0000_6000,
+            bundle_cb_size: 0x3000,
+            pagepool_va: 0x1_0020_0000,
+            attrib_cb_va: 0x1_0100_0000,
+            attrib_cb_size: 0x20_0000,
+        };
+        let bad_cases = [
+            GoldenRegions {
+                sw_bundle_init: &valid_bundle,
+                sw_ctx_load: &[],
+                sw_method_init: &valid_methods,
+                sw_veid_bundle_init: &[],
+                gpc_tpc_counts,
+                gpc_count: 1,
+                tpc_count: 4,
+            },
+            GoldenRegions {
+                sw_bundle_init: &valid_bundle,
+                sw_ctx_load: &[0u8; 10],
+                sw_method_init: &valid_methods,
+                sw_veid_bundle_init: &[],
+                gpc_tpc_counts,
+                gpc_count: 1,
+                tpc_count: 4,
+            },
+            GoldenRegions {
+                sw_bundle_init: &[],
+                sw_ctx_load: &valid_ctx,
+                sw_method_init: &valid_methods,
+                sw_veid_bundle_init: &[],
+                gpc_tpc_counts,
+                gpc_count: 1,
+                tpc_count: 4,
+            },
+            GoldenRegions {
+                sw_bundle_init: &valid_bundle,
+                sw_ctx_load: &valid_ctx,
+                sw_method_init: &[0u8; 4],
+                sw_veid_bundle_init: &[],
+                gpc_tpc_counts,
+                gpc_count: 1,
+                tpc_count: 4,
+            },
+        ];
+        for bad in bad_cases {
+            let mut gr = FakeGr::new();
+            let out = create_golden_diag_gm107(&mut gr, 0x3f80_0000, &bad, &global_cbs);
+            assert_eq!(out.status, NvStatus::INVALID_ARGUMENT);
+            assert_eq!(out.step, 0);
+            assert!(
+                gr.writes.is_empty(),
+                "must not touch GR on malformed netlist"
+            );
+        }
+    }
+
+    #[test]
+    fn gm107_golden_save_failure_unloads_bound_scratch_context() {
+        struct FailGoldenSave {
+            inner: FakeGr,
+            last_method: u32,
+        }
+        impl Io for FailGoldenSave {
+            fn read32(&mut self, reg: u32) -> u32 {
+                if reg == FECS_MAILBOX0 && self.last_method == FECS_METHOD_GOLDEN_SAVE {
+                    return 0xbad0_0001;
+                }
+                self.inner.read32(reg)
+            }
+            fn write32(&mut self, reg: u32, val: u32) {
+                if reg == FECS_METHOD_PUSH {
+                    self.last_method = val;
+                }
+                self.inner.write32(reg, val);
+            }
+            fn delay_us(&mut self, us: u32) {
+                self.inner.delay_us(us);
+            }
+        }
+        let ctx_load = [0u8; 12];
+        let bundle = [0u8; 8];
+        let methods = [0u8; 8];
+        let mut gpc_tpc_counts = [0u8; 32];
+        gpc_tpc_counts[0] = 4;
+        let regions = GoldenRegions {
+            sw_bundle_init: &bundle,
+            sw_ctx_load: &ctx_load,
+            sw_method_init: &methods,
+            sw_veid_bundle_init: &[],
+            gpc_tpc_counts,
+            gpc_count: 1,
+            tpc_count: 4,
+        };
+        let global_cbs = GlobalCtxBuffers {
+            bundle_cb_va: 0x1_0000_6000,
+            bundle_cb_size: 0x3000,
+            pagepool_va: 0x1_0020_0000,
+            attrib_cb_va: 0x1_0100_0000,
+            attrib_cb_size: 0x20_0000,
+        };
+        let mut gr = FailGoldenSave {
+            inner: FakeGr::new(),
+            last_method: 0,
+        };
+        let out = create_golden_diag_gm107(&mut gr, 0x3f80_0000, &regions, &global_cbs);
+        assert_ne!(out.status, NvStatus::OK);
+        assert_eq!(out.step, 5);
+        assert_eq!(out.fecs_mailbox0, 0xbad0_0001);
+        let save_pos = gr
+            .inner
+            .writes
+            .iter()
+            .position(|&w| w == (FECS_METHOD_PUSH, FECS_METHOD_GOLDEN_SAVE))
+            .expect("golden save attempted");
+        let unload_pos = gr
+            .inner
+            .writes
+            .iter()
+            .position(|&w| w == (FECS_METHOD_PUSH, FECS_METHOD_SAVE))
+            .expect("bound scratch context unloaded on golden save failure");
+        assert!(save_pos < unload_pos);
     }
 }

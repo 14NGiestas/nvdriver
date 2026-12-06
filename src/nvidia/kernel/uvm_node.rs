@@ -86,6 +86,9 @@ struct SysmemPageTree {
     active: bool,
     v3: bool,
     globals_mapped: bool,
+    /// Non-zero when backed by a live-engine VRAM MMU v1 page directory on Maxwell
+    /// (8192 entries for 128 KiB big-page mode, 16384 for 64 KiB big-page mode).
+    v1_vram_entries: u32,
     /// What unconfirmed channel stops made of it: from `hold_gpu_va_space` on, the file's semaphore pools stay
     /// allocated; once kept (`keep_gpu_va_space`) it has token 0, is never destroyed before module unload, and gets or
     /// loses no file-wide mapping (`TreeHold`).
@@ -106,6 +109,7 @@ impl SysmemPageTree {
             active: false,
             v3: false,
             globals_mapped: false,
+            v1_vram_entries: 0,
             hold: TreeHold::Normal,
             token: 0,
             owner: 0,
@@ -157,6 +161,25 @@ impl SysmemPageTree {
         if self.active && self.token == token {
             return true;
         }
+        match unsafe { rmapi_node::maxwell_v1_big_page_shift(gpu_id) } {
+            Err(()) => return false,
+            Ok(Some(big_shift)) => {
+                let Some((pde, _)) = (unsafe { rmapi_node::uvm_hw_create_vas(gpu_id) }) else {
+                    return false;
+                };
+                self.v3 = false;
+                self.v1_vram_entries = 1u32 << (40 - (big_shift + 10));
+                self.dev = ptr::null_mut();
+                self.token = token;
+                self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+                self.gpu_id = gpu_id;
+                self.root_phys = pde;
+                self.active = true;
+                return true;
+            }
+            Ok(None) => {}
+        }
+        self.v1_vram_entries = 0;
         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
         self.v3 = v3_tables(gpu_id);
         if let Some(root) = self.alloc_page(0) {
@@ -232,6 +255,7 @@ impl SysmemPageTree {
         self.token = 0;
         self.gpu_id = 0;
         self.root_phys = 0;
+        self.v1_vram_entries = 0;
         self.active = false;
         self.globals_mapped = false;
         self.hold = TreeHold::Normal;
@@ -310,6 +334,9 @@ impl SysmemPageTree {
         if !self.active {
             return HugeMapResult::NoMemory;
         }
+        if self.v1_vram_entries != 0 {
+            return HugeMapResult::HasSubtable;
+        }
         let (i3, i2, i1, i0, _) = self.indices(va);
         let Some(p3) = self.pde3_or_alloc(va) else {
             return HugeMapResult::NoMemory;
@@ -373,6 +400,18 @@ impl SysmemPageTree {
         cached: bool,
         kind: u64,
     ) -> bool {
+        if self.v1_vram_entries != 0 {
+            return unsafe {
+                rmapi_node::uvm_hw_map_v1_range_no_flush(
+                    self.gpu_id,
+                    self.root_phys,
+                    va,
+                    phys,
+                    PAGE_4K,
+                    is_video,
+                )
+            };
+        }
         self.write_pte_4k(
             va,
             mmu_v2::make_pte_4k_kind(phys, is_video, prot, cached, kind),
@@ -391,11 +430,20 @@ impl SysmemPageTree {
     }
 
     fn map_sked_reflected_4k(&mut self, va: u64) -> bool {
+        if self.v1_vram_entries != 0 {
+            return false;
+        }
         self.write_pte_4k(va, mmu_v2::make_sked_reflected_pte())
     }
 
     fn unmap_page_4k(&self, va: u64) {
         if !self.active {
+            return;
+        }
+        if self.v1_vram_entries != 0 {
+            unsafe {
+                rmapi_node::uvm_hw_unmap_v1_range(self.gpu_id, self.root_phys, va, PAGE_4K);
+            }
             return;
         }
         let (i3, i2, i1, i0, ip) = self.indices(va);
@@ -413,6 +461,12 @@ impl SysmemPageTree {
 
     fn unmap_range(&self, base: u64, length: u64) {
         if !self.active {
+            return;
+        }
+        if self.v1_vram_entries != 0 {
+            unsafe {
+                rmapi_node::uvm_hw_unmap_v1_range(self.gpu_id, self.root_phys, base, length);
+            }
             return;
         }
         let slice = self.pages.as_slice();
@@ -570,10 +624,14 @@ fn map_peer_bar1(
 }
 
 /// Maps all 4 KiB pages of the 3 global GR circular buffers into `tree`.
+/// Dispatches to the live-engine MMU v1 mapper when `tree` owns a Maxwell VRAM v1 directory.
 /// On OOM, unmaps every page mapped during this attempt and returns `false` so
 /// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry.
 #[inline(never)]
 fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
+    if tree.v1_vram_entries != 0 {
+        return unsafe { rmapi_node::uvm_hw_map_global_ctx_in_pde3(tree.gpu_id, tree.root_phys) };
+    }
     for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
         if va != 0 && phys != 0 && size != 0 {
             let pages = size / PAGE_4K;
@@ -849,6 +907,9 @@ impl Backend for KernelUvmBackend {
         }
         let token = (u64::from(rm.client) << 32) | u64::from(rm.object);
         let gpu_id = unsafe { rmapi_node::gpu_id_of_minor(gpu) }.unwrap_or(0);
+        if unsafe { rmapi_node::maxwell_v1_big_page_shift(gpu_id) }.is_err() {
+            return Ok(Err(status::INVALID_STATE));
+        }
         if alloc_tree(token, gpu_id).is_none() {
             return Ok(Err(status::NO_MEMORY));
         }
@@ -864,6 +925,17 @@ impl Backend for KernelUvmBackend {
         }
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
+        if tree.v1_vram_entries != 0 {
+            return Ok(unsafe {
+                rmapi_node::set_vaspace_page_directory_full(
+                    client,
+                    handle,
+                    Some(tree.root_phys),
+                    tree.v1_vram_entries,
+                    false,
+                )
+            });
+        }
         Ok(unsafe { rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys)) })
     }
 

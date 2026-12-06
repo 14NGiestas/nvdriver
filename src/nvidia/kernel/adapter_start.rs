@@ -1757,15 +1757,17 @@ impl Gm107NetlistAlloc {
             },
         )
         .ok()?;
-        Some(nv_rs_core::gpu::gr_golden::GoldenRegions {
-            sw_bundle_init: parsed.get(4).map_or(&[], |r| r.bytes),
-            sw_ctx_load: parsed.get(5).map_or(&[], |r| r.bytes),
-            sw_method_init: parsed.get(7).map_or(&[], |r| r.bytes),
+        let regions = nv_rs_core::gpu::gr_golden::GoldenRegions {
+            sw_bundle_init: parsed.get(4)?.bytes,
+            sw_ctx_load: parsed.get(5)?.bytes,
+            sw_method_init: parsed.get(7)?.bytes,
             sw_veid_bundle_init: &[],
             gpc_tpc_counts: self.gpc_tpc_counts,
             gpc_count: self.gpc_count,
             tpc_count: self.tpc_count,
-        })
+        };
+        nv_rs_core::gpu::gr_golden::validate_regions_gm107(&regions).ok()?;
+        Some(regions)
     }
 }
 
@@ -1790,16 +1792,20 @@ fn load_gm107_falcon_dmem_imem(
     imem: &[u8],
 ) -> Result<(), i32> {
     // `_nv027341rm` / `_nv029616rm`: non-secure DMEM + IMEM load with auto-increment & tag writes.
+    let imem_blocks = guard.read(imem_size_reg)? & 0xff;
+    let imem_limit_bytes = (imem_blocks as usize) << 8;
+    if imem_limit_bytes == 0 || imem.len() > imem_limit_bytes || !imem.len().is_multiple_of(4) {
+        return Err(-22);
+    }
+
     guard.write(base + 0x1c0, 0x0100_0000)?;
     for chunk in dmem.as_chunks::<4>().0 {
         let w = u32::from_le_bytes(*chunk);
         guard.write(base + 0x1c4, w)?;
     }
 
-    let imem_blocks = guard.read(imem_size_reg)? & 0xff;
-    let imem_limit_bytes = (imem_blocks as usize) << 8;
     let code_words = imem.len() / 4;
-    let padded_bytes = ((imem.len() & !0xff) + 0x200).min(imem_limit_bytes.max(imem.len()));
+    let padded_bytes = ((imem.len() & !0xff) + 0x200).min(imem_limit_bytes);
     let padded_words = padded_bytes / 4;
 
     guard.write(base + 0x180, 0x0100_0000)?;
@@ -1864,7 +1870,29 @@ fn boot_gm107_gr_nonsecure(
     let fecs_imem = parsed.get(1).ok_or(-22)?.bytes;
     let gpccs_dmem = parsed.get(2).ok_or(-22)?.bytes;
     let gpccs_imem = parsed.get(3).ok_or(-22)?.bytes;
+    let bundle_init = parsed.get(4).ok_or(-22)?.bytes;
+    let ctx_load = parsed.get(5).ok_or(-22)?.bytes;
     let non_ctx_load = parsed.get(6).ok_or(-22)?.bytes;
+    let method_init = parsed.get(7).ok_or(-22)?.bytes;
+    if fecs_dmem.is_empty()
+        || !fecs_dmem.len().is_multiple_of(4)
+        || fecs_imem.is_empty()
+        || !fecs_imem.len().is_multiple_of(4)
+        || gpccs_dmem.is_empty()
+        || !gpccs_dmem.len().is_multiple_of(4)
+        || gpccs_imem.is_empty()
+        || !gpccs_imem.len().is_multiple_of(4)
+        || bundle_init.is_empty()
+        || !bundle_init.len().is_multiple_of(8)
+        || ctx_load.is_empty()
+        || !ctx_load.len().is_multiple_of(12)
+        || non_ctx_load.is_empty()
+        || !non_ctx_load.len().is_multiple_of(8)
+        || method_init.is_empty()
+        || !method_init.len().is_multiple_of(8)
+    {
+        return Err(-22);
+    }
 
     // 1. GM107 OBJMC + OBJFIFO::StateLoad (`_nv043609rm`, `_nv028308rm`, `_nv017752rm`,
     //    `_nv027982rm`, `_nv027979rm`, `_nv027753rm`): discover PTOP CE reset bits, reset
@@ -1985,10 +2013,10 @@ fn boot_gm107_gr_nonsecure(
         guard.write(addr, data)?;
     }
 
-    // Read live GM107 GPC/TPC floorsweeping geometry (`0x22430`, `0x22434`, `0x21c04`, `0x21c38`).
+    // Read live GM107 GPC/TPC floorsweeping geometry (`0x22430`, `0x22434`, `0x21c1c`, `0x21c38`).
     let num_gpcs = (guard.read(0x2_2430).unwrap_or(1) & 0x1f).clamp(1, 32);
     let max_tpc_per_gpc = (guard.read(0x2_2434).unwrap_or(5) & 0x1f).clamp(1, 16);
-    let opt_gpc = guard.read(0x2_1c04).unwrap_or(0);
+    let opt_gpc = guard.read(0x2_1c1c).unwrap_or(0);
     let tpc_mask_all = (1u32 << max_tpc_per_gpc) - 1;
     let mut gpc_count = 0u8;
     let mut tpc_count = 0u8;
@@ -2086,7 +2114,7 @@ fn boot_gm107_gr_nonsecure(
             ready = true;
             break;
         }
-        if mb0 == u32::MAX || (mb0 & 0xffff_0000) == 0xbadf_0000 {
+        if mb0 == u32::MAX || (mb0 & 0xfff0_0000) == 0xbad0_0000 {
             return Err(-5);
         }
         unsafe { nv_rs_os_busy_us(5) };
@@ -2111,7 +2139,7 @@ fn boot_gm107_gr_nonsecure(
             init_ok = true;
             break;
         }
-        if mb0 == u32::MAX || (mb0 & 0xffff_0000) == 0xbadf_0000 {
+        if mb0 == u32::MAX || (mb0 & 0xfff0_0000) == 0xbad0_0000 {
             return Err(-5);
         }
         unsafe { nv_rs_os_busy_us(5) };
@@ -2127,7 +2155,10 @@ fn boot_gm107_gr_nonsecure(
     let mut img_sz = 0u32;
     for _ in 0..20_000 {
         let mb0 = guard.read(0x40_9800)?;
-        if mb0 != 0 && mb0 != u32::MAX && (mb0 & 0xffff_0000) != 0xbadf_0000 {
+        if mb0 == u32::MAX || (mb0 & 0xfff0_0000) == 0xbad0_0000 {
+            return Err(-5);
+        }
+        if mb0 != 0 {
             img_sz = mb0;
             break;
         }
@@ -2888,17 +2919,28 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 // GM107/GM108: ACR not supported (`0x56`); boot FECS/GPCCS non-secure from netlist `0x1147e08`.
                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, 0) };
                 if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
-                    if let Ok(loaded) = &legacy_fw {
-                        if let Ok(pack) = loaded.pack() {
-                            match boot_gm107_gr_nonsecure(&mut guard, &pack) {
-                                Ok((sz, alloc)) => {
-                                    gm107_ctx_size = Some(sz);
-                                    gm107_netlist = Some(alloc);
-                                }
-                                Err(err) => {
-                                    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, err as u32) };
-                                }
-                            }
+                    let loaded = match &legacy_fw {
+                        Ok(loaded) => loaded,
+                        Err(_) => {
+                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, (-2i32) as u32) };
+                            return Err(-2);
+                        }
+                    };
+                    let pack = match loaded.pack() {
+                        Ok(pack) => pack,
+                        Err(_) => {
+                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, (-22i32) as u32) };
+                            return Err(-22);
+                        }
+                    };
+                    match boot_gm107_gr_nonsecure(&mut guard, &pack) {
+                        Ok((sz, alloc)) => {
+                            gm107_ctx_size = Some(sz);
+                            gm107_netlist = Some(alloc);
+                        }
+                        Err(err) => {
+                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, err as u32) };
+                            return Err(err);
                         }
                     }
                 }
@@ -2933,7 +2975,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
             if fecs_size >= 0x1000
                 && fecs_size != u32::MAX
-                && (fecs_size & 0xffff_0000) != 0xbadf_0000
+                && (fecs_size & 0xfff0_0000) != 0xbad0_0000
             {
                 // Trigger golden GR context save via FECS when FECS responded with a valid image size.
                 let save_ops = pre_gsp_boot::fecs_method_push_mmio(

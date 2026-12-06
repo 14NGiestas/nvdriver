@@ -189,6 +189,33 @@ def pack_container(recs):
             + bytes(tbl) + bytes(pay))
 
 
+def pack_has_descriptor(path: Path, target_descriptor: int) -> bool:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    if len(data) < 48 or data[:8] != MAGIC:
+        return False
+    version, count = struct.unpack_from("<II", data, 8)
+    if version != 1 or data[16:48] != bytes.fromhex(DIGEST):
+        return False
+    table_end = 48 + 64 * count
+    if table_end > len(data):
+        return False
+    for index in range(count):
+        base = 48 + 64 * index
+        desc, _bundle, _tag, _decoded, stored_bytes, _flags, offset, _rsvd = (
+            struct.unpack_from("<8I", data, base)
+        )
+        if desc != target_descriptor:
+            continue
+        if offset < table_end or offset + stored_bytes > len(data):
+            return False
+        expected_sha = data[base + 32:base + 64]
+        return hashlib.sha256(data[offset:offset + stored_bytes]).digest() == expected_sha
+    return False
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawTextHelpFormatter)
@@ -202,11 +229,20 @@ def parse_args(argv=None):
                         default=ROOT / "reports/gv100-firmware-pack.json")
     parser.add_argument("--check", action="store_true",
                         help="fail if the existing container or manifest would change")
+    parser.add_argument("--has-descriptor", nargs=2, metavar=("PACK", "DESCRIPTOR"),
+                        help="exit 0 if PACK is a valid container holding DESCRIPTOR (hex or decimal), else 1")
     return parser.parse_args(argv)
 
 
 def main(argv=None) -> int:
     arguments = parse_args(argv)
+    if arguments.has_descriptor is not None:
+        pack_path = Path(arguments.has_descriptor[0])
+        try:
+            desc_id = int(arguments.has_descriptor[1], 0)
+        except ValueError:
+            return 1
+        return 0 if pack_has_descriptor(pack_path, desc_id) else 1
     if not arguments.rm_object.is_file():
         raise SystemExit(
             f"kernel object not found: {arguments.rm_object}\n"

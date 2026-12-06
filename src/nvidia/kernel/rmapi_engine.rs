@@ -984,6 +984,129 @@ impl LiveEngine {
         Some(())
     }
 
+    /// Returns the live Maxwell MMU v1 big-page shift (`16` = 64 KiB, `17` = 128 KiB)
+    /// from `NV_PFB_PRI_MMU_CTRL` (`0x100c80`), or `None` if not Maxwell or unreadable.
+    pub(crate) fn maxwell_v1_big_page_shift(&self) -> Option<u8> {
+        if !self.arch_mode.is_maxwell() {
+            return None;
+        }
+        let mmu_ctrl = self.read_pascal_register(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL)?;
+        Some(if (mmu_ctrl & 1) != 0 { 16 } else { 17 })
+    }
+
+    #[inline(never)]
+    fn uvm_clear_v1_ptes(&mut self, pde_root: u64, big_shift: u8, va_base: u64, pages: u64) {
+        for p in 0..pages {
+            let va = va_base + p * 0x1000;
+            let Ok(walk) = mmu_v1::walk_va(va, big_shift) else {
+                continue;
+            };
+            let pde_addr = pde_root + u64::from(walk.pde_index) * 8;
+            let raw_pde = u64::from(self.pramin_read32(pde_addr))
+                | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
+            let dec = mmu_v1::decode_pde_multi(raw_pde);
+            if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory && dec.addr_small != 0 {
+                let max_small_ptes = (1u32 << (big_shift - 2)) >> (dec.size as u32);
+                if walk.small_pte_index < max_small_ptes {
+                    self.pramin_write64(dec.addr_small + u64::from(walk.small_pte_index) * 8, 0);
+                }
+            }
+        }
+    }
+
+    /// Maps a contiguous 4 KiB-aligned range into a Maxwell MMU v1 PDE table in VRAM
+    /// without issuing a TLB flush (caller flushes after batching writes).
+    #[inline(never)]
+    pub fn uvm_map_v1_range_no_flush(
+        &mut self,
+        pde_root: u64,
+        va_base: u64,
+        phys_base: u64,
+        bytes: u64,
+        is_video: bool,
+    ) -> bool {
+        if !self.active || self.pci.is_null() || pde_root == 0 || bytes == 0 {
+            return false;
+        }
+        let Some(big_shift) = self.maxwell_v1_big_page_shift() else {
+            return false;
+        };
+        let full_pt_bytes = 1u64 << (big_shift + 1);
+        let total_pages = bytes.div_ceil(0x1000);
+        for p in 0..total_pages {
+            let va = va_base + p * 0x1000;
+            let Ok(walk) = mmu_v1::walk_va(va, big_shift) else {
+                self.uvm_clear_v1_ptes(pde_root, big_shift, va_base, p);
+                self.flush_bus();
+                return false;
+            };
+            let pde_addr = pde_root + u64::from(walk.pde_index) * 8;
+            let raw_pde = u64::from(self.pramin_read32(pde_addr))
+                | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
+            let dec = mmu_v1::decode_pde_multi(raw_pde);
+            let pt_small = if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
+                && dec.addr_small != 0
+            {
+                let max_small_ptes = (1u32 << (big_shift - 2)) >> (dec.size as u32);
+                if walk.small_pte_index >= max_small_ptes {
+                    self.uvm_clear_v1_ptes(pde_root, big_shift, va_base, p);
+                    self.flush_bus();
+                    return false;
+                }
+                dec.addr_small
+            } else {
+                let Some(pt) = self.alloc_vram(full_pt_bytes, 0x1000) else {
+                    self.uvm_clear_v1_ptes(pde_root, big_shift, va_base, p);
+                    self.flush_bus();
+                    return false;
+                };
+                self.pramin_zero(pt, full_pt_bytes);
+                let mut next = dec;
+                next.size = mmu_v1::PdeSize::Full;
+                next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
+                next.addr_small = pt;
+                next.vol_small = false;
+                self.pramin_write64(pde_addr, mmu_v1::encode_pde_multi(next));
+                pt
+            };
+            let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+                valid: true,
+                privilege: false,
+                read_only: false,
+                encrypted: false,
+                phys_addr: phys_base + p * 0x1000,
+                peer_id: 0,
+                volatile: !is_video,
+                aperture: if is_video {
+                    mmu_v1::PteAperture::VideoMemory
+                } else {
+                    mmu_v1::PteAperture::SysMemCoh
+                },
+                lock: false,
+                kind: mmu_v1::NV_MMU_PTE_KIND_PITCH,
+                comptagline: 0,
+                read_disable: false,
+                write_disable: false,
+            });
+            self.pramin_write64(pt_small + u64::from(walk.small_pte_index) * 8, pte);
+        }
+        self.flush_bus();
+        true
+    }
+
+    /// Clears a 4 KiB-aligned VA range from a Maxwell MMU v1 PDE table in VRAM.
+    #[inline(never)]
+    pub fn uvm_unmap_v1_range(&mut self, pde_root: u64, va_base: u64, bytes: u64) {
+        if !self.active || self.pci.is_null() || pde_root == 0 || bytes == 0 {
+            return;
+        }
+        let Some(big_shift) = self.maxwell_v1_big_page_shift() else {
+            return;
+        };
+        self.uvm_clear_v1_ptes(pde_root, big_shift, va_base, bytes.div_ceil(0x1000));
+        self.flush_bus();
+    }
+
     /// Allocates a live page directory in VRAM:
     /// - Maxwell (`GM107`–`GM206`): 2-level MMU v1 PDE table (`mmu_v1`).
     /// - Pascal (`GP100`–`GP108`) & Volta (`GV100`): 5-level MMU v2 page directory.
@@ -993,9 +1116,12 @@ impl LiveEngine {
             return None;
         }
         if self.arch_mode.is_maxwell() {
-            // Maxwell MMU v1: 2-level 40-bit VA, 8-byte dual PDE table (16 KiB = 2048 PDEs).
-            let pde = self.alloc_vram(0x4000, 0x1000)?;
-            self.pramin_zero(pde, 0x4000);
+            // Maxwell MMU v1: full 40-bit VA 2-level dual PDE table sized for live big_shift
+            // (64 KiB = 8192 PDEs in 128 KiB mode, 128 KiB = 16384 PDEs in 64 KiB mode).
+            let big_shift = self.maxwell_v1_big_page_shift()?;
+            let root_bytes = (1u64 << (40 - (big_shift + 10))) * 8;
+            let pde = self.alloc_vram(root_bytes, 0x1000)?;
+            self.pramin_zero(pde, root_bytes);
             self.flush_bus();
             return Some((pde, pde));
         }
@@ -1031,52 +1157,12 @@ impl LiveEngine {
             return None;
         }
         if self.arch_mode.is_maxwell() {
-            let total_pages = bytes.div_ceil(0x1000);
-            for p in 0..total_pages {
-                let va = va_base + p * 0x1000;
-                let walk = mmu_v1::walk_va(va, 16).ok()?;
-                let pde_addr = pde3 + u64::from(walk.pde_index) * 8;
-                let raw_pde = u64::from(self.pramin_read32(pde_addr))
-                    | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
-                let dec = mmu_v1::decode_pde_multi(raw_pde);
-                let pt_small = if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
-                    && dec.addr_small != 0
-                {
-                    dec.addr_small
-                } else {
-                    // 16384 4K PTEs per 64M PDE = 128 KiB small PT (Full).
-                    let pt = self.alloc_vram(0x2_0000, 0x1000)?;
-                    self.pramin_zero(pt, 0x2_0000);
-                    let mut next = dec;
-                    next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
-                    next.addr_small = pt;
-                    next.vol_small = false;
-                    self.pramin_write64(pde_addr, mmu_v1::encode_pde_multi(next));
-                    pt
-                };
-                let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
-                    valid: true,
-                    privilege: false,
-                    read_only: false,
-                    encrypted: false,
-                    phys_addr: phys_base + p * 0x1000,
-                    peer_id: 0,
-                    volatile: !is_video,
-                    aperture: if is_video {
-                        mmu_v1::PteAperture::VideoMemory
-                    } else {
-                        mmu_v1::PteAperture::SysMemCoh
-                    },
-                    lock: false,
-                    kind: mmu_v1::NV_MMU_PTE_KIND_PITCH,
-                    comptagline: 0,
-                    read_disable: false,
-                    write_disable: false,
-                });
-                self.pramin_write64(pt_small + u64::from(walk.small_pte_index) * 8, pte);
+            if !self.uvm_map_v1_range_no_flush(pde3, va_base, phys_base, bytes, is_video) {
+                return None;
             }
-            self.flush_bus();
             if !self.flush_tlb(pde3) {
+                self.uvm_unmap_v1_range(pde3, va_base, bytes);
+                let _ = self.flush_tlb(pde3);
                 return None;
             }
             return Some(());
@@ -1564,18 +1650,51 @@ impl LiveEngine {
     }
 
     /// Maps the 3 global GR circular buffers (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`)
-    /// referenced by the saved golden context image into a stock-UVM-owned VRAM V2 page
-    /// directory (`pde3`), walking existing PDEs via PRAMIN without clobbering any
-    /// UVM-created entries, then flushes the bus and invalidates the GV100 MMU TLB.
+    /// referenced by the saved golden context image into a VRAM page directory (`pde3`),
+    /// dispatching MMU v1 on Maxwell and MMU v2 on Pascal/Volta without clobbering existing
+    /// entries, then flushes the bus and invalidates the MMU TLB.
     #[inline(never)]
-    pub fn uvm_map_global_ctx_in_pde3(&mut self, pde3: u64) {
+    #[must_use]
+    pub fn uvm_map_global_ctx_in_pde3(&mut self, pde3: u64) -> bool {
         use nv_rs_core::uvm::mmu_v2;
         use nv_rs_core::uvm::va_space::Protection;
 
         if !self.active || self.pci.is_null() || pde3 == 0 {
-            return;
+            return false;
         }
         let globals = self.global_ctx_buffers_phys();
+        if globals
+            .iter()
+            .all(|&(va_base, phys_base, size)| va_base == 0 || phys_base == 0 || size == 0)
+        {
+            return true;
+        }
+        if self.arch_mode.is_maxwell() {
+            for (idx, &(va_base, phys_base, size)) in globals.iter().enumerate() {
+                if va_base == 0 || phys_base == 0 || size == 0 {
+                    continue;
+                }
+                if !self.uvm_map_v1_range_no_flush(pde3, va_base, phys_base, size, true) {
+                    for &(prev_va, prev_phys, prev_sz) in &globals[..idx] {
+                        if prev_va != 0 && prev_phys != 0 && prev_sz != 0 {
+                            self.uvm_unmap_v1_range(pde3, prev_va, prev_sz);
+                        }
+                    }
+                    let _ = self.flush_tlb(pde3);
+                    return false;
+                }
+            }
+            if !self.flush_tlb(pde3) {
+                for &(va_base, phys_base, size) in &globals {
+                    if va_base != 0 && phys_base != 0 && size != 0 {
+                        self.uvm_unmap_v1_range(pde3, va_base, size);
+                    }
+                }
+                let _ = self.flush_tlb(pde3);
+                return false;
+            }
+            return true;
+        }
         for &(va_base, phys_base, size) in &globals {
             if va_base == 0 || phys_base == 0 || size == 0 {
                 continue;
@@ -1591,7 +1710,7 @@ impl LiveEngine {
                     | (u64::from(self.pramin_read32(e3_addr + 4)) << 32);
                 let pde2 = if (e3 & 0x6) == 0 {
                     let Some(pg) = self.alloc_vram(0x1000, 0x1000) else {
-                        return;
+                        return false;
                     };
                     self.pramin_zero(pg, 0x1000);
                     self.pramin_write64(e3_addr, mmu_v2::make_single_pde(pg, true));
@@ -1605,7 +1724,7 @@ impl LiveEngine {
                     | (u64::from(self.pramin_read32(e2_addr + 4)) << 32);
                 let pde1 = if (e2 & 0x6) == 0 {
                     let Some(pg) = self.alloc_vram(0x1000, 0x1000) else {
-                        return;
+                        return false;
                     };
                     self.pramin_zero(pg, 0x1000);
                     self.pramin_write64(e2_addr, mmu_v2::make_single_pde(pg, true));
@@ -1619,7 +1738,7 @@ impl LiveEngine {
                     | (u64::from(self.pramin_read32(e1_addr + 4)) << 32);
                 let pde0 = if (e1 & 0x6) == 0 {
                     let Some(pg) = self.alloc_vram(0x1000, 0x1000) else {
-                        return;
+                        return false;
                     };
                     self.pramin_zero(pg, 0x1000);
                     self.pramin_write64(e1_addr, mmu_v2::make_single_pde(pg, true));
@@ -1633,7 +1752,7 @@ impl LiveEngine {
                     | (u64::from(self.pramin_read32(e0_small_addr + 4)) << 32);
                 let pt = if (e0 & 0x6) == 0 {
                     let Some(pg) = self.alloc_vram(0x1000, 0x1000) else {
-                        return;
+                        return false;
                     };
                     self.pramin_zero(pg, 0x1000);
                     self.pramin_write64(e0_small_addr, mmu_v2::make_dual_pde_small(pg, true));
@@ -1647,7 +1766,7 @@ impl LiveEngine {
             }
         }
         self.flush_bus();
-        let _ = self.flush_tlb(pde3);
+        self.flush_tlb(pde3)
     }
 
     /// Builds a real 5-level GV100 V2 page directory in VRAM mapping `ctx_vram`
@@ -1766,13 +1885,15 @@ impl LiveEngine {
         ctx_size: u64,
     ) -> Option<nv_rs_core::gpu::gr_golden::GlobalCtxBuffers> {
         const GM107_ATTRIB_CB_SIZE: u32 = 0x20_0000; // 2 MiB (>= 0x13_f800 for 4-5 TPC GM107)
+        // Reject oversized FECS context sizes before allocating VRAM or writing PTEs so
+        // the context range [GOLDEN_CTX_VA ..) never overlaps GOLDEN_ATTRIB_CB_VA.
+        const GOLDEN_CTX_MAX: u64 = GOLDEN_ATTRIB_CB_VA - GOLDEN_CTX_VA;
+        let ctx_rounded = ctx_size.checked_add(0xfff).map(|n| n & !0xfff)?;
+        if ctx_rounded == 0 || ctx_rounded > GOLDEN_CTX_MAX {
+            return None;
+        }
 
-        let mmu_ctrl = self.rd32(0x10_0c80);
-        let big_shift = if mmu_ctrl != u32::MAX && (mmu_ctrl & 1) != 0 {
-            16u8
-        } else {
-            17u8
-        };
+        let big_shift = self.maxwell_v1_big_page_shift()?;
         let pde_shift = big_shift + 10;
         let root_slots = 1u64 << (40 - pde_shift);
         let root_bytes = root_slots * 8;
@@ -1810,14 +1931,10 @@ impl LiveEngine {
         let attrib_bytes = u64::from(GM107_ATTRIB_CB_SIZE);
         let attrib_phys = self.alloc_vram(attrib_bytes, 0x1000)?;
         self.pramin_zero(attrib_phys, attrib_bytes);
-        self.bundle_cb_phys = bundle_phys;
-        self.pagepool_phys = pagepool_phys;
-        self.attrib_cb_phys = attrib_phys;
-        self.attrib_cb_size = GM107_ATTRIB_CB_SIZE;
 
         let pde_base_va = pde_idx << pde_shift;
         let ranges = [
-            (GOLDEN_CTX_VA, ctx_vram, ctx_size),
+            (GOLDEN_CTX_VA, ctx_vram, ctx_rounded),
             (
                 GOLDEN_BUNDLE_CB_VA,
                 bundle_phys,
@@ -1877,22 +1994,42 @@ impl LiveEngine {
         self.flush_bus();
 
         // Publish VRAM-backed Maxwell MMU v1 PDB (`_nv040940rm` + `_nv040663rm`).
-        if self.wait_pascal_mmu(0x00ff_0000).is_ok() {
-            let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
-                pdb_phys: root_vram,
-                pdb_is_sysmem: false,
-                all_va: true,
-                all_pdb: true,
-                hubtlb_only: false,
-                sys_membar: true,
-                ack_type: 1,
-            });
-            for op in &ops[..2] {
-                self.exec_legacy_mmio(*op);
-            }
-            let _ = self.wait_pascal_mmu(1 << 15);
-            self.flush_bus();
+        if self.wait_pascal_mmu(0x00ff_0000).is_err() {
+            return None;
         }
+        let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
+            pdb_phys: root_vram,
+            pdb_is_sysmem: false,
+            all_va: true,
+            all_pdb: true,
+            hubtlb_only: false,
+            sys_membar: true,
+            ack_type: 1,
+        });
+        for op in ops {
+            match op {
+                MmioOp::Write32 { reg, val } => {
+                    if self.write_pascal_register(u64::from(reg), val).is_err() {
+                        return None;
+                    }
+                }
+                MmioOp::Poll32 { mask, expect, .. } => {
+                    let v = self.exec_legacy_mmio(op);
+                    if v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000 || (v & mask) != expect {
+                        return None;
+                    }
+                }
+                _ => {
+                    self.exec_legacy_mmio(op);
+                }
+            }
+        }
+        self.flush_bus();
+
+        self.bundle_cb_phys = bundle_phys;
+        self.pagepool_phys = pagepool_phys;
+        self.attrib_cb_phys = attrib_phys;
+        self.attrib_cb_size = GM107_ATTRIB_CB_SIZE;
 
         Some(nv_rs_core::gpu::gr_golden::GlobalCtxBuffers {
             bundle_cb_va: GOLDEN_BUNDLE_CB_VA,
@@ -3614,44 +3751,73 @@ impl LiveEngine {
             alignment: 0x1000,
         };
         self.gr_ctx_count = 2;
+        if profile.id == ChipId::Gm107 {
+            let abort_gm107 = |this: &mut Self, err: i32| -> Result<(), i32> {
+                this.gr_ctx_vram = 0;
+                this.bundle_cb_phys = 0;
+                this.pagepool_phys = 0;
+                this.attrib_cb_phys = 0;
+                this.attrib_cb_size = 0;
+                if this.has_pascal_userd_bar1() {
+                    let _ = this.restore_pascal_userd_bar1();
+                }
+                this.pci = core::ptr::null_mut();
+                if this.pascal_userd_bar1.is_none() {
+                    this.gpu_id = 0;
+                }
+                this.active = false;
+                Err(err)
+            };
+            let Some(regions) = golden else {
+                return abort_gm107(self, -2);
+            };
+            let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) else {
+                return abort_gm107(self, -12);
+            };
+            self.pramin_zero(ctx_vram, main_sz);
+            self.gr_ctx_vram = ctx_vram;
+            self.pramin_write32(ctx_vram + 0x1c, 1);
+            let Some(scratch_inst) = self.alloc_vram(0x1000, 0x1000) else {
+                return abort_gm107(self, -12);
+            };
+            self.pramin_zero(scratch_inst, 0x1000);
+            let Some(global_cbs) =
+                self.setup_golden_instance_block_v1(scratch_inst, ctx_vram, main_sz)
+            else {
+                return abort_gm107(self, -5);
+            };
+            let out = nv_rs_core::gpu::gr_golden::create_golden_diag_gm107(
+                self,
+                scratch_inst,
+                regions,
+                &global_cbs,
+            );
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_GOLDEN, out.status.0);
+                nv_rs_bringup_note(pci, NOTE_GOLDEN_STEP, out.step);
+                nv_rs_bringup_note(pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
+                nv_rs_bringup_note(pci, NOTE_GOLDEN_STAT, out.gr_status);
+            }
+            if out.status != NvStatus::OK {
+                // `create_golden_diag_gm107` already issued `fecs_unload_ctx` when step 4 or 5
+                // failed after FECS bind; do not expose GR or arm PGRAPH IRQs on failure.
+                return abort_gm107(self, -5);
+            }
+            self.wr32(0x40_0100, 0xffff_ffff);
+            let ctl = self.rd32(0x40_0500);
+            if ctl != u32::MAX {
+                self.wr32(0x40_0500, ctl | 0x0001_0001);
+            }
+            self.flush_bus();
+            self.active = true;
+            self.arm_pgraph_irq();
+            return Ok(());
+        }
         if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
-            if profile.id == ChipId::Gm107 {
-                if let Some(regions) = golden {
-                    self.pramin_write32(ctx_vram + 0x1c, 1);
-                    if let Some(scratch_inst) = self.alloc_vram(0x1000, 0x1000) {
-                        self.pramin_zero(scratch_inst, 0x1000);
-                        if let Some(global_cbs) =
-                            self.setup_golden_instance_block_v1(scratch_inst, ctx_vram, main_sz)
-                        {
-                            let out = nv_rs_core::gpu::gr_golden::create_golden_diag_gm107(
-                                self,
-                                scratch_inst,
-                                regions,
-                                &global_cbs,
-                            );
-                            unsafe {
-                                nv_rs_bringup_note(pci, NOTE_GOLDEN, out.status.0);
-                                nv_rs_bringup_note(pci, NOTE_GOLDEN_STEP, out.step);
-                                nv_rs_bringup_note(pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
-                                nv_rs_bringup_note(pci, NOTE_GOLDEN_STAT, out.gr_status);
-                            }
-                            self.wr32(0x40_0100, 0xffff_ffff);
-                            let ctl = self.rd32(0x40_0500);
-                            if ctl != u32::MAX {
-                                self.wr32(0x40_0500, ctl | 0x0001_0001);
-                            }
-                        }
-                    }
-                    self.flush_bus();
-                }
-            }
         }
         self.active = true;
-        if profile.id == ChipId::Gm107 && golden.is_some() {
-            self.arm_pgraph_irq();
-        }
         Ok(())
     }
 

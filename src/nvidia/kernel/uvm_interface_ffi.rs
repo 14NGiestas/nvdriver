@@ -1231,34 +1231,46 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
         }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
+        let mut res_pairs = [(0u32, 0u64); 4];
+        let n = if !resource_ids.is_null() && !resource_vas.is_null() {
+            (count as usize).min(res_pairs.len())
+        } else {
+            0
+        };
+        for (i, slot) in res_pairs.iter_mut().take(n).enumerate() {
+            *slot = (*resource_ids.add(i), *resource_vas.add(i));
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        let bound_info = iface.retained_channel_info(retained_channel);
+        #[cfg(not(nv_rs_edu_guest))]
+        if n > 0 {
+            if let Some((va_space, user_client, user_channel)) = bound_info {
+                if let Some((_, _, pde3, _)) = iface.vas_hw_info(va_space) {
+                    if pde3 != 0 {
+                        let gpu_id =
+                            match crate::rmapi_node::channel_gpu_id(user_client, user_channel) {
+                                Ok(id) => id,
+                                Err(st) => return st.0,
+                            };
+                        if gpu_id != 0
+                            && !crate::rmapi_node::uvm_hw_map_global_ctx_in_pde3(gpu_id, pde3)
+                        {
+                            return nv_rs_core::rmapi::status::NO_MEMORY.0;
+                        }
+                    }
+                }
+            }
+        }
         let st = iface.bind_channel_resources(retained_channel, count);
         if st != NvStatus::OK {
             return st.0;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some((va_space, user_client, user_channel)) =
-            iface.retained_channel_info(retained_channel)
-        {
-            let mut res_pairs = [(0u32, 0u64); 4];
-            let n = if !resource_ids.is_null() && !resource_vas.is_null() {
-                (count as usize).min(res_pairs.len())
-            } else {
-                0
-            };
-            for (i, slot) in res_pairs.iter_mut().take(n).enumerate() {
-                *slot = (*resource_ids.add(i), *resource_vas.add(i));
-            }
-            let (bind_st, gpu_id) =
+        if let Some((_, user_client, user_channel)) = bound_info {
+            let (bind_st, _) =
                 crate::rmapi_node::bind_channel_context(user_client, user_channel, &res_pairs[..n]);
             if bind_st != NvStatus::OK {
                 return bind_st.0;
-            }
-            if n > 0 {
-                if let Some((_, _, pde3, _)) = iface.vas_hw_info(va_space) {
-                    if gpu_id != 0 && pde3 != 0 {
-                        crate::rmapi_node::uvm_hw_map_global_ctx_in_pde3(gpu_id, pde3);
-                    }
-                }
             }
         }
         NvStatus::OK.0

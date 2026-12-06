@@ -2427,16 +2427,101 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(gpu_id: u32, pde3: u64) {
+pub(crate) unsafe fn maxwell_v1_big_page_shift(gpu_id: u32) -> Result<Option<u8>, ()> {
     unsafe {
-        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            eng.uvm_map_global_ctx_in_pde3(pde3);
+        let is_maxwell = if !RMAPI_NODE_PTR.is_null() {
+            (&*RMAPI_NODE_PTR)
+                .gpus
+                .facts(gpu_id)
+                .is_some_and(|f| matches!(f.arch()[0], 0x110 | 0x120))
+        } else {
+            false
+        };
+        if let Some(eng) = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id) {
+            if let Some(shift) = eng.maxwell_v1_big_page_shift() {
+                return Ok(Some(shift));
+            }
+            if is_maxwell {
+                return Err(());
+            }
+            return Ok(None);
+        }
+        if is_maxwell {
+            Err(())
+        } else {
+            Ok(None)
         }
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(_gpu_id: u32, _pde3: u64) {}
+pub(crate) unsafe fn maxwell_v1_big_page_shift(_gpu_id: u32) -> Result<Option<u8>, ()> {
+    Ok(None)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_map_v1_range_no_flush(
+    gpu_id: u32,
+    pde_root: u64,
+    va_base: u64,
+    phys_base: u64,
+    bytes: u64,
+    is_video: bool,
+) -> bool {
+    unsafe {
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(gpu_id)
+            .is_some_and(|eng| {
+                eng.uvm_map_v1_range_no_flush(pde_root, va_base, phys_base, bytes, is_video)
+            })
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_map_v1_range_no_flush(
+    _gpu_id: u32,
+    _pde_root: u64,
+    _va_base: u64,
+    _phys_base: u64,
+    _bytes: u64,
+    _is_video: bool,
+) -> bool {
+    false
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_unmap_v1_range(gpu_id: u32, pde_root: u64, va_base: u64, bytes: u64) {
+    unsafe {
+        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            eng.uvm_unmap_v1_range(pde_root, va_base, bytes);
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_unmap_v1_range(
+    _gpu_id: u32,
+    _pde_root: u64,
+    _va_base: u64,
+    _bytes: u64,
+) {
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[must_use]
+pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(gpu_id: u32, pde3: u64) -> bool {
+    unsafe {
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(gpu_id)
+            .is_some_and(|eng| eng.uvm_map_global_ctx_in_pde3(pde3))
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[must_use]
+pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(_gpu_id: u32, _pde3: u64) -> bool {
+    true
+}
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn is_replayable_fault_buffer_enabled() -> bool {
