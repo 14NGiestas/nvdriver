@@ -1410,7 +1410,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                 crate::rmapi_node::cancel_uvm_channel_initial_root(
                                     root_slot, gpu_id, pde3,
                                 );
-                                iface.retain_unconfirmed_gpfifo_va(gpu_id, gpfifo_va, gpfifo_bytes);
+                                let retained = iface.retain_unconfirmed_gpfifo_va(
+                                    gpu_id,
+                                    gpfifo_va,
+                                    gpfifo_bytes,
+                                );
+                                debug_assert!(retained);
                                 let _ = iface.channel_destroy(h);
                                 return 0x65;
                             }
@@ -1435,9 +1440,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                 gpfifo_va,
                                 gpfifo_bytes,
                             ) {
-                                let _ = iface.free_internal_gpu_va(gpfifo_va, gpfifo_bytes);
+                                let freed = iface.free_internal_gpu_va(gpfifo_va, gpfifo_bytes);
+                                debug_assert!(freed);
                             } else {
-                                iface.retain_unconfirmed_gpfifo_va(gpu_id, gpfifo_va, gpfifo_bytes);
+                                let retained = iface.retain_unconfirmed_gpfifo_va(
+                                    gpu_id,
+                                    gpfifo_va,
+                                    gpfifo_bytes,
+                                );
+                                debug_assert!(retained);
                             }
                             crate::rmapi_node::cancel_uvm_channel_initial_root(
                                 root_slot, gpu_id, pde3,

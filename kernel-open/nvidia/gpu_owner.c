@@ -24,6 +24,7 @@
 #include "gpu_owner.h"
 #ifndef NV_RS_PCI_TEST_EDU
 extern bool nv_rs_rmapi_retry_incomplete_teardown(struct nv_rs_pci *pci);
+extern void nv_rs_gpu_reclaim_pascal_flush(struct nv_rs_pci *pci, bool teardown_ok, int pci_quiesce);
 extern bool nv_rs_uvm_bridge_gpu_uuid_by_id(u32 gpu_id, u8 *uuid_out);
 extern void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid);
 #endif
@@ -1255,6 +1256,7 @@ int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pci
     u32 post_gpu_id = U32_MAX;
     u8 local_uuid[16];
     bool have_uuid = false;
+    bool teardown_ok = false;
 #endif
 
     if (!owner)
@@ -1281,7 +1283,7 @@ int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pci
     wait_operation(owner);
 #ifndef NV_RS_PCI_TEST_EDU
     if (owner->pci) {
-        (void)nv_rs_rmapi_retry_incomplete_teardown(owner->pci);
+        teardown_ok = nv_rs_rmapi_retry_incomplete_teardown(owner->pci);
         post_gpu_id = nv_rs_pci_gpu_id(owner->pci);
     }
 #endif
@@ -1297,6 +1299,10 @@ int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pci
         else if (nv_rs_pci_quiesce_dma(owner->pci) == 0)
             pci_quiesce = 1;
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    if (owner->pci)
+        nv_rs_gpu_reclaim_pascal_flush(owner->pci, teardown_ok, pci_quiesce);
+#endif
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
 #ifndef NV_RS_PCI_TEST_EDU

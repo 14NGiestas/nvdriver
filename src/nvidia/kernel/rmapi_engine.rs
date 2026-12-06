@@ -5259,6 +5259,11 @@ impl LiveEngine {
                         }
                     }
                 }
+                fn read32_diag(&mut self, offset: u32) -> u32 {
+                    self.eng
+                        .read_pci_checked(u64::from(offset))
+                        .unwrap_or(u32::MAX)
+                }
                 fn write32(&mut self, offset: u32, value: u32) {
                     if let Err(err) = self.eng.write_pascal_register(u64::from(offset), value) {
                         if self.first_io_err.is_none() {

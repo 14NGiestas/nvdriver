@@ -1991,6 +1991,9 @@ fn boot_gm107_gr_nonsecure(
         for p in 0..pbdma_count {
             let base = 0x4_0000 + p * 0x2000;
             let cfg = guard.read(base + 0x13c)?;
+            if nv_rs_core::gpu::gr_golden::is_pri_error(cfg) {
+                return Err(-5);
+            }
             guard.write(base + 0x13c, cfg & 0xffff_f7ff)?;
             guard.write(base + 0x108, u32::MAX)?;
             guard.write(base + 0x10c, 0xffff_f7ff)?;
@@ -2006,6 +2009,9 @@ fn boot_gm107_gr_nonsecure(
             guard.write(0x2350 + p * 4, 0x1000_0010)?;
         }
         let tmo_base = guard.read(0x2a04)?;
+        if nv_rs_core::gpu::gr_golden::is_pri_error(tmo_base) {
+            return Err(-5);
+        }
         guard.write(0x2a04, tmo_base | 0x3fff_ffff)?;
         for p in 0..pbdma_count {
             guard.write(0x4_012c + p * 0x2000, 0x3fff_ffff)?;
@@ -2013,10 +2019,11 @@ fn boot_gm107_gr_nonsecure(
         Ok(())
     })();
     if let Err(err) = pfifo_res {
-        // Restore pre-enable `NV_PMC_ENABLE` on every failure exit after PFIFO/CE enable
-        // (including `?` exits and `pbdma_raw`/`PMC_PBDMA` sentinel checks), quarantining
-        // the GPU when restore cannot be confirmed by readback.
-        if !restore_gm107_pmc_enable(guard, pmc) {
+        // Hold PFIFO (bit 8) and copy engines cleanly in reset (`pmc & !fifo_ce_mask`) on every
+        // failure exit after PFIFO/CE enable so PFIFO is never left running with partial interrupt
+        // or PBDMA programming; quarantine the GPU if reset readback cannot be confirmed. A later
+        // boot attempt resets PFIFO through PMC bit 8 and reprograms it cleanly.
+        if !restore_gm107_pmc_enable(guard, pmc & !fifo_ce_mask) {
             *quarantine_out = true;
         }
         return Err(err);
@@ -2630,12 +2637,12 @@ fn boot_maxwell_pascal_pre_gsp(
         }
     }
     let mut guard = unsafe { lease.lock_register_io()? };
-    let owner_slot = crate::gpu_registry::key_for(lease)?.index() as usize;
-    PascalFlushOwnerStore::prepare(owner_slot, &mut guard)?;
-    let page = match PascalFlushPage::allocate(owner_slot, &mut guard) {
+    let _ = crate::gpu_registry::key_for(lease)?;
+    PascalFlushOwnerStore::prepare(&mut guard)?;
+    let page = match PascalFlushPage::allocate(&mut guard) {
         Ok(page) => page,
         Err(error) => {
-            PascalFlushOwnerStore::cancel(owner_slot, guard.pci_token());
+            PascalFlushOwnerStore::cancel(guard.pci_token());
             return Err(error);
         }
     };
@@ -2699,32 +2706,186 @@ fn retire_pascal_flush_page(
 
 #[allow(dead_code)] // backing/mapping tokens document and retain the force-close ownership set
 struct PascalFlushPage {
-    owner_slot: usize,
     pci: *mut core::ffi::c_void,
     dma: crate::dma::LinuxDma,
     backing: nv_rs_core::dma::Backing,
     mapping: nv_rs_core::dma::DeviceMapping,
 }
 
-enum PascalFlushOwnerState {
-    Reserved(*mut core::ffi::c_void),
-    Retiring(*mut core::ffi::c_void),
-    Retained(PascalFlushPage),
-    RetainedConflict(PascalFlushPage, PascalFlushPage),
-    MarkerConflict(*mut core::ffi::c_void, PascalFlushPage),
+trait FlushPageToken {
+    fn pci(&self) -> *mut core::ffi::c_void;
 }
 
-struct PascalFlushOwnerStore(
-    core::cell::UnsafeCell<[Option<PascalFlushOwnerState>; crate::gpu_registry::MAX_GPUS]>,
-);
+impl FlushPageToken for PascalFlushPage {
+    fn pci(&self) -> *mut core::ffi::c_void {
+        self.pci
+    }
+}
+
+enum PascalFlushOwnerState<P> {
+    Reserved(*mut core::ffi::c_void),
+    Retiring(*mut core::ffi::c_void),
+    Retained(P),
+}
+
+impl<P: FlushPageToken> PascalFlushOwnerState<P> {
+    fn pci(&self) -> *mut core::ffi::c_void {
+        match self {
+            Self::Reserved(pci) | Self::Retiring(pci) => *pci,
+            Self::Retained(page) => page.pci(),
+        }
+    }
+}
+
+/// Active per-PCI-binding flush-page ownership table paired with a separate detached
+/// retention table for removed bindings whose hardware quiescence could not be confirmed.
+/// Keying active entries by `pci` (never by `gpu_registry` slot index) ensures a retained
+/// page from a prior binding can never block a recycled registry slot or another GPU.
+struct PascalFlushOwnerTable<P> {
+    active: [Option<PascalFlushOwnerState<P>>; crate::gpu_registry::MAX_GPUS * 2],
+    detached: [Option<P>; crate::gpu_registry::MAX_GPUS],
+}
+
+impl<P> PascalFlushOwnerTable<P> {
+    const fn new() -> Self {
+        Self {
+            active: [const { None }; crate::gpu_registry::MAX_GPUS * 2],
+            detached: [const { None }; crate::gpu_registry::MAX_GPUS],
+        }
+    }
+
+    fn park_detached(&mut self, page: P) -> Option<P> {
+        for slot in self.detached.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(page);
+                return None;
+            }
+        }
+        Some(page)
+    }
+}
+
+impl<P: FlushPageToken> PascalFlushOwnerTable<P> {
+    fn begin_prepare(&mut self, pci: *mut core::ffi::c_void) -> Result<Option<P>, i32> {
+        for slot in self.active.iter_mut() {
+            if slot.as_ref().is_some_and(|state| state.pci() == pci) {
+                return match slot.take() {
+                    Some(PascalFlushOwnerState::Retained(page)) => {
+                        *slot = Some(PascalFlushOwnerState::Retiring(pci));
+                        Ok(Some(page))
+                    }
+                    Some(other) => {
+                        *slot = Some(other);
+                        Err(-16)
+                    }
+                    None => Err(-16),
+                };
+            }
+        }
+        for slot in self.active.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(PascalFlushOwnerState::Reserved(pci));
+                return Ok(None);
+            }
+        }
+        Err(-16)
+    }
+
+    fn cancel(&mut self, pci: *mut core::ffi::c_void) {
+        for slot in self.active.iter_mut() {
+            if matches!(slot, Some(PascalFlushOwnerState::Reserved(owner)) if *owner == pci) {
+                *slot = None;
+                return;
+            }
+        }
+    }
+
+    fn begin_retire(&mut self, pci: *mut core::ffi::c_void) -> Result<(), i32> {
+        for slot in self.active.iter_mut() {
+            if matches!(slot, Some(PascalFlushOwnerState::Reserved(owner)) if *owner == pci) {
+                *slot = Some(PascalFlushOwnerState::Retiring(pci));
+                return Ok(());
+            }
+        }
+        Err(-16)
+    }
+
+    fn retain_reserved(&mut self, page: P) -> Result<(), P> {
+        let pci = page.pci();
+        for slot in self.active.iter_mut() {
+            if matches!(slot, Some(PascalFlushOwnerState::Reserved(owner)) if *owner == pci) {
+                *slot = Some(PascalFlushOwnerState::Retained(page));
+                return Ok(());
+            }
+        }
+        Err(page)
+    }
+
+    fn transition_marker(
+        &mut self,
+        pci: *mut core::ffi::c_void,
+        reserve: bool,
+        retained: Option<P>,
+    ) -> Result<(), (i32, Option<P>)> {
+        for slot in self.active.iter_mut() {
+            if matches!(slot, Some(PascalFlushOwnerState::Retiring(owner)) if *owner == pci) {
+                *slot = retained
+                    .map(PascalFlushOwnerState::Retained)
+                    .or_else(|| reserve.then_some(PascalFlushOwnerState::Reserved(pci)));
+                return Ok(());
+            }
+        }
+        let overflow = retained.and_then(|page| self.park_detached(page));
+        Err((-16, overflow))
+    }
+
+    fn retain_retiring(&mut self, page: P) -> Option<P> {
+        let pci = page.pci();
+        for slot in self.active.iter_mut() {
+            if matches!(slot, Some(PascalFlushOwnerState::Retiring(owner)) if *owner == pci) {
+                *slot = Some(PascalFlushOwnerState::Retained(page));
+                return None;
+            }
+        }
+        if !self
+            .active
+            .iter()
+            .any(|slot| slot.as_ref().is_some_and(|state| state.pci() == pci))
+        {
+            for slot in self.active.iter_mut() {
+                if slot.is_none() {
+                    *slot = Some(PascalFlushOwnerState::Retained(page));
+                    return None;
+                }
+            }
+        }
+        self.park_detached(page)
+    }
+
+    fn take_for_remove(&mut self, pci: *mut core::ffi::c_void) -> Option<P> {
+        for slot in self.active.iter_mut() {
+            if !slot.as_ref().is_some_and(|state| state.pci() == pci) {
+                continue;
+            }
+            match slot.take() {
+                Some(PascalFlushOwnerState::Retained(page)) => return Some(page),
+                Some(PascalFlushOwnerState::Reserved(_))
+                | Some(PascalFlushOwnerState::Retiring(_))
+                | None => {}
+            }
+        }
+        None
+    }
+}
+
+struct PascalFlushOwnerStore(core::cell::UnsafeCell<PascalFlushOwnerTable<PascalFlushPage>>);
 
 // Every access is serialized by the same IRQ-saving registry lock that owns
 // the stable GPU slot index. DMA cleanup and MMIO happen only after releasing it.
 unsafe impl Sync for PascalFlushOwnerStore {}
 
-static PASCAL_FLUSH_OWNERS: PascalFlushOwnerStore = PascalFlushOwnerStore(
-    core::cell::UnsafeCell::new([const { None }; crate::gpu_registry::MAX_GPUS]),
-);
+static PASCAL_FLUSH_OWNERS: PascalFlushOwnerStore =
+    PascalFlushOwnerStore(core::cell::UnsafeCell::new(PascalFlushOwnerTable::new()));
 
 impl PascalFlushOwnerStore {
     fn lock() -> usize {
@@ -2741,33 +2902,19 @@ impl PascalFlushOwnerStore {
         unsafe { nv_rs_gpu_registry_unlock(flags) }
     }
 
-    fn prepare(slot: usize, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    #[inline(never)]
+    fn prepare(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         let pci = guard.pci_token();
         let flags = Self::lock();
-        let slots = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() };
-        let target = &mut slots[slot];
-        let retained = match target.take() {
-            None => {
-                *target = Some(PascalFlushOwnerState::Reserved(pci));
-                None
-            }
-            Some(PascalFlushOwnerState::Retained(page)) if page.pci == pci => {
-                *target = Some(PascalFlushOwnerState::Retiring(pci));
-                Some(page)
-            }
-            Some(state) => {
-                *target = Some(state);
-                Self::unlock(flags);
-                return Err(-16);
-            }
-        };
+        let res = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.begin_prepare(pci);
         Self::unlock(flags);
+        let retained = res?;
         if let Some(page) = retained {
             match page.retire_unreserved(guard) {
-                Ok(()) => Self::transition_marker(slot, pci, true, None)?,
+                Ok(()) => Self::transition_marker(pci, true, None)?,
                 Err(failure) => {
                     let error = failure.error;
-                    Self::transition_marker(slot, pci, false, failure.owner)?;
+                    let _ = Self::transition_marker(pci, false, failure.owner);
                     return Err(error);
                 }
             }
@@ -2775,97 +2922,145 @@ impl PascalFlushOwnerStore {
         Ok(())
     }
 
-    fn cancel(slot: usize, pci: *mut core::ffi::c_void) {
+    fn cancel(pci: *mut core::ffi::c_void) {
         let flags = Self::lock();
-        let target = &mut unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }[slot];
-        if matches!(target, Some(PascalFlushOwnerState::Reserved(owner)) if *owner == pci) {
-            *target = None;
-        }
+        unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.cancel(pci);
         Self::unlock(flags);
     }
 
     fn begin_retire(page: &PascalFlushPage) -> Result<(), i32> {
-        let slot = page.owner_slot;
         let flags = Self::lock();
-        let target = &mut unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }[slot];
-        let result = match target {
-            Some(PascalFlushOwnerState::Reserved(pci)) if *pci == page.pci => {
-                *target = Some(PascalFlushOwnerState::Retiring(page.pci));
-                Ok(())
-            }
-            _ => Err(-16),
-        };
+        let result = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.begin_retire(page.pci);
         Self::unlock(flags);
         result
     }
 
     fn retain_reserved(page: PascalFlushPage) -> Result<(), PascalFlushPage> {
-        let slot = page.owner_slot;
-        let pci = page.pci;
         let flags = Self::lock();
-        let target = &mut unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }[slot];
-        if matches!(target, Some(PascalFlushOwnerState::Reserved(owner)) if *owner == pci) {
-            *target = Some(PascalFlushOwnerState::Retained(page));
-            Self::unlock(flags);
-            return Ok(());
-        }
+        let res = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.retain_reserved(page);
         Self::unlock(flags);
-        Err(page)
+        res
     }
 
     fn transition_marker(
-        slot: usize,
         pci: *mut core::ffi::c_void,
         reserve: bool,
         retained: Option<PascalFlushPage>,
     ) -> Result<(), i32> {
         let flags = Self::lock();
-        let target = &mut unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }[slot];
-        let result = if matches!(target, Some(PascalFlushOwnerState::Retiring(owner)) if *owner == pci)
-        {
-            *target = retained.map(PascalFlushOwnerState::Retained).or_else(|| {
-                reserve.then_some(PascalFlushOwnerState::Reserved(pci))
-            });
-            Ok(())
-        } else {
-            Err(-16)
-        };
+        let res = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }
+            .transition_marker(pci, reserve, retained);
         Self::unlock(flags);
-        result
+        match res {
+            Ok(()) => Ok(()),
+            Err((err, overflow)) => {
+                drop(overflow);
+                Err(err)
+            }
+        }
     }
 
     fn retain_retiring(page: PascalFlushPage) {
-        let slot = page.owner_slot;
-        let pci = page.pci;
         let flags = Self::lock();
-        let target = &mut unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }[slot];
-        *target = match target.take() {
-            Some(PascalFlushOwnerState::Retiring(owner)) if owner == pci => {
-                Some(PascalFlushOwnerState::Retained(page))
-            }
-            Some(PascalFlushOwnerState::Retained(prior)) => {
-                Some(PascalFlushOwnerState::RetainedConflict(prior, page))
-            }
-            Some(PascalFlushOwnerState::Reserved(owner))
-            | Some(PascalFlushOwnerState::Retiring(owner)) => {
-                Some(PascalFlushOwnerState::MarkerConflict(owner, page))
-            }
-            Some(PascalFlushOwnerState::RetainedConflict(first, second)) => {
-                // A conflict state rejects every new prepare, so a third owner
-                // cannot be produced through the serialized runtime path.
-                *target = Some(PascalFlushOwnerState::RetainedConflict(first, second));
-                Self::unlock(flags);
-                return;
-            }
-            Some(PascalFlushOwnerState::MarkerConflict(owner, prior)) => {
-                *target = Some(PascalFlushOwnerState::MarkerConflict(owner, prior));
-                Self::unlock(flags);
-                return;
-            }
-            None => Some(PascalFlushOwnerState::Retained(page)),
-        };
+        let overflow = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.retain_retiring(page);
         Self::unlock(flags);
+        drop(overflow);
     }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn retire_removed_page(
+        mut page: PascalFlushPage,
+        teardown_ok: bool,
+        pci_quiesce: i32,
+    ) -> Result<(), PascalFlushPage> {
+        use nv_rs_core::gpu::acr_inputs::FLUSH_ADDRESS_REGISTER;
+        unsafe extern "C" {
+            fn nv_rs_pci_read32(
+                pci: *mut core::ffi::c_void,
+                offset: u64,
+                value: *mut u32,
+            ) -> i32;
+            fn nv_rs_pci_write32(pci: *mut core::ffi::c_void, offset: u64, value: u32) -> i32;
+        }
+        if pci_quiesce == 2 {
+            // Device is permanently disconnected (`pci_dev_is_disconnected`): it can no
+            // longer reach host memory, so closing the DMA context is safe.
+            return match unsafe { page.dma.force_close() } {
+                Ok(_) => Ok(()),
+                Err(_) => Err(page),
+            };
+        }
+        if pci_quiesce != 1 || !teardown_ok {
+            return Err(page);
+        }
+        let mut idle = 0u32;
+        let idle_ok = unsafe { nv_rs_pci_read32(page.pci, 0x8_8004, &mut idle) } == 0
+            && !nv_rs_core::gpu::gr_golden::is_pri_error(idle)
+            && (idle & 4) == 0;
+        let mut rb = u32::MAX;
+        let cleared = idle_ok
+            && unsafe { nv_rs_pci_write32(page.pci, u64::from(FLUSH_ADDRESS_REGISTER), 0) } == 0
+            && unsafe { nv_rs_pci_read32(page.pci, u64::from(FLUSH_ADDRESS_REGISTER), &mut rb) }
+                == 0
+            && rb == 0;
+        if !cleared {
+            return Err(page);
+        }
+        match unsafe { page.dma.force_close() } {
+            Ok(_) => Ok(()),
+            Err(_) => Err(page),
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn reclaim_for_pci(pci: *mut core::ffi::c_void, teardown_ok: bool, pci_quiesce: i32) {
+        loop {
+            let flags = Self::lock();
+            let taken = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.take_for_remove(pci);
+            Self::unlock(flags);
+            let Some(page) = taken else {
+                break;
+            };
+            if let Err(unreclaimed) = Self::retire_removed_page(page, teardown_ok, pci_quiesce) {
+                let flags = Self::lock();
+                let overflow =
+                    unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.park_detached(unreclaimed);
+                Self::unlock(flags);
+                drop(overflow);
+            }
+        }
+    }
+}
+
+/// PCI-removal cleanup hook invoked from `nv_rs_gpu_owner_remove_quiesce` under
+/// `owner->operation`, right after teardown retry and PCI DMA quiesce and before
+/// `nv_rs_pci_mark_removed`. Frees any retained Pascal/GM107 flush page ONLY when
+/// hardware safety is confirmed (`pci_quiesce == 2` disconnect or `pci_quiesce == 1 &&
+/// teardown_ok` with verified BAR0 clear); otherwise detaches it from active ownership
+/// so recycled `gpu_registry` slots are never blocked.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_gpu_reclaim_pascal_flush(
+    pci: *mut core::ffi::c_void,
+    teardown_ok: bool,
+    pci_quiesce: i32,
+) {
+    if pci.is_null() {
+        return;
+    }
+    PascalFlushOwnerStore::reclaim_for_pci(pci, teardown_ok, pci_quiesce);
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_reclaim_pascal_flush(
+    _pci: *mut core::ffi::c_void,
+    _teardown_ok: bool,
+    _pci_quiesce: i32,
+) {
 }
 
 struct PascalFlushRetireFailure {
@@ -2884,7 +3079,7 @@ impl PascalFlushRetireFailure {
 }
 
 impl PascalFlushPage {
-    fn allocate(owner_slot: usize, guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
+    fn allocate(guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
         use nv_rs_core::dma::Backend;
         use nv_rs_core::gpu::acr_inputs::FLUSH_BYTES;
         let mut dma = unsafe { crate::dma::LinuxDma::from_owned_pci(guard.pci_token(), 32) }
@@ -2910,7 +3105,6 @@ impl PascalFlushPage {
             return Err(-22);
         }
         Ok(Self {
-            owner_slot,
             pci: guard.pci_token(),
             dma,
             backing,
@@ -2935,10 +3129,9 @@ impl PascalFlushPage {
         if let Err(error) = PascalFlushOwnerStore::begin_retire(&self) {
             return Err(PascalFlushRetireFailure { error, owner: Some(self) });
         }
-        let slot = self.owner_slot;
         let pci = self.pci;
         match self.retire_unreserved(guard) {
-            Ok(()) => PascalFlushOwnerStore::transition_marker(slot, pci, false, None)
+            Ok(()) => PascalFlushOwnerStore::transition_marker(pci, false, None)
                 .map_err(|error| PascalFlushRetireFailure { error, owner: None }),
             Err(failure) => Err(failure),
         }
@@ -4038,7 +4231,7 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
 
 #[cfg(test)]
 mod pm_verify_tests {
-    use super::verify_boot0_alive;
+    use super::{verify_boot0_alive, FlushPageToken, PascalFlushOwnerTable};
 
     #[test]
     fn boot0_alive_accepts_exact_match_and_rejects_lost_gpu() {
@@ -4047,5 +4240,67 @@ mod pm_verify_tests {
         assert_eq!(verify_boot0_alive(GV100_BOOT0, u32::MAX), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0x1680_00a1), Err(-19));
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct FakeFlushPage {
+        pci: usize,
+        id: u32,
+    }
+
+    impl FlushPageToken for FakeFlushPage {
+        fn pci(&self) -> *mut core::ffi::c_void {
+            self.pci as *mut core::ffi::c_void
+        }
+    }
+
+    #[test]
+    fn pascal_flush_table_preserves_same_pci_retry_and_never_blocks_new_pci_on_remove() {
+        let mut table = PascalFlushOwnerTable::<FakeFlushPage>::new();
+        let pci_a = 0x1000usize as *mut core::ffi::c_void;
+        let pci_b = 0x2000usize as *mut core::ffi::c_void;
+
+        // First open on pci_a reserves slot, then retains page after unconfirmed teardown.
+        assert_eq!(table.begin_prepare(pci_a), Ok(None));
+        assert_eq!(table.begin_prepare(pci_a), Err(-16));
+        assert!(table
+            .retain_reserved(FakeFlushPage {
+                pci: pci_a as usize,
+                id: 1,
+            })
+            .is_ok());
+
+        // Same-PCI retry retrieves the retained page; if retire fails, it stays retained for retry.
+        let retry1 = table.begin_prepare(pci_a).unwrap().expect("retained page");
+        assert_eq!(retry1.id, 1);
+        assert!(table.transition_marker(pci_a, false, Some(retry1)).is_ok());
+
+        // A second retry on the same PCI token still finds it and transitions to Reserved on Ok.
+        let retry2 = table.begin_prepare(pci_a).unwrap().expect("retained page");
+        assert_eq!(retry2.id, 1);
+        assert!(table.transition_marker(pci_a, true, None).is_ok());
+
+        // Retain again, then simulate PCI removal of pci_a without confirmed safety:
+        // page moves to detached (not freed) while active is completely cleared.
+        assert!(table
+            .retain_reserved(FakeFlushPage {
+                pci: pci_a as usize,
+                id: 2,
+            })
+            .is_ok());
+        // Even before removal finishes, a different PCI token pci_b (recycled registry slot) is
+        // never blocked with -16.
+        assert_eq!(table.begin_prepare(pci_b), Ok(None));
+        table.cancel(pci_b);
+
+        let removed = table.take_for_remove(pci_a).expect("page taken on removal");
+        assert_eq!(removed.id, 2);
+        assert!(table.take_for_remove(pci_a).is_none());
+        assert!(table.park_detached(removed).is_none());
+
+        // Rebind into the same registry slot with a new PCI token pci_b succeeds cleanly.
+        assert_eq!(table.begin_prepare(pci_b), Ok(None));
+        assert!(table.detached.iter().flatten().any(|p| p.id == 2));
+        table.cancel(pci_b);
     }
 }

@@ -104,6 +104,12 @@ pub struct GoldenRegions<'a> {
 /// Register and delay provider for golden context creation.
 pub trait Io {
     fn read32(&mut self, offset: u32) -> u32;
+    /// Non-latching diagnostic register read (defaults to [`Self::read32`]).
+    /// Implementations that latch operational I/O errors override this so post-step
+    /// diagnostic sampling does not reject an otherwise successful golden save.
+    fn read32_diag(&mut self, offset: u32) -> u32 {
+        self.read32(offset)
+    }
     fn write32(&mut self, offset: u32, value: u32);
     fn delay_us(&mut self, microseconds: u32);
 }
@@ -371,14 +377,6 @@ pub fn program_global_ctx_buffers<I: Io>(
     io: &mut I,
     regions: &GoldenRegions<'_>,
     cb: &GlobalCtxBuffers,
-) {
-    let _ = program_global_ctx_buffers_checked(io, regions, cb);
-}
-
-fn program_global_ctx_buffers_checked<I: Io>(
-    io: &mut I,
-    regions: &GoldenRegions<'_>,
-    cb: &GlobalCtxBuffers,
 ) -> NvStatus {
     if cb.bundle_cb_va == 0 || cb.pagepool_va == 0 || cb.attrib_cb_va == 0 {
         return NvStatus::OK;
@@ -452,14 +450,6 @@ fn program_global_ctx_buffers_checked<I: Io>(
 /// - Attrib CB: `attrib_default = 0xaa0`, `attrib_max = 0xff0`, `alpha_default = 0x1000`,
 ///   `alpha_max = 0x1800`, 1 PPC per GPC (`0x405830 = 0x0aa0_1000`, `0x4064c4 = 0x0400_ffff`).
 pub fn program_global_ctx_buffers_gm107<I: Io>(
-    io: &mut I,
-    regions: &GoldenRegions<'_>,
-    cb: &GlobalCtxBuffers,
-) {
-    let _ = program_global_ctx_buffers_gm107_checked(io, regions, cb);
-}
-
-fn program_global_ctx_buffers_gm107_checked<I: Io>(
     io: &mut I,
     regions: &GoldenRegions<'_>,
     cb: &GlobalCtxBuffers,
@@ -727,7 +717,7 @@ pub fn replay_init_lists<I: Io>(
     io.write32(FE_CTXSW_HALT_REG, 0);
 
     // Row 9 & 10: `_nv033774rm(..., 0)` global CBs + `_nv031689rm` per-PPC CBs.
-    let st = program_global_ctx_buffers_checked(io, regions, global_cbs);
+    let st = program_global_ctx_buffers(io, regions, global_cbs);
     if st != NvStatus::OK {
         io.write32(FE_CTXSW_HALT_REG, saved_404154);
         return st;
@@ -848,8 +838,8 @@ pub fn create_golden_diag<I: Io>(
     let finish = |io: &mut I, status: NvStatus, step: u32, unload_failed: bool| GoldenOutcome {
         status,
         step,
-        fecs_mailbox0: io.read32(FECS_MAILBOX0),
-        gr_status: io.read32(GR_STATUS),
+        fecs_mailbox0: io.read32_diag(FECS_MAILBOX0),
+        gr_status: io.read32_diag(GR_STATUS),
         unload_failed,
     };
     let st = wait_gr_idle(io);
@@ -895,12 +885,9 @@ pub fn create_golden_diag<I: Io>(
     // `_nv033702rm`: unload scratch context and clear GR_CUR_CTX valid bit 31.
     let st = fecs_unload_ctx(io, inst_block_phys);
     if st != NvStatus::OK {
-        let mut diag = finish(io, st, 6, true);
-        let reset_ok = ctxsw_reset(io) == NvStatus::OK;
-        let idle_ok = wait_gr_idle(io) == NvStatus::OK;
-        if reset_ok && idle_ok {
-            diag.unload_failed = false;
-        }
+        let diag = finish(io, st, 6, true);
+        let _ = ctxsw_reset(io);
+        let _ = wait_gr_idle(io);
         return diag;
     }
     let st = wait_gr_idle(io);
@@ -1025,7 +1012,7 @@ pub fn replay_init_lists_gm107<I: Io>(
     }
     io.write32(FE_CTXSW_HALT_REG, 0);
 
-    let st = program_global_ctx_buffers_gm107_checked(io, regions, global_cbs);
+    let st = program_global_ctx_buffers_gm107(io, regions, global_cbs);
     if st != NvStatus::OK {
         io.write32(FE_CTXSW_HALT_REG, saved_404154);
         return st;
@@ -1135,8 +1122,8 @@ pub fn create_golden_diag_gm107<I: Io>(
     let finish = |io: &mut I, status: NvStatus, step: u32, unload_failed: bool| GoldenOutcome {
         status,
         step,
-        fecs_mailbox0: io.read32(FECS_MAILBOX0),
-        gr_status: io.read32(GR_STATUS),
+        fecs_mailbox0: io.read32_diag(FECS_MAILBOX0),
+        gr_status: io.read32_diag(GR_STATUS),
         unload_failed,
     };
     if let Err(st) = validate_regions_gm107(regions) {
@@ -2201,6 +2188,165 @@ mod tests {
         assert_eq!(
             io.inner.writes.last().copied(),
             Some((FE_CTXSW_HALT_REG, 0x1800))
+        );
+    }
+
+    #[test]
+    fn create_golden_diag_keeps_unload_failed_after_step6_cur_ctx_pri_error() {
+        let ctx_load = [0u8; 12];
+        let bundle = [0u8; 8];
+        let methods = [0u8; 8];
+        let mut gpc_tpc_counts = [0u8; 32];
+        gpc_tpc_counts[0] = 4;
+        let regions = GoldenRegions {
+            sw_bundle_init: &bundle,
+            sw_ctx_load: &ctx_load,
+            sw_method_init: &methods,
+            sw_veid_bundle_init: &[],
+            gpc_tpc_counts,
+            gpc_count: 1,
+            tpc_count: 4,
+        };
+        let global_cbs = GlobalCtxBuffers::default();
+
+        struct FailStep6CurCtx {
+            inner: FakeGr,
+            saw_save_unload: bool,
+            failed_once: bool,
+        }
+        impl Io for FailStep6CurCtx {
+            fn read32(&mut self, reg: u32) -> u32 {
+                if reg == GR_CUR_CTX && self.saw_save_unload && !self.failed_once {
+                    self.failed_once = true;
+                    return 0xbad0_0001;
+                }
+                self.inner.read32(reg)
+            }
+            fn write32(&mut self, reg: u32, val: u32) {
+                if reg == FECS_METHOD_PUSH && val == FECS_METHOD_SAVE {
+                    self.saw_save_unload = true;
+                }
+                self.inner.write32(reg, val);
+            }
+            fn delay_us(&mut self, us: u32) {
+                self.inner.delay_us(us);
+            }
+        }
+        let mut io = FailStep6CurCtx {
+            inner: FakeGr::new(),
+            saw_save_unload: false,
+            failed_once: false,
+        };
+        let out = create_golden_diag(&mut io, 0x3f80_0000, &regions, &global_cbs);
+        assert_eq!(out.step, 6);
+        assert_eq!(out.status, TIMEOUT);
+        assert!(
+            out.unload_failed,
+            "step-6 unload failure must keep unload_failed set even when ctxsw_reset + wait_gr_idle return OK"
+        );
+        // Recovery ctxsw_reset must still have executed after step-6 unload failure.
+        let reset_count = io
+            .inner
+            .writes
+            .iter()
+            .filter(|&&w| w == (FECS_CTXSW_RESET_CTL, 0x70))
+            .count();
+        assert_eq!(reset_count, 2);
+    }
+
+    #[test]
+    fn create_golden_diag_gm107_uses_non_latching_diag_reads_on_finish() {
+        let ctx_load = [0u8; 12];
+        let bundle = [0u8; 8];
+        let methods = [0u8; 8];
+        let mut gpc_tpc_counts = [0u8; 32];
+        gpc_tpc_counts[0] = 4;
+        let regions = GoldenRegions {
+            sw_bundle_init: &bundle,
+            sw_ctx_load: &ctx_load,
+            sw_method_init: &methods,
+            sw_veid_bundle_init: &[],
+            gpc_tpc_counts,
+            gpc_count: 1,
+            tpc_count: 4,
+        };
+        let global_cbs = GlobalCtxBuffers {
+            bundle_cb_va: 0x1_0000_6000,
+            bundle_cb_size: 0x3000,
+            pagepool_va: 0x1_0020_0000,
+            attrib_cb_va: 0x1_0100_0000,
+            attrib_cb_size: 0x20_0000,
+        };
+
+        struct LatchingTestIo {
+            inner: FakeGr,
+            first_io_err: Option<i32>,
+            diag_reads: u32,
+        }
+        impl Io for LatchingTestIo {
+            fn read32(&mut self, reg: u32) -> u32 {
+                let v = self.inner.read32(reg);
+                if is_pri_error(v) && self.first_io_err.is_none() {
+                    self.first_io_err = Some(-5);
+                }
+                v
+            }
+            fn read32_diag(&mut self, _reg: u32) -> u32 {
+                self.diag_reads += 1;
+                // Transient PRI error on diagnostic read must NOT latch first_io_err.
+                0xbad0_00ff
+            }
+            fn write32(&mut self, reg: u32, val: u32) {
+                self.inner.write32(reg, val);
+            }
+            fn delay_us(&mut self, us: u32) {
+                self.inner.delay_us(us);
+            }
+        }
+        let mut io = LatchingTestIo {
+            inner: FakeGr::new(),
+            first_io_err: None,
+            diag_reads: 0,
+        };
+        let out = create_golden_diag_gm107(&mut io, 0x3f80_0000, &regions, &global_cbs);
+        assert_eq!(out.status, NvStatus::OK);
+        assert_eq!(out.step, 7);
+        assert_eq!(io.diag_reads, 2);
+        assert_eq!(out.fecs_mailbox0, 0xbad0_00ff);
+        assert_eq!(out.gr_status, 0xbad0_00ff);
+        assert_eq!(
+            io.first_io_err, None,
+            "diagnostic read PRI errors must not latch operational first_io_err"
+        );
+
+        // Both public global-buffer helpers return TIMEOUT directly on PRI error.
+        struct PriOnEnable {
+            inner: FakeGr,
+        }
+        impl Io for PriOnEnable {
+            fn read32(&mut self, reg: u32) -> u32 {
+                if reg == 0x41_980c {
+                    return 0xbad0_0001;
+                }
+                self.inner.read32(reg)
+            }
+            fn write32(&mut self, reg: u32, val: u32) {
+                self.inner.write32(reg, val);
+            }
+            fn delay_us(&mut self, us: u32) {
+                self.inner.delay_us(us);
+            }
+        }
+        let mut pri_io = PriOnEnable {
+            inner: FakeGr::new(),
+        };
+        assert_eq!(
+            program_global_ctx_buffers(&mut pri_io, &regions, &global_cbs),
+            TIMEOUT
+        );
+        assert_eq!(
+            program_global_ctx_buffers_gm107(&mut pri_io, &regions, &global_cbs),
+            TIMEOUT
         );
     }
 }
