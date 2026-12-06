@@ -942,7 +942,12 @@ def audit_gsp_rm_rpcs(open_gpu_root: pathlib.Path) -> list[dict]:
 
     # Collect bare-metal GSP-RM (IS_GSP_CLIENT) RPC names from OpenRM rpc.c + kernel_gsp*.c
     rpc_c_path = open_gpu_root / "src" / "nvidia" / "src" / "kernel" / "vgpu" / "rpc.c"
-    rpc_c = rpc_c_path.read_text(errors="ignore") if rpc_c_path.exists() else ""
+    gsp_dir = open_gpu_root / "src" / "nvidia" / "src" / "kernel" / "gpu" / "gsp"
+    if not rpc_c_path.exists() or not gsp_dir.exists():
+        raise RuntimeError(
+            f"Missing OpenRM GSP RPC sources under --open-gpu-root: {rpc_c_path}, {gsp_dir}"
+        )
+    rpc_c = rpc_c_path.read_text(errors="ignore")
     gsp_client_rpcs: set[str] = set()
     for fn in re.split(r"\n(?=NV_STATUS\s+rpc\w+)", rpc_c):
         m_all = re.findall(r"NV_VGPU_MSG_FUNCTION_(\w+)", fn)
@@ -955,12 +960,10 @@ def audit_gsp_rm_rpcs(open_gpu_root: pathlib.Path) -> list[dict]:
             or "GET_GSP_STATIC_INFO" in fn
         ):
             gsp_client_rpcs.update(m_all)
-    gsp_dir = open_gpu_root / "src" / "nvidia" / "src" / "kernel" / "gpu" / "gsp"
-    if gsp_dir.exists():
-        for p in gsp_dir.rglob("*.c"):
-            for name in re.findall(r"NV_VGPU_MSG_FUNCTION_(\w+)", p.read_text(errors="ignore")):
-                if name not in ("NUM_FUNCTIONS", "NOP"):
-                    gsp_client_rpcs.add(name)
+    for p in gsp_dir.rglob("*.c"):
+        for name in re.findall(r"NV_VGPU_MSG_FUNCTION_(\w+)", p.read_text(errors="ignore")):
+            if name not in ("NUM_FUNCTIONS", "NOP"):
+                gsp_client_rpcs.add(name)
 
     our_gsp_files = [
         ROOT / "src" / "nvidia" / "src" / "gpu" / "ga10x_gsp.rs",
@@ -1016,19 +1019,14 @@ def audit_gsp_rm_rpcs(open_gpu_root: pathlib.Path) -> list[dict]:
     }
 
     entries = []
-    # 1. All X(UNIT, RPC, VAL) functions (580.178.04: 0..=230; 620.x additions: > 230)
+    # 1. All X(UNIT, RPC, VAL) functions (580.178.04: 0..=227; 620.x additions: >= 228)
     for unit, name, val_s, tail in re.findall(
         r"^\s*X\s*\(\s*(\w+)\s*,\s*(\w+)\s*,\s*(\d+)\s*\)(.*)$", rpc_h, re.M
     ):
         val = int(val_s)
         is_dep = "deprecated" in tail.lower()
-        prefix = "r620_rpc" if val > 230 else "rpc"
-        if is_dep:
-            status = "INTENTIONALLY_EXCLUDED"
-            rust_loc = None
-            verif = None
-            note = f"Deprecated in rpc_global_enums.h ({unit})"
-        elif name in excluded_gsp_rpcs:
+        prefix = "r620_rpc" if val >= 228 else "rpc"
+        if name in excluded_gsp_rpcs:
             status = "INTENTIONALLY_EXCLUDED"
             rust_loc = None
             verif = None
@@ -1038,6 +1036,11 @@ def audit_gsp_rm_rpcs(open_gpu_root: pathlib.Path) -> list[dict]:
             rust_loc = "src/nvidia/src/gpu/ga10x_gsp.rs + src/nvidia/kernel/ga10x_gsp.rs"
             verif = "cargo test gpu::ga10x_gsp"
             note = f"Bare-metal GSP-RM RPC {val} ({name}) dispatched via {used_fn_ids[val]}"
+        elif is_dep:
+            status = "INTENTIONALLY_EXCLUDED"
+            rust_loc = None
+            verif = None
+            note = f"Deprecated in rpc_global_enums.h ({unit})"
         elif name not in gsp_client_rpcs:
             status = "INTENTIONALLY_EXCLUDED"
             rust_loc = None
@@ -1152,7 +1155,8 @@ def audit_firmware_commands() -> list[dict]:
         ("fw:pmu_fbq_transport", "src/nvidia/src/gpu/pmu_fbq.rs", "pub struct Transport", "PMU FBQ queue init/send/receive RPC transport", "cargo test gpu::pmu_fbq"),
         ("fw:pmu_dmem_transport", "src/nvidia/src/gpu/pmu_dmem.rs", "pub fn write_command", "PMU DMEM command queue transport", "cargo test gpu::pmu_dmem"),
         ("fw:pmu_events_dispatch", "src/nvidia/src/gpu/pmu_events.rs", "pub fn handler(", "PMU unit event/reply dispatcher", "cargo test gpu::pmu_events"),
-        ("fw:pmu_acr_region_bootstrap", "src/nvidia/src/gpu/pmu_fbq.rs", "pub fn bootstrap_request", "PMU ACR WPR region & falcon bootstrap RPCs", "cargo test gpu::pmu_fbq"),
+        ("fw:pmu_acr_region_request", "src/nvidia/src/gpu/pmu_fbq.rs", "pub fn region_request", "PMU ACR function 0 WPR region request", "cargo test gpu::pmu_fbq"),
+        ("fw:pmu_acr_bootstrap_request", "src/nvidia/src/gpu/pmu_fbq.rs", "pub fn bootstrap_request", "PMU ACR function 2 falcon bootstrap request", "cargo test gpu::pmu_fbq"),
         ("fw:pmu_hbm_clock", "src/nvidia/src/gpu/hbm_clock.rs", "pub struct HbmCoeff", "GV100/GP100 HBM2 PLL COEFF clock programming", "cargo test gpu::hbm_clock"),
         ("fw:fecs_mailbox_protocol", "src/nvidia/src/gpu/fecs_mailbox.rs", "pub fn ", "FECS/GPCCS mailbox & ctxsw method protocol", "cargo test --test fecs_mailbox"),
         ("fw:gr_netlist_load", "src/nvidia/src/gpu/gr_netlist.rs", "pub fn ", "GR FECS/GPCCS netlist bundle parsing & load", "cargo test --test gr_netlist"),
@@ -1245,7 +1249,16 @@ SUBSYSTEM_OWNERS = [
 def normalize_entry(e: dict) -> dict:
     """Ensure every row carries both the legacy keys and #381 canonical operation-inventory keys."""
     raw_id = str(e["id"])
-    op_id, name = (raw_id.split(":", 1) if ":" in raw_id else (raw_id, raw_id))
+    parts = raw_id.split(":")
+    if len(parts) >= 3:
+        op_id = f"{parts[0]}:{parts[1]}"
+        name = ":".join(parts[2:])
+    elif len(parts) == 2 and (parts[0].startswith("0x") or parts[0].isdigit()):
+        op_id, name = parts[0], parts[1]
+    elif len(parts) == 2:
+        op_id, name = raw_id, parts[1]
+    else:
+        op_id, name = raw_id, raw_id
     out = dict(e)
     out.setdefault("stock_evidence", None)
     out.setdefault("rust_location", None)
@@ -1366,6 +1379,14 @@ def main() -> int:
         (
             "open-gpu rpc_global_enums.h",
             args.open_gpu_root / "src" / "nvidia" / "inc" / "kernel" / "vgpu" / "rpc_global_enums.h",
+        ),
+        (
+            "open-gpu rpc.c",
+            args.open_gpu_root / "src" / "nvidia" / "src" / "kernel" / "vgpu" / "rpc.c",
+        ),
+        (
+            "open-gpu GSP sources",
+            args.open_gpu_root / "src" / "nvidia" / "src" / "kernel" / "gpu" / "gsp",
         ),
         ("libcuda.so.1", args.libcuda),
         ("libnvidia-ml.so.1", args.libnvml),
