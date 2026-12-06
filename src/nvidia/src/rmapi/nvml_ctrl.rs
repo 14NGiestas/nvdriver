@@ -55,6 +55,7 @@ pub struct CachedPromPage<'a> {
     page: &'a mut [u8],
     cached_page: u32,
     failed_page: u32,
+    read_failed: bool,
 }
 
 impl<'a> CachedPromPage<'a> {
@@ -64,7 +65,14 @@ impl<'a> CachedPromPage<'a> {
             page,
             cached_page: u32::MAX,
             failed_page: u32::MAX,
+            read_failed: false,
         }
+    }
+
+    /// Returns whether any `read32` call since the last `take_read_failure` failed
+    /// to fetch its 4 KiB page, and clears the sticky flag for the next parse.
+    pub fn take_read_failure(&mut self) -> bool {
+        core::mem::replace(&mut self.read_failed, false)
     }
 
     /// Reads a little-endian 32-bit word at `addr` using `fetch_page(page_offset, buf)`.
@@ -82,11 +90,16 @@ impl<'a> CachedPromPage<'a> {
         let off = off as u32;
         let pg = off & !0xfff;
         if pg == self.failed_page {
+            self.read_failed = true;
             return 0;
         }
         if pg != self.cached_page {
+            // Invalidate before calling `fetch_page` so a failing callback that
+            // overwrote `self.page` cannot leave an older `cached_page` valid.
+            self.cached_page = u32::MAX;
             if !fetch_page(pg, &mut self.page[..4096]) {
                 self.failed_page = pg;
+                self.read_failed = true;
                 return 0;
             }
             self.cached_page = pg;
@@ -2674,5 +2687,48 @@ mod tests {
             0
         );
         assert_eq!(calls, 1);
+        assert!(cache.take_read_failure());
+        assert!(!cache.take_read_failure());
+    }
+
+    #[test]
+    fn cached_prom_page_invalidates_prior_page_when_next_fetch_fails() {
+        let mut buf = [0u8; 4096];
+        let mut cache = CachedPromPage::new(&mut buf);
+
+        assert_eq!(
+            cache.read32(PROM_BASE, |pg, dst| {
+                assert_eq!(pg, 0);
+                dst[0..4].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+                true
+            }),
+            0x1122_3344
+        );
+        assert!(!cache.take_read_failure());
+
+        // A failing page-1 fetch that mutates `dst` must invalidate cached page 0
+        // and record the read failure.
+        assert_eq!(
+            cache.read32(PROM_BASE + 0x1000, |pg, dst| {
+                assert_eq!(pg, 0x1000);
+                dst[0..4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+                false
+            }),
+            0
+        );
+        assert!(cache.take_read_failure());
+
+        let mut refetched_page0 = false;
+        assert_eq!(
+            cache.read32(PROM_BASE, |pg, dst| {
+                assert_eq!(pg, 0);
+                refetched_page0 = true;
+                dst[0..4].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+                true
+            }),
+            0x1122_3344
+        );
+        assert!(refetched_page0);
+        assert!(!cache.take_read_failure());
     }
 }

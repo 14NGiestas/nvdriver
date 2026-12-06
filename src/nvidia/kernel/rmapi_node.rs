@@ -2140,36 +2140,49 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     }
                     let mut acpi_cache =
                         nv_rs_core::rmapi::nvml_ctrl::CachedPromPage::new(page.as_mut_slice());
-                    let mut acpi_rd = |addr: u64| -> u32 {
-                        acpi_cache.read32(addr, |pg, dst| {
-                            let mut st = 0xffffu32;
-                            let rc = nv_rs_rom_acpi_read(
-                                pci,
-                                pg,
-                                4096,
-                                dst.as_mut_ptr().cast(),
-                                &mut st,
-                            );
-                            rc == 0 && st == 0
-                        })
+                    let acpi_fetch = |pg: u32, dst: &mut [u8]| {
+                        let mut st = 0xffffu32;
+                        let rc = nv_rs_rom_acpi_read(
+                            pci,
+                            pg,
+                            4096,
+                            dst.as_mut_ptr().cast(),
+                            &mut st,
+                        );
+                        rc == 0 && st == 0
                     };
-                    if let Some((bver, oem)) =
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&mut acpi_rd)
+                    let acpi_bver = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(|addr| {
+                        acpi_cache.read32(addr, acpi_fetch)
+                    });
+                    if !acpi_cache.take_read_failure()
+                        && let Some((bver, oem)) = acpi_bver
                     {
                         facts.bios_version = bver;
                         facts.bios_oem_version = oem;
-                        facts.vbios_clocks =
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&mut acpi_rd)
-                                .or_else(|| {
-                                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd)
-                                });
-                        facts.vbios_ecc_capable =
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(
-                                &mut acpi_rd,
-                            )
-                            .or_else(|| {
-                                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd)
+                        let acpi_clocks =
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(|addr| {
+                                acpi_cache.read32(addr, acpi_fetch)
                             });
+                        let acpi_clocks = if acpi_cache.take_read_failure() {
+                            None
+                        } else {
+                            acpi_clocks
+                        };
+                        facts.vbios_clocks = acpi_clocks.or_else(|| {
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd)
+                        });
+                        let acpi_ecc =
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(|addr| {
+                                acpi_cache.read32(addr, acpi_fetch)
+                            });
+                        let acpi_ecc = if acpi_cache.take_read_failure() {
+                            None
+                        } else {
+                            acpi_ecc
+                        };
+                        facts.vbios_ecc_capable = acpi_ecc.or_else(|| {
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd)
+                        });
                         acpi_ok = true;
                     }
                 }
