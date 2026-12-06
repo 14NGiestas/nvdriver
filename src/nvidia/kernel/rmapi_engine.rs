@@ -512,6 +512,11 @@ pub struct LiveEngine {
     /// Set when deactivation confirmed hardware quiescence but failed to grow `quiesced_gpus`
     /// under OOM, keeping `gpu_id` discoverable so a later stop retries recording confirmation.
     pub quiesce_record_pending: bool,
+    /// Set when `deactivate()` could not confirm full channel/runlist/PGRAPH quiescence on a
+    /// physically present GPU; keeps the engine slot bound to `gpu_id` and blocks reactivation
+    /// and non-disconnect PCI quiesce confirmation so enabled channels cannot DMA into released
+    /// backing if Bus Master is re-enabled.
+    pub teardown_incomplete: bool,
     /// GPU ID whose GM107 golden-context abort failed to confirm PGRAPH reset via readback;
     /// binds this engine slot to that GPU and blocks re-boot/reuse until reset confirmation
     /// succeeds on that same GPU before Falcon boot.
@@ -598,6 +603,7 @@ impl LiveEngine {
             free_uvm_roots: KernelVec::new(),
             pending_uvm_roots: KernelVec::new(),
             quiesce_record_pending: false,
+            teardown_incomplete: false,
             gm107_quarantined_gpu: None,
             used_runlists: 0,
             tracked_tsgs: KernelVec::new(),
@@ -1318,8 +1324,7 @@ impl LiveEngine {
         let mut idx = 0usize;
         while idx < self.pending_uvm_roots.len() {
             let (root, bytes) = self.pending_uvm_roots.as_slice()[idx];
-            if root != 0 && self.flush_tlb(root) {
-                self.push_free_uvm_root(root, bytes);
+            if root != 0 && self.flush_tlb(root) && self.push_free_uvm_root(root, bytes) {
                 self.pending_uvm_roots.as_mut_slice()[idx] = (0, 0);
             }
             idx += 1;
@@ -1327,24 +1332,25 @@ impl LiveEngine {
         self.pending_uvm_roots.retain(|&(r, _)| r != 0);
     }
 
-    fn push_free_uvm_root(&mut self, root: u64, root_bytes: u64) {
+    fn push_free_uvm_root(&mut self, root: u64, root_bytes: u64) -> bool {
         for slot in self.free_uvm_roots.iter() {
             if slot.0 == root {
-                return;
+                return true;
             }
         }
         for slot in self.free_uvm_roots.iter_mut() {
             if slot.0 == 0 {
                 *slot = (root, root_bytes);
-                return;
+                return true;
             }
         }
-        let _ = self.free_uvm_roots.push((root, root_bytes));
+        self.free_uvm_roots.push((root, root_bytes)).is_some()
     }
 
     /// Reclaims an engine-owned Maxwell UVM root allocation back into `free_uvm_roots`
     /// once the VA space is torn down and TLB invalidation on `engine_owned_root` is confirmed;
-    /// if invalidation fails, records the root in `pending_uvm_roots` so later calls retry it.
+    /// if invalidation or free-list insertion fails, records the root in `pending_uvm_roots` so
+    /// later calls retry it.
     #[inline(never)]
     pub fn uvm_destroy_vas(&mut self, engine_owned_root: u64) {
         if !self.active
@@ -1359,7 +1365,9 @@ impl LiveEngine {
         };
         self.retry_pending_uvm_roots();
         let root_bytes = (1u64 << (40 - (big_shift + 10))) * 8;
-        if !self.flush_tlb(engine_owned_root) {
+        if !self.flush_tlb(engine_owned_root)
+            || !self.push_free_uvm_root(engine_owned_root, root_bytes)
+        {
             if !self
                 .pending_uvm_roots
                 .iter()
@@ -1369,9 +1377,7 @@ impl LiveEngine {
                     .pending_uvm_roots
                     .push((engine_owned_root, root_bytes));
             }
-            return;
         }
-        self.push_free_uvm_root(engine_owned_root, root_bytes);
     }
 
     /// Maps a contiguous 4 KiB-aligned sysmem or VRAM range into a UVM VA space
@@ -2057,8 +2063,12 @@ impl LiveEngine {
                 self.flush_bus_checked()
             };
             let old_tlb_ok = !(old_pde3 != 0 && old_vidmem) || self.flush_tlb(old_pde3);
+            let copy_src_tlb_ok = !(copy_src_vram_pde3 != 0
+                && copy_src_vram_pde3 != old_pde3
+                && copy_src_vram_pde3 != new_pde3)
+                || self.flush_tlb(copy_src_vram_pde3);
             let new_tlb_ok = !vidmem || self.flush_tlb(new_pde3);
-            if !bus_ok || !old_tlb_ok || !new_tlb_ok {
+            if !bus_ok || !old_tlb_ok || !copy_src_tlb_ok || !new_tlb_ok {
                 failed = true;
             }
         }
@@ -3953,7 +3963,8 @@ impl LiveEngine {
             quiesced = true;
             self.pascal_userd_bar1 = None;
         }
-        if self.pascal_userd_bar1.is_none() {
+        self.teardown_incomplete = !quiesced;
+        if self.pascal_userd_bar1.is_none() && !self.teardown_incomplete {
             self.gpu_id = 0;
         }
         self.pci = core::ptr::null_mut();
@@ -5259,6 +5270,8 @@ impl Engine for LiveEngine {
         // - Runlist 5: NVENC2 (0x1d)
         // - Runlists 6..=12: CE2..CE8 (0x0b..=0x11)
         match engine {
+            // Maxwell: CE2 (engine 11) is GRCE and shares runlist 0 with GR0.
+            11 if matches!(self.arch_mode, EngineArchMode::Maxwell(_)) => Some(0),
             9..=17
                 if matches!(
                     self.arch_mode,
@@ -6078,7 +6091,10 @@ impl LiveEnginePool {
         for eng in self.engines.iter_mut() {
             if !eng.active && eng.gpu_id == gpu_id && eng.quiesce_record_pending {
                 eng.quiesce_record_pending = false;
-                if !eng.has_pascal_userd_bar1() && eng.gm107_quarantined_gpu.is_none() {
+                if !eng.has_pascal_userd_bar1()
+                    && !eng.teardown_incomplete
+                    && eng.gm107_quarantined_gpu.is_none()
+                {
                     eng.gpu_id = 0;
                 }
             }
@@ -6092,26 +6108,46 @@ impl LiveEnginePool {
         self.quiesced_gpus.push(gpu_id).is_some()
     }
 
-    /// Returns `true` ONLY when `gpu_id` is not active on any live engine, has no pending
-    /// BAR1/GM107 quarantine or unrecorded stop confirmation, and its most recent deactivation
-    /// or PCI disconnect/drain confirmed full hardware quiescence.
-    pub fn is_gpu_confirmed_quiesced(&self, gpu_id: u32) -> bool {
-        let has_quarantine = self.engines.iter().any(|e| {
+    /// Returns `true` when `gpu_id` has an unconfirmed hardware teardown or quarantine that has
+    /// not yet been resolved on hardware.
+    pub fn has_pending_teardown(&self, gpu_id: u32) -> bool {
+        self.engines.iter().any(|e| {
             e.gm107_quarantined_gpu == Some(gpu_id)
                 || (!e.active
                     && e.gpu_id == gpu_id
-                    && (e.has_pascal_userd_bar1() || e.quiesce_record_pending))
+                    && (e.has_pascal_userd_bar1() || e.teardown_incomplete))
+        })
+    }
+
+    /// Returns `true` when `gpu_id` has an incomplete channel/runlist/PGRAPH teardown that blocks
+    /// re-enabling PCI Bus Master on first open (independent of recoverable GM107/BAR1 checks).
+    pub fn has_incomplete_teardown(&self, gpu_id: u32) -> bool {
+        self.engines
+            .iter()
+            .any(|e| !e.active && e.gpu_id == gpu_id && e.teardown_incomplete)
+    }
+
+    /// Returns `true` ONLY when `gpu_id` is not active on any live engine, has no pending
+    /// BAR1/GM107/teardown quarantine or unrecorded stop confirmation, and its most recent
+    /// deactivation or PCI disconnect/drain confirmed full hardware quiescence.
+    pub fn is_gpu_confirmed_quiesced(&self, gpu_id: u32) -> bool {
+        let has_unrecorded = self.engines.iter().any(|e| {
+            !e.active && e.gpu_id == gpu_id && e.quiesce_record_pending
         });
         self.by_gpu(gpu_id).is_none()
-            && !has_quarantine
+            && !self.has_pending_teardown(gpu_id)
+            && !has_unrecorded
             && self.quiesced_gpus.as_slice().contains(&gpu_id)
     }
 
-    /// Marks `gpu_id` confirmed quiesced after permanent PCI disconnect or verified PCI DMA drain
-    /// on removal, provided no live engine is currently active for `gpu_id` and the confirmation
-    /// can be recorded for deferred UUID-based cleanup.
-    pub fn mark_pci_quiesced(&mut self, gpu_id: u32) -> bool {
+    /// Marks `gpu_id` confirmed quiesced after PCI removal. When `disconnected` is `false`
+    /// (device is still physically present and may be rebound with Bus Master re-enabled), refuses
+    /// to clear or mark quiesced if any incomplete teardown or quarantine remains pending.
+    pub fn mark_pci_quiesced(&mut self, gpu_id: u32, disconnected: bool) -> bool {
         if self.by_gpu(gpu_id).is_some() {
+            return false;
+        }
+        if !disconnected && self.has_pending_teardown(gpu_id) {
             return false;
         }
         if !self.record_quiesced(gpu_id) {
@@ -6122,6 +6158,7 @@ impl LiveEnginePool {
                 eng.pci = core::ptr::null_mut();
                 eng.pascal_userd_bar1 = None;
                 eng.gm107_quarantined_gpu = None;
+                eng.teardown_incomplete = false;
                 eng.quiesce_record_pending = false;
                 eng.gpu_id = 0;
             }
@@ -6205,7 +6242,9 @@ impl LiveEnginePool {
         if self.engines.iter().any(|e| {
             e.gpu_id == gpu_id
                 && !e.active
-                && (e.has_pascal_userd_bar1() || e.gm107_quarantined_gpu.is_some())
+                && (e.has_pascal_userd_bar1()
+                    || e.teardown_incomplete
+                    || e.gm107_quarantined_gpu.is_some())
         }) {
             return;
         }
@@ -6217,6 +6256,7 @@ impl LiveEnginePool {
                 self.engines.iter().position(|e| {
                     !e.active
                         && !e.has_pascal_userd_bar1()
+                        && !e.teardown_incomplete
                         && e.gm107_quarantined_gpu.is_none()
                         && (!e.quiesce_record_pending || e.gpu_id == gpu_id)
                 })
@@ -6254,7 +6294,7 @@ impl LiveEnginePool {
             return Err(-5);
         }
         engine.gm107_quarantined_gpu = None;
-        if !engine.has_pascal_userd_bar1() {
+        if !engine.has_pascal_userd_bar1() && !engine.teardown_incomplete {
             engine.gpu_id = 0;
         }
         Ok(())
@@ -6274,11 +6314,10 @@ impl LiveEnginePool {
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
         }
-        if self
-            .engines
-            .iter()
-            .any(|e| e.gm107_quarantined_gpu == Some(gpu_id))
-        {
+        if self.engines.iter().any(|e| {
+            e.gm107_quarantined_gpu == Some(gpu_id)
+                || (!e.active && e.gpu_id == gpu_id && e.teardown_incomplete)
+        }) {
             return Err(-5);
         }
         // A failed retirement retains the binding and GPU identity, but no
@@ -6306,6 +6345,7 @@ impl LiveEnginePool {
                 .find(|e| {
                     !e.active
                         && !e.has_pascal_userd_bar1()
+                        && !e.teardown_incomplete
                         && e.gm107_quarantined_gpu.is_none()
                         && (!e.quiesce_record_pending || e.gpu_id == gpu_id)
                 })

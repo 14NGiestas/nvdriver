@@ -1063,8 +1063,13 @@ pub fn release_userd_orphan<A: RmAlloc>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ChannelSecondaryRoot {
     gpu: u32,
+    /// `u64::MAX` while reserved pre-bind before `commit_external_channel_root` assigns the real
+    /// hardware instance block address.
     instance_addr: u64,
     root: u64,
+    /// Set when a hardware PDB switch/rollback could not be confirmed (`FailedUnconfirmed`), so
+    /// subsequent `SET` transitions keep this record until the channel actually retires.
+    unconfirmed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1072,6 +1077,12 @@ struct DisplacedGlobalRoot {
     gpu: u32,
     root: u64,
     destroy_engine_vas: bool,
+    /// `true` once `mark_displaced_global_root` marks this root eligible for eviction once unused;
+    /// `false` while only holding a pre-reserved capacity slot for `(gpu, root)`.
+    displaced: bool,
+    /// Count of active `ChannelSecondaryRoot` records pinning this `(gpu, root)` capacity slot so
+    /// `mark_displaced_global_root` can flip `displaced = true` without allocating.
+    reserved_refs: u32,
 }
 
 pub struct Table<A: RmAlloc = DefaultAlloc> {
@@ -1987,20 +1998,29 @@ impl<A: RmAlloc> Table<A> {
                         && r.instance_addr == instance.address
                         && r.root == sec_dir.address
                 });
-                if !already
-                    && self
+                if !already {
+                    if !self.retain_displaced_root_slot(request.gpu, sec_dir.address) {
+                        self.remove_secondary_roots_for_instance(request.gpu, instance.address);
+                        engine.instance_free(request.gpu, id, instance);
+                        cleanup_rm_group(self, engine);
+                        return status::NO_MEMORY;
+                    }
+                    if self
                         .channel_secondary_roots
                         .insert(ChannelSecondaryRoot {
                             gpu: request.gpu,
                             instance_addr: instance.address,
                             root: sec_dir.address,
+                            unconfirmed: false,
                         })
                         .is_none()
-                {
-                    self.remove_secondary_roots_for_instance(request.gpu, instance.address);
-                    engine.instance_free(request.gpu, id, instance);
-                    cleanup_rm_group(self, engine);
-                    return status::NO_MEMORY;
+                    {
+                        self.release_displaced_root_slot(request.gpu, sec_dir.address);
+                        self.remove_secondary_roots_for_instance(request.gpu, instance.address);
+                        engine.instance_free(request.gpu, id, instance);
+                        cleanup_rm_group(self, engine);
+                        return status::NO_MEMORY;
+                    }
                 }
             }
         }
@@ -4491,70 +4511,142 @@ impl<A: RmAlloc> Table<A> {
                 .any(|r| r.gpu == gpu && r.root == root))
     }
 
-    /// Pre-checks that `displaced_global_roots` and `channel_secondary_roots` have capacity to
-    /// track an external UVM CE channel's initial VRAM root BEFORE hardware binding touches
-    /// page tables or CCSR.
-    pub fn reserve_external_channel_root_slot(&mut self, gpu: u32, root: u64) -> bool {
+    fn retain_displaced_root_slot(&mut self, gpu: u32, root: u64) -> bool {
         if gpu == 0 || root == 0 {
             return true;
         }
-        let already_displaced = self
-            .displaced_global_roots
-            .iter()
-            .flatten()
-            .any(|e| e.gpu == gpu && e.root == root);
-        if !already_displaced
-            && !self.displaced_global_roots.iter().any(Option::is_none)
-            && self.displaced_global_roots.alloc_slot().is_none()
-        {
-            return false;
+        for entry in self.displaced_global_roots.iter_mut().flatten() {
+            if entry.gpu == gpu && entry.root == root {
+                entry.reserved_refs = entry.reserved_refs.saturating_add(1);
+                return true;
+            }
         }
-        self.channel_secondary_roots.iter().any(Option::is_none)
-            || self.channel_secondary_roots.alloc_slot().is_some()
+        let fresh = DisplacedGlobalRoot {
+            gpu,
+            root,
+            destroy_engine_vas: false,
+            displaced: false,
+            reserved_refs: 1,
+        };
+        if let Some(slot) = self.displaced_global_roots.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(fresh);
+            return true;
+        }
+        self.displaced_global_roots.insert(fresh).is_some()
     }
 
-    /// Records `(gpu, instance_addr, root)` in `channel_secondary_roots` for a newly bound
-    /// external UVM CE channel so `has_channel_using_root` and `evict_retired_displaced_roots`
-    /// always account for its root ownership until `retire_external_channel_instance` runs.
-    pub fn record_external_channel_root(
+    fn release_displaced_root_slot(&mut self, gpu: u32, root: u64) {
+        if gpu == 0 || root == 0 {
+            return;
+        }
+        for slot in self.displaced_global_roots.iter_mut() {
+            if let Some(entry) = slot.as_mut() {
+                if entry.gpu == gpu && entry.root == root {
+                    entry.reserved_refs = entry.reserved_refs.saturating_sub(1);
+                    if !entry.displaced && entry.reserved_refs == 0 {
+                        *slot = None;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Reserves a concrete `channel_secondary_roots` placeholder record and pins a `(gpu, root)`
+    /// slot in `displaced_global_roots` BEFORE binding an external UVM CE channel.
+    /// Returns `Some(slot_idx)` (`usize::MAX` for no-op `gpu == 0 || root == 0`) or `None` on OOM.
+    /// Call `commit_external_channel_root` after binding succeeds, or `cancel_external_channel_root`
+    /// on any pre-bind failure.
+    pub fn reserve_external_channel_root(&mut self, gpu: u32, root: u64) -> Option<usize> {
+        if gpu == 0 || root == 0 {
+            return Some(usize::MAX);
+        }
+        if !self.retain_displaced_root_slot(gpu, root) {
+            return None;
+        }
+        let placeholder = ChannelSecondaryRoot {
+            gpu,
+            instance_addr: u64::MAX,
+            root,
+            unconfirmed: false,
+        };
+        if let Some((idx, slot)) = self
+            .channel_secondary_roots
+            .iter_mut()
+            .enumerate()
+            .find(|(_, s)| s.is_none())
+        {
+            *slot = Some(placeholder);
+            return Some(idx);
+        }
+        match self.channel_secondary_roots.insert(placeholder) {
+            Some(idx) => Some(idx),
+            None => {
+                self.release_displaced_root_slot(gpu, root);
+                None
+            }
+        }
+    }
+
+    /// Updates a pre-reserved external UVM CE channel placeholder in place with its bound hardware
+    /// `instance_addr` (zero allocation, infallible).
+    pub fn commit_external_channel_root(
         &mut self,
+        slot_idx: usize,
         gpu: u32,
         instance_addr: u64,
         root: u64,
-    ) -> bool {
-        if gpu == 0 || instance_addr == 0 || root == 0 {
-            return true;
+    ) {
+        if slot_idx == usize::MAX || gpu == 0 || instance_addr == 0 || root == 0 {
+            return;
         }
-        if self
+        if slot_idx >= self.channel_secondary_roots.len() {
+            return;
+        }
+        let matches_placeholder = self.channel_secondary_roots[slot_idx]
+            .is_some_and(|r| r.gpu == gpu && r.instance_addr == u64::MAX && r.root == root);
+        if !matches_placeholder {
+            return;
+        }
+        let duplicate = self
             .channel_secondary_roots
             .iter()
-            .flatten()
-            .any(|r| r.gpu == gpu && r.instance_addr == instance_addr && r.root == root)
-        {
-            return true;
+            .enumerate()
+            .any(|(i, s)| {
+                i != slot_idx
+                    && s.is_some_and(|r| {
+                        r.gpu == gpu && r.instance_addr == instance_addr && r.root == root
+                    })
+            });
+        if duplicate {
+            self.channel_secondary_roots[slot_idx] = None;
+            self.release_displaced_root_slot(gpu, root);
+        } else if let Some(slot) = self.channel_secondary_roots[slot_idx].as_mut() {
+            slot.instance_addr = instance_addr;
         }
-        let entry = ChannelSecondaryRoot {
-            gpu,
-            instance_addr,
-            root,
-        };
-        if let Some(slot) = self
-            .channel_secondary_roots
-            .iter_mut()
-            .find(|s| s.is_none())
-        {
-            *slot = Some(entry);
-            return true;
+    }
+
+    /// Cancels a pre-reserved external UVM CE channel placeholder on any pre-bind failure,
+    /// releasing its `channel_secondary_roots` slot and `(gpu, root)` displaced-root pin.
+    pub fn cancel_external_channel_root(&mut self, slot_idx: usize, gpu: u32, root: u64) {
+        if slot_idx == usize::MAX || gpu == 0 || root == 0 {
+            return;
         }
-        self.channel_secondary_roots.insert(entry).is_some()
+        if slot_idx < self.channel_secondary_roots.len()
+            && self.channel_secondary_roots[slot_idx]
+                .is_some_and(|r| r.gpu == gpu && r.instance_addr == u64::MAX && r.root == root)
+        {
+            self.channel_secondary_roots[slot_idx] = None;
+            self.release_displaced_root_slot(gpu, root);
+        }
     }
 
     /// Reserves `channel_secondary_roots` tracking records for every non-zero instance in
-    /// `inst_addrs` (and confirms `displaced_global_roots` has a slot for `(gpu, root)`) BEFORE
+    /// `inst_addrs` (and pins a `(gpu, root)` slot in `displaced_global_roots` per record) BEFORE
     /// writing any hardware PDB words. Newly inserted instance addresses are recorded into
-    /// `inserted_out` so callers can discard them via `release_reserved_secondary_roots` on a
-    /// successful switch or confirmed rollback, or retain them infallibly on an unconfirmed
-    /// rollback (`FailedUnconfirmed`).
+    /// `inserted_out` so callers can discard them via `release_reserved_secondary_roots` on
+    /// confirmed rollback, keep them confirmed on success, or mark them `unconfirmed` on
+    /// `FailedUnconfirmed`.
     pub fn reserve_secondary_roots_for_instances(
         &mut self,
         gpu: u32,
@@ -4564,14 +4656,6 @@ impl<A: RmAlloc> Table<A> {
     ) -> Option<usize> {
         if gpu == 0 || root == 0 || inst_addrs.is_empty() {
             return Some(0);
-        }
-        let already_displaced = self
-            .displaced_global_roots
-            .iter()
-            .flatten()
-            .any(|e| e.gpu == gpu && e.root == root);
-        if !already_displaced && self.displaced_global_roots.alloc_slot().is_none() {
-            return None;
         }
         let mut inserted = 0usize;
         for &inst in inst_addrs {
@@ -4586,16 +4670,28 @@ impl<A: RmAlloc> Table<A> {
             if already {
                 continue;
             }
-            if inserted >= inserted_out.len()
-                || self
-                    .channel_secondary_roots
-                    .insert(ChannelSecondaryRoot {
-                        gpu,
-                        instance_addr: inst,
-                        root,
-                    })
-                    .is_none()
+            if inserted >= inserted_out.len() || !self.retain_displaced_root_slot(gpu, root) {
+                self.release_reserved_secondary_roots(gpu, &inserted_out[..inserted], root);
+                return None;
+            }
+            let entry = ChannelSecondaryRoot {
+                gpu,
+                instance_addr: inst,
+                root,
+                unconfirmed: false,
+            };
+            let inserted_ok = if let Some(slot) = self
+                .channel_secondary_roots
+                .iter_mut()
+                .find(|s| s.is_none())
             {
+                *slot = Some(entry);
+                true
+            } else {
+                self.channel_secondary_roots.insert(entry).is_some()
+            };
+            if !inserted_ok {
+                self.release_displaced_root_slot(gpu, root);
                 self.release_reserved_secondary_roots(gpu, &inserted_out[..inserted], root);
                 return None;
             }
@@ -4606,7 +4702,7 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Discards secondary-root reservations recorded by `reserve_secondary_roots_for_instances`
-    /// after a page-directory switch succeeds or confirms clean rollback.
+    /// after a page-directory switch fails with confirmed rollback.
     pub fn release_reserved_secondary_roots(&mut self, gpu: u32, inst_addrs: &[u64], root: u64) {
         if gpu == 0 || root == 0 || inst_addrs.is_empty() {
             return;
@@ -4618,10 +4714,55 @@ impl<A: RmAlloc> Table<A> {
             for slot in self.channel_secondary_roots.iter_mut() {
                 if slot.is_some_and(|r| r.gpu == gpu && r.instance_addr == inst && r.root == root) {
                     *slot = None;
+                    self.release_displaced_root_slot(gpu, root);
                     break;
                 }
             }
         }
+    }
+
+    /// Marks secondary-root records for `(gpu, inst, root)` as `unconfirmed` after a hardware
+    /// page-directory switch fails with unconfirmed rollback (`FailedUnconfirmed`), so subsequent
+    /// `SET` transitions never drop them before the channel itself retires.
+    pub fn mark_secondary_roots_unconfirmed(&mut self, gpu: u32, inst_addrs: &[u64], root: u64) {
+        if gpu == 0 || root == 0 || inst_addrs.is_empty() {
+            return;
+        }
+        for slot in self.channel_secondary_roots.iter_mut().flatten() {
+            if slot.gpu == gpu && slot.root == root && inst_addrs.contains(&slot.instance_addr) {
+                slot.unconfirmed = true;
+            }
+        }
+    }
+
+    /// Replaces confirmed secondary-root ownership for every rewritten instance in `inst_addrs`
+    /// after a successful hardware page-directory switch (including `SET` following `UNSET`),
+    /// preserving any `unconfirmed` rollback records and any non-rewritten channels, then evicts
+    /// any displaced roots on `gpu` that are now unused.
+    pub fn replace_external_channel_roots(
+        &mut self,
+        engine: &mut dyn Engine,
+        gpu: u32,
+        inst_addrs: &[u64],
+        new_vidmem_root: Option<u64>,
+    ) {
+        if gpu == 0 || inst_addrs.is_empty() {
+            return;
+        }
+        for idx in 0..self.channel_secondary_roots.len() {
+            let Some(r) = self.channel_secondary_roots[idx] else {
+                continue;
+            };
+            if r.gpu == gpu
+                && !r.unconfirmed
+                && inst_addrs.contains(&r.instance_addr)
+                && Some(r.root) != new_vidmem_root
+            {
+                self.channel_secondary_roots[idx] = None;
+                self.release_displaced_root_slot(gpu, r.root);
+            }
+        }
+        self.evict_retired_displaced_roots(engine, gpu);
     }
 
     /// Clears secondary-root records for an external (e.g. UVM CE) channel instance ONLY after
@@ -4662,41 +4803,49 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Records a displaced VRAM root that could not yet be evicted (or destroyed as an
-    /// engine-owned root) because a live RM channel still references it; once the last
-    /// referencing channel retires, `evict_retired_displaced_roots` evicts it.
+    /// engine-owned root) because a live channel still references it; when pre-reserved via
+    /// `reserve_external_channel_root` or `reserve_secondary_roots_for_instances`, flips
+    /// `displaced = true` in place with zero allocation.
     pub fn mark_displaced_global_root(&mut self, gpu: u32, root: u64, destroy_engine_vas: bool) {
         if gpu == 0 || root == 0 {
             return;
         }
         for entry in self.displaced_global_roots.iter_mut().flatten() {
             if entry.gpu == gpu && entry.root == root {
+                entry.displaced = true;
                 entry.destroy_engine_vas |= destroy_engine_vas;
                 return;
             }
         }
-        if let Some(slot) = self.displaced_global_roots.iter_mut().find(|s| s.is_none()) {
-            *slot = Some(DisplacedGlobalRoot {
-                gpu,
-                root,
-                destroy_engine_vas,
-            });
-            return;
-        }
-        let _ = self.displaced_global_roots.insert(DisplacedGlobalRoot {
+        let fresh = DisplacedGlobalRoot {
             gpu,
             root,
             destroy_engine_vas,
-        });
+            displaced: true,
+            reserved_refs: 0,
+        };
+        if let Some(slot) = self.displaced_global_roots.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(fresh);
+            return;
+        }
+        let _ = self.displaced_global_roots.insert(fresh);
     }
 
-    /// Clears a displaced-root eviction marker if `root` becomes actively owned again.
+    /// Clears a displaced-root eviction marker if `root` becomes actively owned again, keeping
+    /// the slot alive while `reserved_refs > 0` so future displacement remains allocation-free.
     pub fn unmark_displaced_global_root(&mut self, gpu: u32, root: u64) {
         if gpu == 0 || root == 0 {
             return;
         }
         for slot in self.displaced_global_roots.iter_mut() {
-            if slot.is_some_and(|e| e.gpu == gpu && e.root == root) {
-                *slot = None;
+            if let Some(entry) = slot.as_mut() {
+                if entry.gpu == gpu && entry.root == root {
+                    entry.displaced = false;
+                    entry.destroy_engine_vas = false;
+                    if entry.reserved_refs == 0 {
+                        *slot = None;
+                    }
+                }
             }
         }
     }
@@ -4705,9 +4854,13 @@ impl<A: RmAlloc> Table<A> {
         if instance_addr == 0 {
             return;
         }
-        for slot in self.channel_secondary_roots.iter_mut() {
-            if slot.is_some_and(|r| r.gpu == gpu && r.instance_addr == instance_addr) {
-                *slot = None;
+        for idx in 0..self.channel_secondary_roots.len() {
+            let Some(r) = self.channel_secondary_roots[idx] else {
+                continue;
+            };
+            if r.gpu == gpu && r.instance_addr == instance_addr {
+                self.channel_secondary_roots[idx] = None;
+                self.release_displaced_root_slot(gpu, r.root);
             }
         }
     }
@@ -4719,7 +4872,8 @@ impl<A: RmAlloc> Table<A> {
             let Some(entry) = self.displaced_global_roots[idx] else {
                 continue;
             };
-            if entry.gpu == gpu && !self.has_channel_using_root(gpu, entry.root) {
+            if entry.gpu == gpu && entry.displaced && !self.has_channel_using_root(gpu, entry.root)
+            {
                 self.displaced_global_roots[idx] = None;
                 engine.forget_global_ctx_root(gpu, entry.root);
                 if entry.destroy_engine_vas {
@@ -6309,6 +6463,7 @@ mod unit_tests {
                     cache: 0,
                     gpu_cacheable: false,
                     kernel_mapped: false,
+                    shared: false,
                 },
             })
             .unwrap();
@@ -6643,6 +6798,7 @@ mod unit_tests {
             gpu: 5,
             instance_addr: 0x1000,
             root: 0xbb_0000,
+            unconfirmed: false,
         });
 
         assert!(table.has_channel_using_root(5, 0xaa_0000));

@@ -65,6 +65,8 @@ pub(super) struct RecordingEngine {
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     instances: u64,
+    pub forgotten_roots: Vec<(u32, u64)>,
+    pub destroyed_uvm_vas: Vec<(u32, u64)>,
 }
 
 impl Default for RecordingEngine {
@@ -94,6 +96,8 @@ impl Default for RecordingEngine {
             ce2_runlist: None,
             unavailable_userd_block: None,
             instances: 0,
+            forgotten_roots: Vec::new(),
+            destroyed_uvm_vas: Vec::new(),
         }
     }
 }
@@ -144,6 +148,12 @@ impl Engine for RecordingEngine {
             .push(format!("end {:x} {phase:?}", instance.address));
     }
     fn instance_flush(&mut self, _: u32, _: Instance) {}
+    fn forget_global_ctx_root(&mut self, gpu: u32, root: u64) {
+        self.forgotten_roots.push((gpu, root));
+    }
+    fn destroy_uvm_vas(&mut self, gpu: u32, root: u64) {
+        self.destroyed_uvm_vas.push((gpu, root));
+    }
     fn instance_write64(
         &mut self,
         _: u32,
@@ -2020,6 +2030,7 @@ fn work_submit_token_writes_the_notifier() {
                 cache: 0,
                 gpu_cacheable: false,
                 kernel_mapped: true,
+                shared: false,
             },
         },
     };
@@ -5282,6 +5293,7 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
                 cache: 0,
                 gpu_cacheable: false,
                 kernel_mapped: false,
+                shared: false,
             },
         },
     };
@@ -5831,8 +5843,10 @@ fn external_uvm_channel_initial_root_survives_sibling_eviction_until_retired() {
     let inst_a = 0x0050_0000u64;
     let inst_b = 0x0050_1000u64;
 
-    assert!(table.reserve_external_channel_root_slot(GPU, root_r));
-    assert!(table.record_external_channel_root(GPU, inst_a, root_r));
+    let slot_a = table
+        .reserve_external_channel_root(GPU, root_r)
+        .expect("reserve initial root slot");
+    table.commit_external_channel_root(slot_a, GPU, inst_a, root_r);
     assert!(table.has_channel_using_root(GPU, root_r));
 
     // Parent VA space is destroyed while channel A failed teardown: root R is deferred.
@@ -5843,10 +5857,72 @@ fn external_uvm_channel_initial_root_survives_sibling_eviction_until_retired() {
     let mut eng = RecordingEngine::default();
     table.retire_external_channel_instance(&mut eng, GPU, inst_b);
     assert!(table.has_channel_using_root(GPU, root_r));
+    assert!(eng.forgotten_roots.is_empty());
+    assert!(eng.destroyed_uvm_vas.is_empty());
 
-    // Once channel A is retired/purged on quiescence, root R is finally evicted cleanly.
+    // Once channel A is retired/purged on quiescence, both cleanup hooks run exactly once.
     table.retire_external_channel_instance(&mut eng, GPU, inst_a);
     assert!(!table.has_channel_using_root(GPU, root_r));
+    assert_eq!(eng.forgotten_roots, vec![(GPU, root_r)]);
+    assert_eq!(eng.destroyed_uvm_vas, vec![(GPU, root_r)]);
+}
+
+#[test]
+fn replace_external_channel_roots_retires_superseded_root_after_unset_and_keeps_unconfirmed() {
+    let mut table = Table::new();
+    let root_r2 = 0x00c2_0000u64;
+    let root_r3 = 0x00c3_0000u64;
+    let root_unconfirmed = 0x00c4_0000u64;
+    let inst_live = 0x0060_0000u64;
+    let inst_failed = 0x0060_1000u64;
+
+    // Bind two channels on R2; mark R2 displaced as happens during UNSET.
+    let s1 = table.reserve_external_channel_root(GPU, root_r2).unwrap();
+    table.commit_external_channel_root(s1, GPU, inst_live, root_r2);
+    let s2 = table.reserve_external_channel_root(GPU, root_r2).unwrap();
+    table.commit_external_channel_root(s2, GPU, inst_failed, root_r2);
+    table.mark_displaced_global_root(GPU, root_r2, false);
+
+    // Record an unconfirmed rollback root on inst_live and mark it displaced.
+    let mut scratch = [0u64; 2];
+    assert_eq!(
+        table.reserve_secondary_roots_for_instances(
+            GPU,
+            &[inst_live],
+            root_unconfirmed,
+            &mut scratch
+        ),
+        Some(1)
+    );
+    table.mark_secondary_roots_unconfirmed(GPU, &[inst_live], root_unconfirmed);
+    table.mark_displaced_global_root(GPU, root_unconfirmed, false);
+
+    // SET(R3) following UNSET rewrites only `inst_live` (skipping `inst_failed`).
+    assert_eq!(
+        table.reserve_secondary_roots_for_instances(GPU, &[inst_live], root_r3, &mut scratch),
+        Some(1)
+    );
+    let mut eng = RecordingEngine::default();
+    table.replace_external_channel_roots(&mut eng, GPU, &[inst_live], Some(root_r3));
+
+    // `inst_failed` still pins R2, and `inst_live` still pins the unconfirmed root.
+    assert!(table.has_channel_using_root(GPU, root_r2));
+    assert!(table.has_channel_using_root(GPU, root_unconfirmed));
+    assert!(table.has_channel_using_root(GPU, root_r3));
+    assert!(eng.forgotten_roots.is_empty());
+
+    // Retiring `inst_failed` releases the last R2 pin and immediately evicts R2 (not unconfirmed).
+    table.retire_external_channel_instance(&mut eng, GPU, inst_failed);
+    assert!(!table.has_channel_using_root(GPU, root_r2));
+    assert_eq!(eng.forgotten_roots, vec![(GPU, root_r2)]);
+
+    // Retiring `inst_live` finally evicts the unconfirmed root.
+    table.retire_external_channel_instance(&mut eng, GPU, inst_live);
+    assert!(!table.has_channel_using_root(GPU, root_unconfirmed));
+    assert_eq!(
+        eng.forgotten_roots,
+        vec![(GPU, root_r2), (GPU, root_unconfirmed)]
+    );
 }
 
 /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record
