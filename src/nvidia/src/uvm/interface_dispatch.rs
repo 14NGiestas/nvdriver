@@ -64,6 +64,9 @@ pub struct UvmGpuDescriptor {
     pub fault_ring_cpu: usize,
     pub fault_ring_size: u32,
     pub gpu_id: u32,
+    /// `true` when populated from a live kernel GPU probe (distinguishing a live GPU
+    /// numbered `0` with `bar0_vaddr == 0` from an unprobed synthetic descriptor).
+    pub live_probe: bool,
 }
 
 static ECC_ERROR_ZERO: u8 = 0;
@@ -124,6 +127,7 @@ impl UvmGpuDescriptor {
             fault_ring_cpu: 0,
             fault_ring_size: 0,
             gpu_id: 0,
+            live_probe: false,
         }
     }
 }
@@ -221,6 +225,10 @@ struct ChannelSlot {
     hw_chid: u16,
     hw_inst_phys: u64,
     hw_userd_phys: u64,
+    /// Set when hardware channel teardown failed: excludes the channel from all
+    /// subsequent runlist submissions while retaining its `hw_inst_phys` until
+    /// teardown succeeds or GPU quiescence purges it.
+    teardown_failed: bool,
 }
 
 #[allow(dead_code)]
@@ -1045,6 +1053,7 @@ impl UvmInterfaceRegistry {
                     hw_chid: 0,
                     hw_inst_phys: 0,
                     hw_userd_phys: 0,
+                    teardown_failed: false,
                 });
                 return Ok(handle);
             }
@@ -1473,8 +1482,8 @@ impl UvmInterfaceRegistry {
     pub fn gpu_id_by_uuid(&self, uuid: &[u8; 16]) -> Option<u32> {
         self.find_gpu_index(uuid)
             .and_then(|i| self.gpus[i].as_ref())
+            .filter(|g| g.desc.live_probe || g.desc.gpu_id != 0)
             .map(|g| g.desc.gpu_id)
-            .filter(|&id| id != 0)
     }
 
     /// `nvUvmInterfaceDupAllocation` (`nv_uvm_interface.c:726-750`).
@@ -2113,12 +2122,47 @@ impl UvmInterfaceRegistry {
     /// Returns `(hw_gpu_id, hw_inst_phys)` for a hardware-bound UVM CE channel handle.
     pub fn channel_hw_inst_phys(&self, channel: u64) -> Option<(u32, u64)> {
         self.channels.iter().flatten().find_map(|c| {
-            if c.handle == channel && c.hw_gpu_id != 0 && c.hw_inst_phys != 0 {
+            if c.handle == channel && c.hw_inst_phys != 0 {
                 Some((c.hw_gpu_id, c.hw_inst_phys))
             } else {
                 None
             }
         })
+    }
+
+    /// Marks `channel` as having failed hardware teardown so it is immediately excluded from
+    /// all later runlist submissions while keeping its `hw_inst_phys` tracked until teardown
+    /// succeeds or GPU quiescence purges it.
+    pub fn channel_mark_teardown_failed(&mut self, channel: u64) {
+        for slot in self.channels.iter_mut() {
+            if let Some(c) = slot.as_mut() {
+                if c.handle == channel {
+                    c.teardown_failed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Purges every `teardown_failed` channel belonging to `gpu_id` after GPU quiescence is
+    /// confirmed, returning the number of `hw_inst_phys` entries written to `inst_out`.
+    pub fn purge_teardown_failed_channels(&mut self, gpu_id: u32, inst_out: &mut [u64]) -> usize {
+        let mut n = 0usize;
+        for slot in self.channels.iter_mut() {
+            if let Some(c) = *slot {
+                if c.teardown_failed && c.hw_gpu_id == gpu_id {
+                    if c.hw_inst_phys != 0 {
+                        if n >= inst_out.len() {
+                            break;
+                        }
+                        inst_out[n] = c.hw_inst_phys;
+                        n += 1;
+                    }
+                    *slot = None;
+                }
+            }
+        }
+        n
     }
 
     /// Returns the next channel handle belonging to `tsg` (for FFI hardware unbind before destroy).
@@ -2180,6 +2224,7 @@ impl UvmInterfaceRegistry {
         let mut n = 0usize;
         for c in self.channels.iter().flatten() {
             if c.handle != exclude_channel
+                && !c.teardown_failed
                 && c.hw_inst_phys != 0
                 && c.hw_gpu_id == gpu_id
                 && c.hw_runlist == runlist
@@ -3532,5 +3577,62 @@ mod tests {
         assert_eq!(reg.session_destroy(s), NvStatus::OK);
         assert_eq!(reg.vas_gpu_uuid(vas), None);
         assert_eq!(reg.tsg_gpu_uuid(tsg), None);
+    }
+
+    #[test]
+    fn failed_teardown_channel_is_excluded_from_runlists_and_purged_on_quiescence() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let live_zero_uuid = [0x44u8; 16];
+        let mut live_zero = UvmGpuDescriptor::tesla_v100_32gb(live_zero_uuid);
+        live_zero.gpu_id = 0;
+        live_zero.bar0_vaddr = 0;
+        live_zero.live_probe = true;
+        reg.add_probed_gpu(live_zero).unwrap();
+        assert_eq!(reg.gpu_id_by_uuid(&live_zero_uuid), Some(0));
+
+        let unprobed_uuid = [0x45u8; 16];
+        let unprobed = UvmGpuDescriptor::tesla_v100_32gb(unprobed_uuid);
+        reg.add_probed_gpu(unprobed).unwrap();
+        assert_eq!(reg.gpu_id_by_uuid(&unprobed_uuid), None);
+
+        let (s, _) = reg.session_create().unwrap();
+        let d = reg.device_create(s, &live_zero_uuid).unwrap();
+        let (vas, _) = reg
+            .address_space_create(d, 0x1000_0000, 0x1_0000_0000, false)
+            .unwrap();
+        let tsg = reg
+            .tsg_allocate(
+                vas,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+        let ch_params = UvmGpuChannelAllocParams {
+            num_gp_fifo_entries: 64,
+            gp_fifo_loc: 1,
+            gp_put_loc: 1,
+        };
+        let ch1 = reg.channel_allocate(tsg, ch_params).unwrap();
+        let ch2 = reg.channel_allocate(tsg, ch_params).unwrap();
+        reg.channel_set_hw(ch1, 0, 6, 32, 0x20_0000, 0x90_0000);
+        reg.channel_set_hw(ch2, 0, 6, 32, 0x21_0000, 0x91_0000);
+
+        // Once ch1 teardown fails, later runlist collections must never include ch1's USERD.
+        reg.channel_mark_teardown_failed(ch1);
+        let mut rl = [(0u16, 0u16, 0u64, 0u64); 8];
+        let n = reg.collect_runlist_channels(0, 6, &mut rl);
+        assert_eq!(n, 1);
+        assert_eq!(rl[0].2, 0x21_0000);
+        assert_eq!(rl[0].3, 0x91_0000);
+
+        // Quiescence purge drops ch1 and returns its instance address for root retirement.
+        let mut insts = [0u64; 8];
+        let purged = reg.purge_teardown_failed_channels(0, &mut insts);
+        assert_eq!(purged, 1);
+        assert_eq!(insts[0], 0x20_0000);
+        assert_eq!(reg.channel_hw_inst_phys(ch1), None);
+        assert_eq!(reg.channel_hw_inst_phys(ch2), Some((0, 0x21_0000)));
     }
 }

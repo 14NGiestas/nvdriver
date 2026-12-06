@@ -84,6 +84,7 @@ pub(crate) unsafe fn register_live_gv100(
     unsafe {
         let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
         desc.gpu_id = gpu_id;
+        desc.live_probe = true;
         desc.pci_dev_cookie = pci_dev_cookie;
         desc.bar0_vaddr = bar0_vaddr;
         desc.fault_ring_cpu = fault_ring_cpu;
@@ -170,14 +171,62 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_is_quiesced(uuid: *const [u8; 16])
         if uuid.is_null() {
             return false;
         }
-        let gpu_id = {
-            let _guard = LockGuard::acquire();
-            iface_mut().gpu_id_by_uuid(&*uuid)
-        };
-        match gpu_id {
-            Some(gid) if gid != 0 => crate::rmapi_node::is_gpu_confirmed_quiesced(gid),
-            _ => false,
+        let _guard = LockGuard::acquire();
+        match iface_mut().gpu_id_by_uuid(&*uuid) {
+            Some(gid) => crate::rmapi_node::is_gpu_confirmed_quiesced(gid),
+            None => false,
         }
+    }
+}
+
+/// Resolves the 16-byte GPU UUID for `gpu_id` (from the UVM registry or RM node facts).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_uuid_by_id(
+    gpu_id: u32,
+    uuid_out: *mut [u8; 16],
+) -> bool {
+    unsafe {
+        if uuid_out.is_null() {
+            return false;
+        }
+        let _guard = LockGuard::acquire();
+        let uvm_uuid = iface_mut().gpu_uuid_by_id(gpu_id);
+        if let Some(uuid) = uvm_uuid.or_else(|| crate::rmapi_node::gpu_facts_uuid(gpu_id)) {
+            *uuid_out = uuid;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Atomically verifies confirmed quiescence under `nv_rs_rm_api_lock`, purges stale
+/// `teardown_failed` channels for that GPU, and retires their secondary/displaced root
+/// tracking BEFORE quarantined USERD/GPFIFO backing is freed.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels(uuid: *const [u8; 16]) -> bool {
+    unsafe {
+        if uuid.is_null() {
+            return false;
+        }
+        let _guard = LockGuard::acquire();
+        let Some(gid) = iface_mut().gpu_id_by_uuid(&*uuid) else {
+            return false;
+        };
+        if !crate::rmapi_node::is_gpu_confirmed_quiesced(gid) {
+            return false;
+        }
+        loop {
+            let mut one = [0u64; 1];
+            let n = iface_mut().purge_teardown_failed_channels(gid, &mut one);
+            if n == 0 {
+                break;
+            }
+            crate::rmapi_node::retire_uvm_channel_instance(gid, one[0]);
+        }
+        true
     }
 }
 
@@ -769,7 +818,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
             // mutating state. Preserve the engine-owned copy source across UNSET so fresh
             // VRAM roots still receive the engine's `PDE3[0]` mapping branch.
             if gpu_id != 0 && phys_address != 0 {
-                static mut UVM_RESERVED_ROOT_INSTS: [u64; 64] = [0; 64];
+                static mut UVM_RESERVED_ROOT_INSTS: [u64; MAX_UVM_CHANNELS] =
+                    [0; MAX_UVM_CHANNELS];
                 let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
                 let (n, complete) = iface.collect_vas_channel_insts(va_space, scratch);
                 if !complete {
@@ -1166,16 +1216,19 @@ unsafe fn destroy_channel_hw(iface: &mut UvmInterfaceRegistry, channel: u64) -> 
                 u32::from(hw_chid),
             );
             if st != NvStatus::OK {
+                iface.channel_mark_teardown_failed(channel);
                 return st.0;
             }
             let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
             let n = iface.collect_runlist_channels_excluding(gpu_id, runlist, channel, scratch);
             let st = crate::rmapi_node::uvm_hw_submit_ce_runlist(gpu_id, runlist, &scratch[..n]);
             if st != NvStatus::OK {
+                iface.channel_mark_teardown_failed(channel);
                 return st.0;
             }
             let st = crate::rmapi_node::uvm_hw_finish_unbind_ce_channel(gpu_id, u32::from(hw_chid));
             if st != NvStatus::OK {
+                iface.channel_mark_teardown_failed(channel);
                 return st.0;
             }
         }

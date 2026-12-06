@@ -5791,6 +5791,39 @@ fn channel_alloc_tracks_same_address_vram_sibling_when_primary_is_sysmem() {
         .has_channel_using_root(GPU, SHARED_ADDR));
 }
 
+#[test]
+fn reserve_secondary_roots_succeeds_on_fresh_displaced_table_and_handles_oom() {
+    let mut table = Table::new();
+    let insts = [0x0040_0000u64, 0x0040_1000u64];
+    let mut reserved = [0u64; 4];
+
+    // Fresh table has empty `displaced_global_roots`: reservation must pre-allocate a vacant
+    // displaced-root slot and succeed instead of returning `None`.
+    let n = table
+        .reserve_secondary_roots_for_instances(GPU, &insts, 0x00a0_0000, &mut reserved)
+        .expect("fresh unbounded displaced_global_roots must accept first reservation");
+    assert_eq!(n, 2);
+    assert!(table.has_channel_using_root(GPU, 0x00a0_0000));
+
+    // Marking the pre-reserved displaced root reuses the vacant slot cleanly.
+    table.mark_displaced_global_root(GPU, 0x00a0_0000, false);
+
+    // Scratch capacity exhaustion rolls back partial reservations cleanly.
+    let mut tiny = [0u64; 1];
+    assert_eq!(
+        table.reserve_secondary_roots_for_instances(GPU, &insts, 0x00b0_0000, &mut tiny),
+        None
+    );
+    assert!(!table.has_channel_using_root(GPU, 0x00b0_0000));
+
+    // Retiring both channel instances drops their secondary-root pins and evicts the displaced root.
+    let mut eng = RecordingEngine::default();
+    table.retire_external_channel_instance(&mut eng, GPU, insts[0]);
+    assert!(table.has_channel_using_root(GPU, 0x00a0_0000));
+    table.retire_external_channel_instance(&mut eng, GPU, insts[1]);
+    assert!(!table.has_channel_using_root(GPU, 0x00a0_0000));
+}
+
 /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record
 /// exists this only checks that the path is given.
 #[test]

@@ -39,6 +39,7 @@ use nv_rs_core::uvm::replayable_faults::{
 unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_is_disconnected(pci: *mut c_void) -> bool;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
@@ -1865,12 +1866,18 @@ impl LiveEngine {
             return st;
         }
         let st = self.preempt_group(gpu_id, hw_tsg_id, true, None);
-        self.flush_bus();
-        st
+        if st != status::OK {
+            let _ = self.flush_bus_checked();
+            return st;
+        }
+        if !self.flush_bus_checked() {
+            return NvStatus(0x65);
+        }
+        status::OK
     }
 
     /// Phase 2 of `_nv028267rm` UVM CE channel teardown (after runlist removal): flush runlist,
-    /// snapshot channel status, unbind CCSR, and flush bus.
+    /// snapshot channel status, unbind CCSR, and confirm bus flush.
     #[inline(never)]
     pub fn uvm_finish_unbind_ce_channel(&mut self, hw_chid: u32) -> NvStatus {
         if !self.active || self.pci.is_null() {
@@ -1878,13 +1885,18 @@ impl LiveEngine {
         }
         let gpu_id = self.gpu_id;
         self.runlist_flush(gpu_id);
-        let ch_st = self.channel_status(gpu_id, hw_chid);
-        if ch_st == u32::MAX {
+        let Some(_ch_st) = self.read_pascal_register((CCSR_BASE + 4 + 8 * u64::from(hw_chid)) as u32)
+        else {
             return status::RESOURCE_LOST;
-        }
+        };
         let st = self.unbind(gpu_id, hw_chid);
-        self.flush_bus();
-        st
+        if st != status::OK {
+            return st;
+        }
+        if !self.flush_bus_checked() {
+            return NvStatus(0x65);
+        }
+        status::OK
     }
 
     /// Migrates a UVM VA space's top-level PDE3 to UVM's externally allocated page directory
@@ -2700,12 +2712,9 @@ impl LiveEngine {
             return false;
         }
         for _ in 0..10_000 {
-            let Some(v) = self.read_pci_checked(BUS_FLUSH_REG) else {
+            let Some(v) = self.read_pascal_register(BUS_FLUSH_REG as u32) else {
                 return false;
             };
-            if v == u32::MAX {
-                return false;
-            }
             if v & 1 == 0 {
                 return true;
             }
@@ -3885,6 +3894,10 @@ impl LiveEngine {
         self.free_uvm_roots.clear_and_free();
         self.bar1_identity_base = 0;
         self.rm_default_pdb = 0;
+        if !quiesced && !self.pci.is_null() && unsafe { nv_rs_pci_is_disconnected(self.pci) } {
+            quiesced = true;
+            self.pascal_userd_bar1 = None;
+        }
         if self.pascal_userd_bar1.is_none() {
             self.gpu_id = 0;
         }
@@ -4036,6 +4049,29 @@ impl LiveEngine {
 
     /// Executes one `legacy_hal::MmioOp` against this GPU's BAR0 space.
     #[inline(never)]
+    fn exec_legacy_mmio_checked(&self, op: MmioOp) -> Result<u32, NvStatus> {
+        match op {
+            MmioOp::Write32 { reg, val } => self
+                .write_pascal_register(u64::from(reg), val)
+                .map(|()| 0)
+                .map_err(|_| status::RESOURCE_LOST),
+            MmioOp::Read32 { reg } => self
+                .read_pascal_register(reg)
+                .ok_or(status::RESOURCE_LOST),
+            MmioOp::Poll32 { reg, mask, expect } => {
+                for _ in 0..10_000 {
+                    let Some(v) = self.read_pascal_register(reg) else {
+                        return Err(status::RESOURCE_LOST);
+                    };
+                    if (v & mask) == expect {
+                        return Ok(v);
+                    }
+                }
+                Err(NvStatus(0x65))
+            }
+        }
+    }
+
     fn exec_legacy_mmio(&self, op: MmioOp) -> u32 {
         match op {
             MmioOp::Write32 { reg, val } => {
@@ -5440,12 +5476,20 @@ impl Engine for LiveEngine {
     }
 
     fn disable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
+        if self.pci.is_null() {
+            return status::INVALID_STATE;
+        }
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
-        let cur = self.rd32(reg);
+        let Some(cur) = self.read_pascal_register(reg as u32) else {
+            return status::RESOURCE_LOST;
+        };
         if self.arch_mode.is_legacy_8b_runlist() {
-            self.exec_legacy_mmio(legacy_fifo::ccsr_disable_mmio(channel, cur));
-        } else {
-            self.wr32(reg, cur | 0x800);
+            if let Err(st) = self.exec_legacy_mmio_checked(legacy_fifo::ccsr_disable_mmio(channel, cur))
+            {
+                return st;
+            }
+        } else if self.write_pascal_register(reg, cur | 0x800).is_err() {
+            return status::RESOURCE_LOST;
         }
         status::OK
     }
@@ -5453,12 +5497,20 @@ impl Engine for LiveEngine {
     fn channel_idle(&mut self, _gpu: u32, _channel: u32) {}
 
     fn unbind(&mut self, _gpu: u32, channel: u32) -> NvStatus {
-        if self.arch_mode.is_legacy_8b_runlist() {
-            self.exec_legacy_mmio(legacy_fifo::ccsr_unbind_mmio(channel));
-        } else {
-            self.wr32(CCSR_BASE + 8 * u64::from(channel), 0);
+        if self.pci.is_null() {
+            return status::INVALID_STATE;
         }
-        if self.rd32(0x2100) != 0 {
+        if self.arch_mode.is_legacy_8b_runlist() {
+            if let Err(st) = self.exec_legacy_mmio_checked(legacy_fifo::ccsr_unbind_mmio(channel)) {
+                return st;
+            }
+        } else if self
+            .write_pascal_register(CCSR_BASE + 8 * u64::from(channel), 0)
+            .is_err()
+        {
+            return status::RESOURCE_LOST;
+        }
+        if self.read_pascal_register(0x2100).is_some_and(|v| v != 0) {
             self.clear_pfifo_pbdma_intrs();
         }
         status::OK
@@ -5952,48 +6004,60 @@ pub const MAX_LIVE_GPUS: usize = 8;
 /// `LiveEngine` instances.
 pub struct LiveEnginePool {
     engines: [LiveEngine; MAX_LIVE_GPUS],
-    /// GPU IDs whose most recent `deactivate_gpu()` confirmed full channel/runlist/PGRAPH
-    /// quiescence (cleared on reactivation so bridge quarantine drains only confirmed-quiesced GPUs).
-    quiesced_gpus: [u32; MAX_LIVE_GPUS],
+    /// GPU IDs whose most recent `deactivate_gpu()` (or confirmed PCI disconnect/DMA drain)
+    /// confirmed full hardware quiescence (cleared on reactivation).
+    quiesced_gpus: [Option<u32>; MAX_LIVE_GPUS],
 }
 
 impl LiveEnginePool {
     pub const fn new() -> Self {
         Self {
             engines: [const { LiveEngine::new() }; MAX_LIVE_GPUS],
-            quiesced_gpus: [0; MAX_LIVE_GPUS],
+            quiesced_gpus: [None; MAX_LIVE_GPUS],
         }
     }
 
     fn clear_quiesced(&mut self, gpu_id: u32) {
-        if gpu_id == 0 {
-            return;
-        }
         for slot in self.quiesced_gpus.iter_mut() {
-            if *slot == gpu_id {
-                *slot = 0;
+            if *slot == Some(gpu_id) {
+                *slot = None;
             }
         }
     }
 
     fn record_quiesced(&mut self, gpu_id: u32) {
-        if gpu_id == 0 || self.quiesced_gpus.contains(&gpu_id) {
+        if self.quiesced_gpus.contains(&Some(gpu_id)) {
             return;
         }
         for slot in self.quiesced_gpus.iter_mut() {
-            if *slot == 0 {
-                *slot = gpu_id;
+            if slot.is_none() {
+                *slot = Some(gpu_id);
                 return;
             }
         }
     }
 
     /// Returns `true` ONLY when `gpu_id` is not active on any live engine AND its most recent
-    /// `deactivate_gpu()` confirmed full channel/runlist/PGRAPH quiescence.
+    /// deactivation or PCI disconnect/drain confirmed full hardware quiescence.
     pub fn is_gpu_confirmed_quiesced(&self, gpu_id: u32) -> bool {
-        gpu_id != 0
-            && self.by_gpu(gpu_id).is_none()
-            && self.quiesced_gpus.contains(&gpu_id)
+        self.by_gpu(gpu_id).is_none() && self.quiesced_gpus.contains(&Some(gpu_id))
+    }
+
+    /// Marks `gpu_id` confirmed quiesced after permanent PCI disconnect or verified PCI DMA drain
+    /// on removal, provided no live engine is currently active for `gpu_id`.
+    pub fn mark_pci_quiesced(&mut self, gpu_id: u32) -> bool {
+        if self.by_gpu(gpu_id).is_some() {
+            return false;
+        }
+        for eng in self.engines.iter_mut() {
+            if !eng.active && eng.gpu_id == gpu_id {
+                eng.pci = core::ptr::null_mut();
+                eng.pascal_userd_bar1 = None;
+                eng.gpu_id = 0;
+            }
+        }
+        self.record_quiesced(gpu_id);
+        true
     }
 
     pub fn by_gpu(&self, gpu_id: u32) -> Option<&LiveEngine> {
@@ -6277,13 +6341,15 @@ impl LiveEnginePool {
                 }
             }
         }
-        let confirmed = found && all_quiesced;
-        if confirmed {
+        if !found {
+            return self.is_gpu_confirmed_quiesced(gpu_id);
+        }
+        if all_quiesced {
             self.record_quiesced(gpu_id);
         } else {
             self.clear_quiesced(gpu_id);
         }
-        confirmed
+        all_quiesced
     }
 
     /// Marks `gpu_id` as MINION-ready and automatically discovers & trains all GV100

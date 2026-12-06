@@ -4507,13 +4507,12 @@ impl<A: RmAlloc> Table<A> {
         if gpu == 0 || root == 0 || inst_addrs.is_empty() {
             return Some(0);
         }
-        let displaced_ok = self
+        let already_displaced = self
             .displaced_global_roots
             .iter()
             .flatten()
-            .any(|e| e.gpu == gpu && e.root == root)
-            || self.displaced_global_roots.iter().any(Option::is_none);
-        if !displaced_ok {
+            .any(|e| e.gpu == gpu && e.root == root);
+        if !already_displaced && self.displaced_global_roots.alloc_slot().is_none() {
             return None;
         }
         let mut inserted = 0usize;
@@ -4616,6 +4615,14 @@ impl<A: RmAlloc> Table<A> {
                 entry.destroy_engine_vas |= destroy_engine_vas;
                 return;
             }
+        }
+        if let Some(slot) = self.displaced_global_roots.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(DisplacedGlobalRoot {
+                gpu,
+                root,
+                destroy_engine_vas,
+            });
+            return;
         }
         let _ = self.displaced_global_roots.insert(DisplacedGlobalRoot {
             gpu,
