@@ -727,7 +727,7 @@ pub mod mmu_v1 {
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
                 mask: NV_PFB_PRI_MMU_CTRL_ATOMIC_CAPABILITY_BUSY_BIT,
-                expect: 0,
+                expect: NV_PFB_PRI_MMU_CTRL_ATOMIC_CAPABILITY_BUSY_BIT,
             },
         ]
     }

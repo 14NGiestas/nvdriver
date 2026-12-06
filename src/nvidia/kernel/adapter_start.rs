@@ -1851,6 +1851,107 @@ fn load_gm107_falcon_dmem_imem(
     Ok(())
 }
 
+/// Maxwell 1 (`GM107`/`GM108`) `OBJMC + OBJFIFO::StateLoad`:
+/// discovers PTOP CE reset bits, resets and enables PFIFO + CEs in `NV_PMC_ENABLE` (`0x200`),
+/// programs BIF FIFO BAR1 shadow (`0x12d0`), clears/enables PFIFO & PBDMA interrupts,
+/// programs context-switch/PBDMA timeouts, and clears `NV_PFIFO_SCHED_DISABLE` (`0x2630`).
+#[inline(never)]
+fn init_maxwell1_fifo_ce(
+    guard: &mut LockedGpuRegisters,
+    quarantine_out: &mut bool,
+) -> Result<u32, i32> {
+    let pmc = guard.read(0x200)?;
+    if pmc == u32::MAX || (pmc & 0xfff0_0000) == 0xbad0_0000 {
+        return Err(-5);
+    }
+    let mut ce_reset_mask = 0u32;
+    let mut cur_reset: Option<u32> = None;
+    let mut cur_type: Option<u32> = None;
+    for idx in 0..64u32 {
+        let w = guard.read(0x2_2700 + idx * 4).unwrap_or(0);
+        if w == 0 || w == u32::MAX || (w >> 20) == 0xbad {
+            continue;
+        }
+        match w & 3 {
+            2 if (w & 0x08) != 0 => cur_reset = Some((w >> 9) & 0x1f),
+            3 => cur_type = Some((w >> 2) & 0x1fff_ffff),
+            _ => {}
+        }
+        if (w >> 31) == 0 {
+            if matches!(cur_type, Some(1..=3 | 0x13)) {
+                if let Some(bit) = cur_reset {
+                    ce_reset_mask |= 1u32 << bit;
+                }
+            }
+            cur_reset = None;
+            cur_type = None;
+        }
+    }
+    let fifo_ce_mask = (1u32 << 8) | ce_reset_mask;
+    guard.write(0x200, pmc & !fifo_ce_mask)?;
+    let _ = guard.read(0x200);
+    unsafe { nv_rs_os_busy_us(20) };
+    let pfifo_res: Result<(), i32> = (|| {
+        guard.write(0x200, pmc | fifo_ce_mask | (1u32 << 16))?;
+        let _ = guard.read(0x200);
+        unsafe { nv_rs_os_busy_us(20) };
+
+        let bar1_lo = guard.read(0x8_8014)?;
+        let bar1_hi = guard.read(0x8_8018)?;
+        guard.write(0x12d0, (bar1_lo >> 26) | ((bar1_hi & 0xff) << 6))?;
+
+        guard.write(0x2528, 0)?;
+        guard.write(0x2100, u32::MAX)?;
+        guard.write(0x2140, u32::MAX)?;
+        let pbdma_raw = guard.read(0x2004)?;
+        if pbdma_raw == u32::MAX || (pbdma_raw & 0xfff0_0000) == 0xbad0_0000 {
+            return Err(-5);
+        }
+        let pbdma_count = (pbdma_raw & 0xff).min(16);
+        if pbdma_count > 0 {
+            let pmc_pbdma = guard.read(0x204)?;
+            if pmc_pbdma == u32::MAX || (pmc_pbdma & 0xfff0_0000) == 0xbad0_0000 {
+                return Err(-5);
+            }
+            let pbdma_mask = (1u32 << pbdma_count) - 1;
+            guard.write(0x204, pmc_pbdma | pbdma_mask)?;
+        }
+        for p in 0..pbdma_count {
+            let base = 0x4_0000 + p * 0x2000;
+            let cfg = guard.read(base + 0x13c)?;
+            if nv_rs_core::gpu::gr_golden::is_pri_error(cfg) {
+                return Err(-5);
+            }
+            guard.write(base + 0x13c, cfg & 0xffff_f7ff)?;
+            guard.write(base + 0x108, u32::MAX)?;
+            guard.write(base + 0x10c, 0xffff_f7ff)?;
+            guard.write(base + 0x148, u32::MAX)?;
+            guard.write(base + 0x14c, u32::MAX)?;
+        }
+
+        guard.write(0x2630, 0)?;
+        for p in 0..pbdma_count {
+            guard.write(0x2350 + p * 4, 0x1000_0010)?;
+        }
+        let tmo_base = guard.read(0x2a04)?;
+        if nv_rs_core::gpu::gr_golden::is_pri_error(tmo_base) {
+            return Err(-5);
+        }
+        guard.write(0x2a04, tmo_base | 0x3fff_ffff)?;
+        for p in 0..pbdma_count {
+            guard.write(0x4_012c + p * 0x2000, 0x3fff_ffff)?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = pfifo_res {
+        if !restore_gm107_pmc_enable(guard, pmc & !fifo_ce_mask) {
+            *quarantine_out = true;
+        }
+        return Err(err);
+    }
+    Ok(pmc)
+}
+
 /// Unpacks GM107 netlist `0x1147e08` from `gm20x.fw`, resets GR, replays `sw_non_ctx_load`,
 /// boots FECS and GPCCS in non-secure mode (`_nv027341rm`/`_nv029616rm`/`_nv027644rm`/
 /// `_nv033527rm`/`_nv033345rm`), discovers `main_ctx_size` via FECS method `0x10`, and
@@ -1922,112 +2023,7 @@ fn boot_gm107_gr_nonsecure(
         return Err(-22);
     }
 
-    // 1. GM107 OBJMC + OBJFIFO::StateLoad (`_nv043609rm`, `_nv028308rm`, `_nv017752rm`,
-    //    `_nv027982rm`, `_nv027979rm`, `_nv027753rm`): discover PTOP CE reset bits, reset
-    //    and enable PFIFO (bit 8) + PGRAPH (bit 12) + CEs in NV_PMC_ENABLE (0x200),
-    //    program BIF FIFO BAR1 shadow (0x12d0), clear/enable PFIFO & PBDMA interrupts,
-    //    program context-switch/PBDMA timeouts, and clear NV_PFIFO_SCHED_DISABLE (0x2630).
-    let pmc = guard.read(0x200)?;
-    if pmc == u32::MAX || (pmc & 0xfff0_0000) == 0xbad0_0000 {
-        return Err(-5);
-    }
-    let mut ce_reset_mask = 0u32;
-    let mut cur_reset: Option<u32> = None;
-    let mut cur_type: Option<u32> = None;
-    for idx in 0..64u32 {
-        let w = guard.read(0x2_2700 + idx * 4).unwrap_or(0);
-        if w == 0 || w == u32::MAX || (w >> 20) == 0xbad {
-            continue;
-        }
-        match w & 3 {
-            2 if (w & 0x08) != 0 => cur_reset = Some((w >> 9) & 0x1f),
-            3 => cur_type = Some((w >> 2) & 0x1fff_ffff),
-            _ => {}
-        }
-        if (w >> 31) == 0 {
-            if matches!(cur_type, Some(1..=3 | 0x13)) {
-                if let Some(bit) = cur_reset {
-                    ce_reset_mask |= 1u32 << bit;
-                }
-            }
-            cur_reset = None;
-            cur_type = None;
-        }
-    }
-    // 1. Reset PFIFO (bit 8) and Copy Engines FIRST (exact `OBJFIFO::StateLoad` order),
-    //    then initialize PFIFO before resetting PGRAPH (bit 12) separately so PFIFO is
-    //    already out of reset when PGRAPH's GRFIFO comes up and initializes host credits.
-    let fifo_ce_mask = (1u32 << 8) | ce_reset_mask;
-    guard.write(0x200, pmc & !fifo_ce_mask)?;
-    let _ = guard.read(0x200);
-    unsafe { nv_rs_os_busy_us(20) };
-    let pfifo_res: Result<(), i32> = (|| {
-        guard.write(0x200, pmc | fifo_ce_mask | (1u32 << 16))?;
-        let _ = guard.read(0x200);
-        unsafe { nv_rs_os_busy_us(20) };
-
-        // `_nv017752rm`: BIF FIFO BAR1 shadow (`0x12d0`) from PCI BAR1 config shadow (`0x88014`/`0x88018`).
-        let bar1_lo = guard.read(0x8_8014)?;
-        let bar1_hi = guard.read(0x8_8018)?;
-        guard.write(0x12d0, (bar1_lo >> 26) | ((bar1_hi & 0xff) << 6))?;
-
-        // `_nv027982rm` & `_nv027979rm`: PFIFO and per-PBDMA interrupt clear/enable.
-        guard.write(0x2528, 0)?;
-        guard.write(0x2100, u32::MAX)?;
-        guard.write(0x2140, u32::MAX)?;
-        let pbdma_raw = guard.read(0x2004)?;
-        if pbdma_raw == u32::MAX || (pbdma_raw & 0xfff0_0000) == 0xbad0_0000 {
-            return Err(-5);
-        }
-        let pbdma_count = (pbdma_raw & 0xff).min(16);
-        if pbdma_count > 0 {
-            let pmc_pbdma = guard.read(0x204)?;
-            if pmc_pbdma == u32::MAX || (pmc_pbdma & 0xfff0_0000) == 0xbad0_0000 {
-                return Err(-5);
-            }
-            let pbdma_mask = (1u32 << pbdma_count) - 1;
-            guard.write(0x204, pmc_pbdma | pbdma_mask)?;
-        }
-        for p in 0..pbdma_count {
-            let base = 0x4_0000 + p * 0x2000;
-            let cfg = guard.read(base + 0x13c)?;
-            if nv_rs_core::gpu::gr_golden::is_pri_error(cfg) {
-                return Err(-5);
-            }
-            guard.write(base + 0x13c, cfg & 0xffff_f7ff)?;
-            guard.write(base + 0x108, u32::MAX)?;
-            guard.write(base + 0x10c, 0xffff_f7ff)?;
-            guard.write(base + 0x148, u32::MAX)?;
-            guard.write(base + 0x14c, u32::MAX)?;
-        }
-
-        // `_nv027980rm` (`0x2350 + 4*i = 0x1000_0010`), `_nv027658rm` (`0x2a04 |= 0x3fff_ffff`),
-        // `_nv027665rm` (`0x4012c + p*0x2000 = 0x3fff_ffff`). On GM107, `+0x160` (`_nv027752rm`)
-        // and `+0x500` (`_nv027657rm`) are no-op stubs so `0x2a0c` is not written.
-        guard.write(0x2630, 0)?;
-        for p in 0..pbdma_count {
-            guard.write(0x2350 + p * 4, 0x1000_0010)?;
-        }
-        let tmo_base = guard.read(0x2a04)?;
-        if nv_rs_core::gpu::gr_golden::is_pri_error(tmo_base) {
-            return Err(-5);
-        }
-        guard.write(0x2a04, tmo_base | 0x3fff_ffff)?;
-        for p in 0..pbdma_count {
-            guard.write(0x4_012c + p * 0x2000, 0x3fff_ffff)?;
-        }
-        Ok(())
-    })();
-    if let Err(err) = pfifo_res {
-        // Hold PFIFO (bit 8) and copy engines cleanly in reset (`pmc & !fifo_ce_mask`) on every
-        // failure exit after PFIFO/CE enable so PFIFO is never left running with partial interrupt
-        // or PBDMA programming; quarantine the GPU if reset readback cannot be confirmed. A later
-        // boot attempt resets PFIFO through PMC bit 8 and reprograms it cleanly.
-        if !restore_gm107_pmc_enable(guard, pmc & !fifo_ce_mask) {
-            *quarantine_out = true;
-        }
-        return Err(err);
-    }
+    let pmc = init_maxwell1_fifo_ce(guard, quarantine_out)?;
 
     // 2. Exact GM107 `_nv033664rm` -> `_nv033298rm` (`OBJGR::StateLoad`) -> `_nv033633rm`
     //    AFTER PFIFO is up: reset PGRAPH (bit 12), ensure GR ELCG/BLCG gate is RUN (`0x20200`)
@@ -2606,7 +2602,7 @@ fn boot_maxwell_pascal_pre_gsp(
     runtime: bool,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
-    if !runtime || level == 0 || !matches!(profile.id, ChipId::Gm107 | ChipId::Gp100) {
+    if !runtime || level == 0 || !matches!(profile.id, ChipId::Gm107 | ChipId::Gm108 | ChipId::Gp100) {
         return boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
     }
     // If a prior GM107 abort could not confirm reset or a prior runtime teardown remained
@@ -2617,7 +2613,7 @@ fn boot_maxwell_pascal_pre_gsp(
         let mut release_uuid: Option<[u8; 16]> = None;
         {
             let _api = unsafe { ApiGuard::acquire() };
-            if profile.id == ChipId::Gm107 {
+            if profile.id.is_maxwell_gen1() {
                 let _reg = unsafe { lease.lock_register_io() }?;
                 unsafe { crate::rmapi_node::clear_gm107_quarantine(lease.pci_token())? };
             }
@@ -2660,7 +2656,7 @@ fn boot_maxwell_pascal_pre_gsp(
     let engines_unquiesced = {
         let _api = unsafe { ApiGuard::acquire() };
         unsafe {
-            (profile.id == ChipId::Gm107
+            (profile.id.is_maxwell_gen1()
                 && crate::rmapi_node::is_gm107_quarantined(lease.pci_token()))
                 || crate::rmapi_node::has_incomplete_teardown(lease.pci_token())
         }
@@ -3205,7 +3201,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let mut release_uuid: Option<[u8; 16]> = None;
         {
             let _api = unsafe { ApiGuard::acquire() };
-            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
+            if profile.id.is_maxwell_gen1() {
                 let _reg = unsafe { lease.lock_register_io() }?;
                 unsafe { crate::rmapi_node::clear_gm107_quarantine(pci)? };
             }
@@ -3413,7 +3409,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             Err(_) => {
                 // GM107/GM108: ACR not supported (`0x56`); boot FECS/GPCCS non-secure from netlist `0x1147e08`.
                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, 0) };
-                if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
+                if profile.id.is_maxwell_gen1() {
                     let loaded = match &legacy_fw {
                         Ok(loaded) => loaded,
                         Err(_) => {
@@ -3521,7 +3517,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // Non-runtime diagnostic bring-up on GM107 runs FECS/GPCCS only for the probe above:
     // halt GR and confirm reset before returning `-95` (quarantining if reset cannot be
     // confirmed), while leaving `runtime == true` running for golden activation.
-    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 && !runtime {
+    if profile.id.is_maxwell_gen1() && !runtime {
         if !halt_gm107_gr_engines(&mut guard) {
             gm107_quarantine = true;
         }
@@ -3561,7 +3557,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     golden.as_ref(),
                     probed_topology,
                 ) {
-                    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
+                    if profile.id.is_maxwell_gen1() {
                         let halted = lease
                             .lock_register_io()
                             .is_ok_and(|mut g| halt_gm107_gr_engines(&mut g));

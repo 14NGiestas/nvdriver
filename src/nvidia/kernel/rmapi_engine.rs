@@ -5188,7 +5188,7 @@ impl LiveEngine {
             alignment: 0x1000,
         };
         self.gr_ctx_count = 2;
-        if profile.id == ChipId::Gm107 {
+        if profile.id.is_maxwell_gen1() {
             let abort_gm107 = |this: &mut Self, err: i32, reset_gr: bool| -> Result<(), i32> {
                 if reset_gr && !this.confirm_pgraph_in_reset() {
                     // Could not confirm PGRAPH is in reset: quarantine this slot tied to its
@@ -6370,12 +6370,14 @@ impl Engine for LiveEngine {
         if cleared {
             status::OK
         } else {
-            if self.arch_mode.is_pascal() {
-                let pending = self.rd32(eng_rl_reg);
-                unsafe {
-                    nv_rs_bringup_note(self.pci, 0x4c47_00de, runlist);
-                    nv_rs_bringup_note(self.pci, 0x4c47_00df, pending);
-                }
+            let pending = self.rd32(eng_rl_reg);
+            let intr0 = self.rd32(0x2100);
+            let pmc = self.rd32(0x200);
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x4c47_00de, runlist);
+                nv_rs_bringup_note(self.pci, 0x4c47_00df, pending);
+                nv_rs_bringup_note(self.pci, 0x4c47_00e2, intr0);
+                nv_rs_bringup_note(self.pci, 0x4c47_00e3, pmc);
             }
             NvStatus(0x65) // NV_ERR_TIMEOUT
         }

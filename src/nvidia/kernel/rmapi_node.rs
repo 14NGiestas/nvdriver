@@ -3469,9 +3469,29 @@ pub(crate) unsafe fn gpu_is_maxwell(gpu_id: u32) -> bool {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn maxwell_v1_big_page_shift(gpu_id: u32) -> Result<u8, ()> {
+    unsafe {
+        if !gpu_is_maxwell(gpu_id) {
+            return Ok(0);
+        }
+        if let Some(eng) = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id) {
+            if let Some(shift) = eng.maxwell_v1_big_page_shift() {
+                return Ok(shift);
+            }
+        }
+        Err(())
+    }
+}
+
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn gpu_is_maxwell(_gpu_id: u32) -> bool {
     false
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn maxwell_v1_big_page_shift(_gpu_id: u32) -> Result<u8, ()> {
+    Ok(0)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
