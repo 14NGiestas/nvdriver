@@ -5335,6 +5335,21 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             u32 cmd = *(u32 *)(top + 8);
             u32 size = *(u32 *)(top + 24);
             u32 st = *(u32 *)(top + 28);
+            /* A repeated control is a userspace retry loop: report it at geometrically
+             * growing counts so a stuck loop is visible without flooding the log. */
+            {
+                static u32 repeat_cmd;
+                static u32 repeat_count;
+                if (cmd == repeat_cmd) {
+                    repeat_count++;
+                    if (repeat_count == 0x1000 || repeat_count == 0x100000)
+                        pr_info("nvidia_rs: rt RM_CONTROL repeat cmd=0x%x n=%u status=0x%x\n",
+                                cmd, repeat_count, st);
+                } else {
+                    repeat_cmd = cmd;
+                    repeat_count = 0;
+                }
+            }
             /* paramsSize (NVOS54 offset 24) shows a caller that sends another release's struct size. */
             if (st != 0 && cmd != 0x2080182a && cmd != 0x00de0001 &&
                 cmd != 0x2080a637 && cmd != 0x20808165)
