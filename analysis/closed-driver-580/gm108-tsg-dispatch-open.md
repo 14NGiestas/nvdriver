@@ -29,6 +29,13 @@ mapped page, almost certainly the channel USERD `GP_GET`, which never advances.
 - `NV_PFIFO_INTR_SCHED_ERROR (0x254c)` code was `0x20` in the runs where it was
   read; neither the GV100 reference header nor Nouveau decodes `0x20`.
 
+## Channel preconditions verified against the reference checklist
+
+Bind and enable (`CCSR 0x11000001`), USERD pointer, ChID, per-channel `GP_BASE`, and the GR
+context commit (`RAMFC 0xac = 0x30000`, `0x210 = ctx_va | 4`, `0x214 = ctx_va >> 32`) all
+match. The host doorbell is not the blocker: writing both the Maxwell offset (`0x810056`)
+and the GV100 offset (`0x810090`) with the ChID changed nothing (`GP_GET` stayed 0).
+
 ## Already fixed and verified live in this line
 
 - Maxwell 8-byte runlist entries: channel entry `[chid, inst >> 12]`
@@ -77,6 +84,13 @@ mapped page, almost certainly the channel USERD `GP_GET`, which never advances.
    engine services. libcuda calls it ~89 times per run.
 
 ## Tooling
+
+- Ghidra 12.1.2 is available on this host through a local flake
+  (`/tmp/nvrs-work/ghidra-env/flake.nix`, `ghidra-bin` from the pinned nixpkgs rev):
+  `/nix/store/fmq91062wv1azw7jn51phdrp2zp0f1pc-ghidra-12.1.2/lib/ghidra/support/analyzeHeadless`
+  with `/nix/store/mxf12821brqjb2kv1p3v8b9n6d5741y0-openjdk-21.0.12+8`. A full auto-analysis of
+  the 112 MB object needs more RAM than the box has free; import without analysis and
+  analyze only the FIFO ranges, or slice the object first.
 
 - `nvk.rel.o`: `ld -r` of `kernel/nvidia/nv-kernel.o_binary` from
   `/nix/store/dk06vdpbxlzr73cjf5rfax5049si6lcc-NVIDIA-Linux-x86_64-580.178.04.run`
