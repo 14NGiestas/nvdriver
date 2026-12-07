@@ -1017,9 +1017,41 @@ impl LiveEngine {
             (NOTE_RUNLIST_WAIT + 1, self.rd32(eng_rl_reg)),
             (NOTE_RUNLIST_WAIT + 2, self.rd32(0x2100)),
             (NOTE_RUNLIST_WAIT + 3, self.rd32(0x0200)),
+            (NOTE_RUNLIST_WAIT + 4, self.rd32(0x10_0e60)),
         ];
         for (code, value) in samples {
             unsafe { nv_rs_bringup_note(self.pci, code, value) };
+        }
+        // Per-PBDMA interrupt/error latches, indexed by PBDMA number in the code's low
+        // byte: `0x524c0100 + p` err0 (0x40108), `0x524c0200 + p` err1 (0x40148).
+        for p in 0..14u32 {
+            let err0 = self.rd32(0x4_0108 + u64::from(p) * 0x2000);
+            if err0 != 0 && err0 != u32::MAX {
+                unsafe { nv_rs_bringup_note(self.pci, 0x524c_0100 + p, err0) };
+            }
+            let err1 = self.rd32(0x4_0148 + u64::from(p) * 0x2000);
+            if err1 != 0 && err1 != u32::MAX {
+                unsafe { nv_rs_bringup_note(self.pci, 0x524c_0200 + p, err1) };
+            }
+        }
+        // CCSR entries that are actually bound, indexed by channel id in the code's low
+        // byte: `0x524c0300 + ch` the CCSR word, `0x524c0400 + ch` its status word.
+        for ch in 0..32u32 {
+            let word = self.rd32(CCSR_BASE + 8 * u64::from(ch));
+            if word != 0 && word != u32::MAX {
+                unsafe { nv_rs_bringup_note(self.pci, 0x524c_0300 + ch, word) };
+            }
+            let state = self.rd32(CCSR_BASE + 4 + 8 * u64::from(ch));
+            if state != 0 && state != u32::MAX {
+                unsafe { nv_rs_bringup_note(self.pci, 0x524c_0400 + ch, state) };
+            }
+        }
+        // PBDMA `GP_BASE` (0x40048 + p * 0x2000), only when backed by real hardware.
+        for p in 0..14u32 {
+            let gp = self.rd32(0x4_0048 + u64::from(p) * 0x2000);
+            if gp != 0 && gp != u32::MAX && (gp >> 20) != 0xbad {
+                unsafe { nv_rs_bringup_note(self.pci, 0x524c_0600 + p, gp) };
+            }
         }
     }
 
@@ -6404,6 +6436,14 @@ impl Engine for LiveEngine {
                 nv_rs_bringup_note(self.pci, 0x4c47_00e2, intr0);
                 nv_rs_bringup_note(self.pci, 0x4c47_00e3, pmc);
             }
+            // The exact image PFIFO is stuck parsing: `0x524c0700 + i` word `i` and
+            // `0x524c0710` the entry count (dumped here, where no later submit can
+            // rewrite the buffer while we read it).
+            for i in 0..core::cmp::min(self.runlist_entries, 16) {
+                let word = self.pramin_read32(buf + u64::from(i) * 4);
+                unsafe { nv_rs_bringup_note(self.pci, 0x524c_0700 + i, word) };
+            }
+            unsafe { nv_rs_bringup_note(self.pci, 0x524c_0710, self.runlist_entries) };
             NvStatus(0x65) // NV_ERR_TIMEOUT
         }
     }
