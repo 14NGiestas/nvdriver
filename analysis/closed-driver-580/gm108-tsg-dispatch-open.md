@@ -1,0 +1,91 @@
+# GM108 CUDA context: why PFIFO never dispatches the TSG
+
+Status 2026-12-07. Open question, evidence and next REA steps for the Maxwell
+(`GM107`/`GM108`) host-channel path. Written after live reproduction on
+`0000:01:00.0` (GM108, 10de:134d) with the exact 580.178.04 userspace.
+
+## Symptom
+
+`cuInit` and `cuDeviceGet` succeed, `cuCtxCreate_v2` hangs. The process spins in
+userspace (`utime` grows, `stime` flat, `wchan` 0): libcuda busy-waits on a
+mapped page, almost certainly the channel USERD `GP_GET`, which never advances.
+
+## Live evidence (notes in dmesg, `0x524c....`/`0x4c47....` codes)
+
+- Runlist submit completes: `NV_PFIFO_ENG_RUNLIST(0)` PENDING clears, no
+  `SCHED_ERROR` is raised any more after the encoding fixes.
+- `NV_PFIFO_ENG_RUNLIST(0) = 0x00000011` at first teardown: `LENGTH` (bits 15:0)
+  17, PENDING clear.
+- Channel is bound and enabled: CCSR status reads `0x11000001` (matches the
+  V100 reference expectation).
+- RAMFC (read back through PRAMIN): distinct `GP_BASE` per channel
+  (`0x2_00XX0000`, 1024 entries), USERD pointer and ChID all correct.
+- USERD at teardown: `GP_PUT (0x8c) = 1`, `GP_GET (0x88) = 0` for every channel:
+  the kick happened, nothing consumed it.
+- Scheduler idle at first teardown: `0x2630 = 0`, `0x2638 = 0`, `0x263c = 0`,
+  `0x2a00 = 0`, `0x2100 = 0`, `NV_PFIFO_ENGINE_STATUS(0..2)` show no context.
+- PBDMA0/1 (the only GM108 PBDMAs) error latches are clean; PBDMA2..13 read
+  the `0xbadxxxxx` PRI sentinel because they do not exist.
+- `NV_PFIFO_INTR_SCHED_ERROR (0x254c)` code was `0x20` in the runs where it was
+  read; neither the GV100 reference header nor Nouveau decodes `0x20`.
+
+## Already fixed and verified live in this line
+
+- Maxwell 8-byte runlist entries: channel entry `[chid, inst >> 12]`
+  (Nouveau `gm107_runl_insert_chan`), TSG header in the `gk110_runl_insert_cgrp`
+  layout. These removed the `RUNLIST_FETCH_BUSY` / `SCHED_ERROR` stall.
+- CCSR enable trigger is `0x400` (bit 10), not `0x100`.
+- UVM `0x1b` channel resources only for GR engine channels (a CE channel in the
+  same TSG has none; UVM ignores `base`/`length` when the count is 0).
+
+## Ruled out
+
+- Runlist image malformed or referencing unbound channels (image matches CCSR).
+- Channel not bound/enabled.
+- RAMFC fields missing.
+- PBDMA error latches (the `0xbad` reads are absent hardware).
+- A tight ioctl retry loop (histogram: no control hotter than ~90 calls).
+
+## Next REA steps (needs the closed object; `nv-kernel.o_binary` from the .run)
+
+1. Find the runlist entry writer. `fifo.md` line 71/180: object at
+   `OBJFIFO+0x858`, methods `+0x48` (channel) and `+0x50` (TSG header), created
+   by `_nv028064rm`. Recover the vtable by emulating `_nv028064rm` with
+   binder-selected tables (the repo's Unicorn oracle harness pattern), or by
+   reading the packed HAL table referenced around `.data` offset `0xbd0b4b`
+   (32-bit function pointers, `R_X86_64_32S` relocations).
+2. Compare the Maxwell TSG header bytes the original writes with ours.
+   Ours: `(members << 26) | (128 << 18) | (3 << 14) | 0x2000 | tsg`. The
+   `128 << 18` / `3 << 14` fields correspond to timeslice timeout `0x80` /
+   scale `3`, the same values the V100 trace shows at bits `18..25` / `14..17`.
+3. Trace the TSG activation. After the runlist submit the original services the
+   runlist event (`R 0x100, R 0x2100, R 0x2140, R 0x2a00, W 0x2a00, R 0x2100`)
+   and the trace shows the hardware raising `INTR_0` bit 30. Our submits raise
+   nothing. Find where the original triggers the first timeslice (PTIMER alarm
+   writes `0x9420..0x9428` were seen in the trace but not attributed; see
+   `fifo.md` open question 3) and whether `NV_PFIFO_PREEMPT (0x2634)` is used.
+4. Check the engine-to-PBDMA assignment for GM108 (`fifo.md` line 95: engine
+   info rows carry two PBDMA ids at `+0x40/+0x44`; table built by `_nv027760rm`
+   from PTOP) against what our `engine_runlist` mapping assumes.
+5. Resolve the CE2 runlist mapping: `gm108-full-test` maps CE2 (engine 11) to
+   runlist 6 with the generic `11..=17 => engine - 5`, while a later version on
+   `gm108-bit-i-devinit` special-cases Maxwell CE2 as sharing runlist 0 with
+   GR0 (GRCE). Only one can match the hardware; check which channels of the
+   CUDA TSG are affected.
+6. Reconsider `MC_SERVICE_INTERRUPTS`: our handler is a stub returning OK; the
+   original `_nv058224rm` dispatches into the FIFO ISR `_nv037739rm` and other
+   engine services. libcuda calls it ~89 times per run.
+
+## Tooling
+
+- `nvk.rel.o`: `ld -r` of `kernel/nvidia/nv-kernel.o_binary` from
+  `/nix/store/dk06vdpbxlzr73cjf5rfax5049si6lcc-NVIDIA-Linux-x86_64-580.178.04.run`
+  (extract with `sh <run> --extract-only`).
+- `nvk.dr.dis` / `nvk.dis`: full `objdump -dr` disassembly (relocation targets
+  included with `-r`).
+- Live loop: `insmod nvidia_rs.ko`, hold `/dev/nvidia-rs-0000:01:00.0` +
+  `/dev/nvidia-rs-rmapi-ctl` + `/dev/nvidia-rs-uvm`, run
+  `tools/rmapi_namespace_launcher.py --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0
+  --bdf 0=0000:01:00.0 --user 1003:100 -- <cuda test>`, then `rmmod`.
+  Userspace: nixpkgs rev `d83daba3` `nvidiaPackages.dc_580` (580.178.04,
+  `allowUnfree`).
