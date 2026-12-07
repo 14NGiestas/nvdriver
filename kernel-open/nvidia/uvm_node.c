@@ -656,6 +656,14 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
                 memcpy(&a0, buf, sizeof(a0));
             if (size >= 16)
                 memcpy(&a1, buf + 8, sizeof(a1));
+            if (cmd == 0x1b && size >= 0x30) {
+                u32 w[12];
+                int i;
+                for (i = 0; i < 12; i++)
+                    memcpy(&w[i], buf + i * 4, sizeof(u32));
+                pr_info("nvidia_rs: uvm 0x1b block %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                        w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11]);
+            }
             if (cmd == NV_RS_UVM_MAP_EXTERNAL_ALLOCATION) {
                 if (diagnostic.stage)
                     pr_info_ratelimited("nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x stage=%s gpu_minor=%d mapped_bytes=%llu requested_bytes=%llu\n",

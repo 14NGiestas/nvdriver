@@ -1366,7 +1366,16 @@ impl Backend for KernelUvmBackend {
         out.token = (u64::from(channel.client) << 32) | u64::from(channel.object);
         out.runlist_id = runlist_id;
         out.tsg = Some(group_id);
-        if runlist_id == 0 && ctx_vram != 0 && ctx_size != 0 {
+        // On Maxwell a CE channel shares runlist 0 with GR, but RM reports channel
+        // resources only for GR channels (the ones with context buffers): UVM ignores
+        // base/length exactly when the count is zero (uvm_user_channel.c), and libcuda
+        // passes an empty range for the non-GR channel.
+        let is_gr = unsafe { rmapi_node::channel_engine(channel.client, channel.object) }
+            .is_some_and(|engine| {
+                (nv_rs_core::rmapi::channel::ENGINE_GR0..=nv_rs_core::rmapi::channel::ENGINE_GR7)
+                    .contains(&engine)
+            });
+        if is_gr && runlist_id == 0 && ctx_vram != 0 && ctx_size != 0 {
             out.resources[0] = ChannelResource {
                 id: 0,
                 descriptor: ctx_vram,

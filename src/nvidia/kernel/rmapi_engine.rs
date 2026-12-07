@@ -6167,6 +6167,12 @@ impl Engine for LiveEngine {
     fn bind(&mut self, _gpu: u32, channel: u32, word: u32) -> NvStatus {
         self.record_channel(channel);
         self.wr32(CCSR_BASE + 8 * u64::from(channel), word);
+        // Experiment: `0x524c0b00 + ch` the bind word, `0x524c0b80 + ch` its readback.
+        let rb = self.rd32(CCSR_BASE + 8 * u64::from(channel));
+        unsafe {
+            nv_rs_bringup_note(self.pci, 0x524c_0b00 + (channel & 0xff), word);
+            nv_rs_bringup_note(self.pci, 0x524c_0b80 + (channel & 0xff), rb);
+        }
         status::OK
     }
 
@@ -6179,13 +6185,53 @@ impl Engine for LiveEngine {
         } else {
             self.wr32(reg, cur | 0x400);
         }
-        let _ = self.rd32(reg);
+        let after = self.rd32(reg);
+        // Diagnostic: `0x524c0c00 + ch` status before enable, `0x524c0d00 + ch` after.
+        if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x524c_0c00 + (channel & 0xff), cur);
+                nv_rs_bringup_note(self.pci, 0x524c_0d00 + (channel & 0xff), after);
+            }
+        }
         status::OK
     }
 
     fn disable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
         if self.pci.is_null() {
             return status::INVALID_STATE;
+        }
+        // Diagnostic at teardown: `0x524c0f00 + ch` USERD GP_GET (0x88), `0x524c0f40 + ch`
+        // GP_PUT (0x8c), `0x524c0f80 + ch` channel handle. Equal GET/PUT means the kick
+        // never reached the FIFO.
+        if let Some((handle, userd, gpfifo)) =
+            unsafe { crate::rmapi_node::channel_userd_by_id(self.gpu_id, channel) }
+        {
+            let get = self.pramin_read32(userd + 0x88);
+            let put = self.pramin_read32(userd + 0x8c);
+            let base = 0x524c_0f00 + (channel & 0x3f);
+            unsafe {
+                nv_rs_bringup_note(self.pci, base, get);
+                nv_rs_bringup_note(self.pci, base + 0x40, put);
+                nv_rs_bringup_note(self.pci, base + 0x80, handle);
+                nv_rs_bringup_note(self.pci, 0x524c_1100, gpfifo as u32);
+                nv_rs_bringup_note(self.pci, 0x524c_1140, (gpfifo >> 32) as u32);
+            }
+        }
+        // PBDMA0/1 state: `0x524c1000 + p` GP_BASE (0x40048), `0x524c1040 + p` err0
+        // (0x40108), `0x524c1080 + p` err1 (0x40148), `0x524c10c0 + p` ctxsw timeout (0x4012c).
+        for p in 0..2u32 {
+            let off = u64::from(p) * 0x2000;
+            let values = [
+                self.rd32(0x4_0048 + off),
+                self.rd32(0x4_0108 + off),
+                self.rd32(0x4_0148 + off),
+                self.rd32(0x4_012c + off),
+            ];
+            for (i, value) in values.into_iter().enumerate() {
+                unsafe {
+                    nv_rs_bringup_note(self.pci, 0x524c_1000 + i as u32 * 0x40 + p, value)
+                };
+            }
         }
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let Some(cur) = self.read_pascal_register(reg as u32) else {
@@ -6394,7 +6440,8 @@ impl Engine for LiveEngine {
                 };
                 words
             } else {
-                legacy_fifo::encode_runlist_channel_v1(chid)
+                let instance = (u64::from(entry[3]) << 32) | u64::from(entry[2] & !0xfff);
+                legacy_fifo::encode_runlist_channel_v1(chid, instance)
             };
             self.pramin_write32(base, v1[0]);
             self.pramin_write32(base + 4, v1[1]);
