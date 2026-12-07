@@ -4,7 +4,14 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
-## 0. Latest status (2026-12-06)
+## 0. Latest status (2026-12-07)
+
+### 2026-12-07 - GM108 diagnostics for the `cuCtxCreate_v2` FIFO stall and flush-page parking
+
+- **Host state after the last unload leak is clean again:** `0000:01:00.0` has no driver bound, `enable=0`, no `nv_rs_pci_open`/`dma_adapter` leftovers, and no `0x91000000-0x91ffffff` reservation in `/proc/iomem` (a reboot happened since). `tainted=4160` (OOT + user, no oops bit) and no `D`-state driver threads.
+- **Live smoke on this build (`b1088ec7`):** `insmod nvidia_rs.ko`, open `/dev/nvidia-rs-0000:01:00.0` (held), open `/dev/nvidia-rs-rmapi-ctl`, `/dev/nvidia-rs-uvm` and `/dev/nvidia-rs-rmapi-gpu0` while held, close all, `rmmod nvidia_rs` - all clean, no `iomem` leak and no parking notes.
+- **New diagnostics (no behavior change):** `NOTE_RUNLIST_WAIT` `0x524c0001..4` in `runlist_wait`/`runlist_begin` timeout paths (runlist number, `NV_PFIFO_ENG_RUNLIST(rl)`, `NV_PFIFO_INTR_0`, `NV_PMC_ENABLE`), and `NOTE_FLUSH_PARK` `0x464c0001` in the flush-page reclaim path (value `pci_quiesce << 8 | teardown_ok`, or `2 << 16 | 0x88004`, or `3 << 16 | flush readback`, or `4` force-close failed). Commit `b1088ec7`.
+- **Still blocked:** the `cuCtxCreate_v2` reproduction needs the extracted 580.178.04 userspace and the namespace launcher; that userspace is not present on this host, so the flush-page retain-vs-retire decision (drop the page for GM108 vs full GM108 teardown parity) is deferred to the next live run, guided by `NOTE_FLUSH_PARK`.
 
 ### 2026-12-06 - GM108 pre-GSP bring-up on `0000:01:00.0`: first open and Stage 3b pass
 
