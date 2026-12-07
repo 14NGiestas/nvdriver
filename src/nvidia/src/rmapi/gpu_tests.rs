@@ -10987,6 +10987,149 @@ mod pr10_tests {
         assert_eq!(eng.async_scrubs.len(), 1);
     }
 
+    /// `NV_ESC_RM_MAP_MEMORY_DMA` of a compute object (its empty SMSKED_MESSAGE MMIO page)
+    /// through `Node` on a GA106: the default mapping succeeds, while an explicit kind override
+    /// to an ordinary kind and a virtual-kind override are both refused before the engine is
+    /// called, with the fixed VA they asked for released again.
+    #[test]
+    fn compute_mmio_dma_map_refuses_ordinary_kind_overrides_before_the_engine() {
+        const FLAG_DMA_OFFSET_FIXED: u32 = 0x0000_8000;
+        const FLAG_PTE_KIND_OVERRIDE: u32 = 0x0008_0000;
+        const FLAG_USE_VIRTUAL_PTE_KIND: u32 = 0x0000_0008;
+        const VAS: u32 = 0x9001;
+        const VIRT: u32 = 0x7001;
+
+        let mut node = Box::new(Node::new());
+        node.gpus.add(ga106(0, 0x1061)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(10, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        // SplitVAS 0x90f1 with its directory, and a dynamic 0x70 object on it as hDma.
+        let mut vas_p = [0u8; 56];
+        vas_p[8..16].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes());
+        vas_p[40..48].copy_from_slice(&0x0000_0000_0010_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, VAS, 0x90f1, &mut vas_p),
+            0
+        );
+        let vas_pdb = PageDir {
+            address: 0x3000_0000,
+            entries: 512,
+            sysmem: false,
+        };
+        assert_eq!(
+            node.classes.set_split_vas_directory(cl, VAS, Some(vas_pdb)),
+            status::OK
+        );
+        let mut dyn_p = [0u8; 24];
+        dyn_p[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        dyn_p[16..20].copy_from_slice(&VAS.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, VIRT, 0x70, &mut dyn_p),
+            0
+        );
+        // Its virtual PTE kind is 0, which a virtual-kind override resolves to an ordinary kind.
+        assert!(matches!(
+            node.classes.memory.find(cl, VIRT).unwrap().backing,
+            Backing::Virtual { pte_kind: 0, .. }
+        ));
+
+        // KEPLER_CHANNEL_GROUP_A, AMPERE_CHANNEL_GPFIFO_A and AMPERE_COMPUTE_B, as CUDA allocates
+        // them (GSP-RM placeholders on a GA10x).
+        let zeros = [0u8; 0x200];
+        let (st, group) = alloc(&mut node, &who, dev, 0xa06c, &zeros);
+        assert_eq!(st, 0, "KEPLER_CHANNEL_GROUP_A");
+        let (st, channel) = alloc(&mut node, &who, group, 0xc56f, &zeros);
+        assert_eq!(st, 0, "AMPERE_CHANNEL_GPFIFO_A");
+        let (st, compute) = alloc(&mut node, &who, channel, 0xc7c0, &zeros);
+        assert_eq!(st, 0, "AMPERE_COMPUTE_B");
+
+        let map = |flags: u32, kind_override: u32, va: u64| {
+            let mut top = [0u8; 0x40];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&dev.to_le_bytes());
+            top[8..12].copy_from_slice(&VIRT.to_le_bytes()); // hDma
+            top[12..16].copy_from_slice(&compute.to_le_bytes()); // hMemory: the compute object
+            top[0x20..0x24].copy_from_slice(&flags.to_le_bytes());
+            top[0x28..0x2c].copy_from_slice(&kind_override.to_le_bytes());
+            top[0x30..0x38].copy_from_slice(&va.to_le_bytes());
+            top
+        };
+
+        // (a) Default mapping (flags 0): one 4 KiB page of the compute object's own kind.
+        let mut top = map(0, 0, 0);
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut top, &mut []),
+            status::OK.0
+        );
+        let default_va = u64::from_le_bytes(top[0x30..0x38].try_into().unwrap());
+        let own_kind = memory::resolve_mapping_pte_kind(
+            true,
+            0,
+            0,
+            false,
+            memory::KIND_SMSKED_MESSAGE_VOLTA,
+            0,
+        )
+        .unwrap();
+        assert_eq!(eng.vram_maps.len(), 1);
+        assert_eq!(eng.vram_maps[0].1, vas_pdb.address);
+        assert_eq!(eng.vram_maps[0].2, default_va);
+        assert_eq!(eng.vram_maps[0].4, own_kind);
+        assert!(node
+            .classes
+            .find_dma_map(cl, VIRT, compute, default_va)
+            .is_some());
+
+        // (b) Explicit override to GENERIC_MEMORY (0x06) and (c) the 0x70 object's own (ordinary)
+        // virtual kind, both at a fixed VA: INVALID_ARGUMENT, no engine call, no record left.
+        let fixed_va = 0x2_0000_0000u64;
+        assert_ne!(fixed_va, default_va);
+        for (flags, kind_override) in [
+            (FLAG_PTE_KIND_OVERRIDE, 0x06),
+            (FLAG_USE_VIRTUAL_PTE_KIND, 0),
+        ] {
+            let mut top = map(FLAG_DMA_OFFSET_FIXED | flags, kind_override, fixed_va);
+            assert_eq!(
+                run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut top, &mut []),
+                status::INVALID_ARGUMENT.0,
+                "flags {flags:#x}"
+            );
+            assert_eq!(
+                eng.vram_maps.len(),
+                1,
+                "flags {flags:#x} reached the engine"
+            );
+            assert!(node
+                .classes
+                .find_dma_map(cl, VIRT, compute, fixed_va)
+                .is_none());
+        }
+
+        // The refused calls released their VA: the same fixed VA maps with flags 0.
+        let mut top = map(FLAG_DMA_OFFSET_FIXED, 0, fixed_va);
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut top, &mut []),
+            status::OK.0
+        );
+        assert_eq!(
+            u64::from_le_bytes(top[0x30..0x38].try_into().unwrap()),
+            fixed_va
+        );
+        assert_eq!(eng.vram_maps.len(), 2);
+        assert_eq!(eng.vram_maps[1].2, fixed_va);
+        assert_eq!(eng.vram_maps[1].4, own_kind);
+        assert!(node
+            .classes
+            .find_dma_map(cl, VIRT, compute, fixed_va)
+            .is_some());
+    }
+
     #[test]
     fn rusd_no_buffer_alloc_and_poll_control() {
         let mut node = Box::new(Node::new());

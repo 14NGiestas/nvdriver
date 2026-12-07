@@ -5708,3 +5708,70 @@ fn compare_original_channel() {
          rmapi-implementation-notes.md 11.8"
     );
 }
+
+#[test]
+fn compute_objects_offer_an_empty_mmio_page_for_dma_mapping() {
+    const COMPUTE: u32 = 0x5c00_0050;
+    const COPY: u32 = 0x5c00_0051;
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let compute = hex("000000000000000070c8d168fd7f0000");
+    assert_eq!(
+        world
+            .alloc(CH0, COMPUTE, channel::CLASS_COMPUTE, &compute)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, COPY, channel::CLASS_COPY, &copy_params(0, 1))
+            .0,
+        0
+    );
+    // `kgrobjSetComputeMmio`: one 4 KiB SMSKED_MESSAGE page that owns no video memory.
+    let mmio = world
+        .node
+        .compute_mmio_object(world.client, COMPUTE, COMPUTE, Some(1))
+        .unwrap();
+    assert_eq!(mmio.size, memory::COMPUTE_MMIO_BYTES);
+    assert!(memory::backing_is_empty(mmio.backing));
+    assert!(matches!(
+        mmio.backing,
+        Backing::Video {
+            pte_kind: memory::KIND_SMSKED_MESSAGE_VOLTA,
+            scatter_id: 0,
+            ..
+        }
+    ));
+    // Nothing to pin, so no later unmap can scrub or release frames on its behalf.
+    assert!(!world.node.classes.memory.has_backing_ref(1, mmio.backing));
+    assert!(!memory::backing_shares_resource(
+        1,
+        mmio.backing,
+        1,
+        mmio.backing
+    ));
+    // Other engine objects, context-DMA resolutions and unknown handles keep failing.
+    assert!(world
+        .node
+        .compute_mmio_object(world.client, COPY, COPY, Some(1))
+        .is_none());
+    assert!(world
+        .node
+        .compute_mmio_object(world.client, COMPUTE, 0x5c00_0099, Some(1))
+        .is_none());
+    assert!(world
+        .node
+        .compute_mmio_object(world.client, 0x5c00_0099, 0x5c00_0099, Some(1))
+        .is_none());
+    assert!(channel::is_compute_mmio_class(0xc3c0));
+    assert!(channel::is_compute_mmio_class(0xc9c0));
+    assert!(!channel::is_compute_mmio_class(0xc997));
+    assert!(!channel::is_compute_mmio_class(0xc0c0));
+}
