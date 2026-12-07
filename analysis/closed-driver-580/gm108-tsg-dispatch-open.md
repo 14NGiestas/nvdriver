@@ -120,12 +120,19 @@ asked to schedule the first timeslice - or at an entry field the scheduler rejec
 
 ## Tooling
 
-- Ghidra 12.1.2 is available on this host through a local flake
-  (`/tmp/nvrs-work/ghidra-env/flake.nix`, `ghidra-bin` from the pinned nixpkgs rev):
-  `/nix/store/fmq91062wv1azw7jn51phdrp2zp0f1pc-ghidra-12.1.2/lib/ghidra/support/analyzeHeadless`
-  with `/nix/store/mxf12821brqjb2kv1p3v8b9n6d5741y0-openjdk-21.0.12+8`. A full auto-analysis of
-  the 112 MB object needs more RAM than the box has free; import without analysis and
-  analyze only the FIFO ranges, or slice the object first.
+- Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
+  `.../lib/ghidra/support/analyzeHeadless`, JDK 21 from the store.
+- The 112 MB RM object OOMs the box during full auto-analysis (~4.3 GB RSS killed at
+  ~15 GB used by other workloads). What works: import `nvk.rel.o` with `-noanalysis`,
+  then run `tools/ghidra/DecompileFifo.java` with `-noanalysis -postScript` - the script
+  disassembles each named function on demand and decompiles it (11 FIFO functions done:
+  `_nv028267rm` schedule, `_nv028266rm`, `_nv028203rm` submit, `_nv028192rm`,
+  `_nv015976rm`/`_nv015977rm` runlist owner, `_nv055557rm`, `_nv055489rm`, `_nv028159rm`,
+  `_nv040436rm`/`_nv040437rm` doorbells; plus `_nv028064rm` entry-writer ctor, 39 KB C).
+  Decompiled output goes to `/tmp/nvrs-work/decomp_<fn>.c`. `tools/ghidra/FindHalTable.java`
+  scans data sections for function-pointer clusters.
+- Vtable calls remain unresolved in the decompiler output (`func_0x...`), which is where the
+  object-graph REA has to continue.
 
 - `nvk.rel.o`: `ld -r` of `kernel/nvidia/nv-kernel.o_binary` from
   `/nix/store/dk06vdpbxlzr73cjf5rfax5049si6lcc-NVIDIA-Linux-x86_64-580.178.04.run`
