@@ -698,6 +698,8 @@ pub fn validate_mode_index_from_edid(
             if !(b0 == 0x01 && b1 == 0x01) && b0 != 0x00 {
                 let h = ((b0 as u32) + 31) * 8;
                 let v = match (b1 >> 6) & 0x3 {
+                    // VESA E-EDID Table 3.19: code 00 meant 1:1 before EDID 1.3.
+                    0 if edid[18] == 1 && edid[19] < 3 => h,
                     0 => (h * 10) / 16,
                     1 => (h * 3) / 4,
                     2 => (h * 4) / 5,
@@ -953,5 +955,27 @@ mod tests {
             idx += 1;
         }
         assert!(found_4k, "CTA VIC-only 4K60 must be enumerated");
+    }
+
+    #[test]
+    fn standard_timing_aspect_zero_depends_on_edid_revision() {
+        let mut edid = [0u8; 128];
+        edid[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        edid[18] = 1;
+        edid[38..54].fill(0x01);
+        edid[38] = 0x81; // 1280 horizontal pixels
+        let mut mode = NvkmsModeTiming::default();
+        for (revision, aspect, height) in [
+            (2, 0x00, 1280),
+            (3, 0x00, 800),
+            (4, 0x00, 800),
+            (2, 0x40, 960),
+        ] {
+            edid[19] = revision;
+            edid[39] = aspect; // 60 Hz
+            edid[127] = edid[..127].iter().fold(0u8, |sum, &b| sum.wrapping_sub(b));
+            assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+            assert_eq!((mode.hdisplay, mode.vdisplay), (1280, height));
+        }
     }
 }
