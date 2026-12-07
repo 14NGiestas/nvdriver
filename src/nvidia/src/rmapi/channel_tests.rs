@@ -379,6 +379,7 @@ impl Engine for RecordingEngine {
 /// channel code stores through a kernel mapping is kept.
 #[derive(Default)]
 pub(super) struct TestOs {
+    pub ce_reads: Vec<(u32, u32)>,
     tokens: u64,
     pub stored: BTreeMap<(OsToken, u64), Vec<u8>>,
     /// Where the doorbell page is in BAR1; `None`: only in BAR0.
@@ -388,6 +389,12 @@ pub(super) struct TestOs {
 }
 
 impl OsMemory for TestOs {
+    fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
+        let (id, value) = self.ce_reads.pop()?;
+        assert_eq!(gpu, id);
+        Some(value)
+    }
+
     fn alloc_pages(
         &mut self,
         _: u32,
@@ -4167,6 +4174,51 @@ fn pascal_channel_reports_framebuffer_userd_address_space() {
         world.control(client, memory::CMD_ADDR_SPACE_TYPE, &info).0,
         status::NOT_SUPPORTED.0
     );
+}
+
+#[test]
+fn gp104_video_classes_are_reported_but_allocation_is_unsupported() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 1)
+            )
+            .0,
+        0
+    );
+    let channel = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel)
+            .0,
+        0
+    );
+    world.engine.take();
+    let handle = 0x5c00_0050;
+    for (class, instance, expected) in [
+        (channel::CLASS_NVDEC_GP104, 0, status::NOT_SUPPORTED),
+        (channel::CLASS_NVENC_GP104, 0, status::NOT_SUPPORTED),
+        (channel::CLASS_NVENC_GP104, 1, status::NOT_SUPPORTED),
+        (channel::CLASS_NVDEC_GP104, 1, status::INVALID_CLASS),
+        (channel::CLASS_NVENC_GP104, 2, status::INVALID_CLASS),
+    ] {
+        let mut params = [0u8; 12];
+        put(&mut params, 8, instance);
+        assert_eq!(world.alloc(CH0, handle, class, &params).0, expected.0);
+        let table = &world.node.classes.channels;
+        assert!(table.object(world.client, handle).is_none());
+        assert!(!table.channel(world.client, CH0).unwrap().runlist_set);
+        assert!(!table.group(world.client, TSG).unwrap().runlist_assigned);
+        assert!(world.engine.take().is_empty());
+    }
 }
 
 #[test]
