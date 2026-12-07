@@ -131,8 +131,12 @@ asked to schedule the first timeslice - or at an entry field the scheduler rejec
   `_nv040436rm`/`_nv040437rm` doorbells; plus `_nv028064rm` entry-writer ctor, 39 KB C).
   Decompiled output goes to `/tmp/nvrs-work/decomp_<fn>.c`. `tools/ghidra/FindHalTable.java`
   scans data sections for function-pointer clusters.
-- Vtable calls remain unresolved in the decompiler output (`func_0x...`), which is where the
-  object-graph REA has to continue.
+- The ELF import applies the PC-relative call relocations but not the 32-bit absolute ones
+  (`R_X86_64_32S`/`32`). `tools/ghidra/ApplyRelocs.java` applies all 74,925 of them from a
+  `readelf -r` dump (generate `relocs.txt` with `LC_ALL=C` - the host locale is Portuguese),
+  which gives fully resolved constants in the decompiler output.
+- Vtable calls remain unresolved in the decompiler output (`func_0x...`, 5 in `_nv028267rm`),
+  which is where the object-graph REA has to continue.
 
 - `nvk.rel.o`: `ld -r` of `kernel/nvidia/nv-kernel.o_binary` from
   `/nix/store/dk06vdpbxlzr73cjf5rfax5049si6lcc-NVIDIA-Linux-x86_64-580.178.04.run`
