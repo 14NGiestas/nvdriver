@@ -1684,7 +1684,10 @@ pub mod fifo {
     pub const NV_PCCSR_CHANNEL_BASE: u32 = 0x0080_0004;
     pub const NV_PCCSR_CHANNEL_STRIDE: u32 = 8;
     pub const NV_PCCSR_CHANNEL_INST_BIND: u32 = 0x8000_0000;
-    pub const NV_PCCSR_CHANNEL_ENABLE_SET: u32 = 0x0000_0100;
+    // Live GM108 evidence (2026-12-07): the 0x100 trigger leaves the status without
+    // ENABLE_IN_USE (bit 0); writing 0x400 sets it, matching the GV100 header
+    // (`NV_PCCSR_CHANNEL_ENABLE_SET` = bit 10) and Nouveau's gk104/gm107 start.
+    pub const NV_PCCSR_CHANNEL_ENABLE_SET: u32 = 0x0000_0400;
     pub const NV_PCCSR_CHANNEL_ENABLE_CLR: u32 = 0x0000_0800;
 
     pub const NV_PPBDMA_BASE: u32 = 0x0004_0000;
@@ -1753,8 +1756,11 @@ pub mod fifo {
     }
 
     /// Encode an 8-byte Maxwell/Pascal channel runlist entry (`NV_RAMRL_ENTRY` type=CHID).
-    pub const fn encode_runlist_channel_v1(chid: u32) -> [u32; 2] {
-        [chid & 0x0fff, 0]
+    ///
+    /// Experimental Maxwell layout (from Nouveau `gm107_runl_insert_chan`): word1 carries
+    /// the instance address page. Needs hardware confirmation.
+    pub const fn encode_runlist_channel_v1(chid: u32, instance: u64) -> [u32; 2] {
+        [chid & 0x0fff, (instance >> 12) as u32]
     }
 
     /// Encode an 8-byte Maxwell/Pascal TSG header runlist entry (`NV_RAMRL_ENTRY` type=TSG).
@@ -1767,12 +1773,17 @@ pub mod fifo {
         timeslice_scale: u8,
         timeslice_timeout: u8,
     ) -> [u32; 2] {
-        let w0 = 1u32
-            | (((timeslice_timeout as u32) & 0xf) << 8)
-            | (((timeslice_scale as u32) & 0xf) << 12)
-            | ((tsg_length as u32) << 16);
-        let w1 = tsg_id & 0x0fff;
-        [w0, w1]
+        // Experimental Maxwell layout (from Nouveau `gk110_runl_insert_cgrp`):
+        // member count at 26:31, timeslice constants 128 << 18 and 3 << 14, type 0x2000,
+        // TSG id in 11:0. The configured timeslice is not part of this header on Maxwell.
+        // Needs hardware confirmation.
+        let _ = (timeslice_scale, timeslice_timeout);
+        let w0 = ((tsg_length as u32 & 0x3f) << 26)
+            | (128 << 18)
+            | (3 << 14)
+            | 0x2000
+            | (tsg_id & 0x0fff);
+        [w0, 0]
     }
 
     /// Pascal TSG identifier, timeslice and member count share word zero.
@@ -2458,8 +2469,8 @@ mod tests {
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gm107), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp100), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
-        assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
-        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x0004_3801, 7]);
+        assert_eq!(fifo::encode_runlist_channel_v1(0x42, 0x1234_5000), [0x42, 0x12345]);
+        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x1200_e007, 0]);
         assert_eq!(
             fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80),
             Some([0x2201_2007, 0])
@@ -2496,7 +2507,7 @@ mod tests {
             fifo::ccsr_enable_mmio(5, 0),
             MmioOp::Write32 {
                 reg: 0x80002c,
-                val: 0x100
+                val: 0x400
             }
         );
         assert_eq!(
