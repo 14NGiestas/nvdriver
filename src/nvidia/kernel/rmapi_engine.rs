@@ -1018,9 +1018,27 @@ impl LiveEngine {
             (NOTE_RUNLIST_WAIT + 2, self.rd32(0x2100)),
             (NOTE_RUNLIST_WAIT + 3, self.rd32(0x0200)),
             (NOTE_RUNLIST_WAIT + 4, self.rd32(0x10_0e60)),
+            // NV_PFIFO_INTR_SCHED_ERROR: bits 7:0 are the scheduler error code
+            // (0xc RL_REQ_TIMEOUT, 0x6 RL_ACK_TIMEOUT, 0x8 RL_RDAT_TIMEOUT, ...).
+            (NOTE_RUNLIST_WAIT + 5, self.rd32(0x254c)),
+            // Scheduler state: 0x2630 SCHED_DISABLE, 0x2638 RUNLIST_PREEMPT,
+            // 0x263c SCHED_STATUS (bit 1 CHSW, bit 2 RUNLIST_FETCH busy),
+            // 0x2a00 runlist-event intr, 0x2a04 its ack, 0x4012c PBDMA0 ctxsw timeout.
+            (NOTE_RUNLIST_WAIT + 6, self.rd32(0x2630)),
+            (NOTE_RUNLIST_WAIT + 7, self.rd32(0x2638)),
+            (NOTE_RUNLIST_WAIT + 8, self.rd32(0x263c)),
+            (NOTE_RUNLIST_WAIT + 9, self.rd32(0x2a00)),
+            (NOTE_RUNLIST_WAIT + 10, self.rd32(0x2a04)),
+            (NOTE_RUNLIST_WAIT + 11, self.rd32(0x4_012c)),
+            (NOTE_RUNLIST_WAIT + 12, self.rd32(0x2280 + 8 * u64::from(runlist))),
         ];
         for (code, value) in samples {
             unsafe { nv_rs_bringup_note(self.pci, code, value) };
+        }
+        // NV_PFIFO_ENGINE_STATUS(i): id (11:0), id type (12), context status (15:13).
+        for i in 0..8u32 {
+            let value = self.rd32(0x2640 + 8 * u64::from(i));
+            unsafe { nv_rs_bringup_note(self.pci, 0x524c_0a00 + i, value) };
         }
         // Per-PBDMA interrupt/error latches, indexed by PBDMA number in the code's low
         // byte: `0x524c0100 + p` err0 (0x40108), `0x524c0200 + p` err1 (0x40148).
