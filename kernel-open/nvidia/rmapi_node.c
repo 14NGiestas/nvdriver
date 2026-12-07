@@ -5119,6 +5119,11 @@ reply:
     return 0;
 }
 
+/* RM controls seen in this module's lifetime (open-addressing table), dumped at
+ * exit to name a userspace retry loop (see the RM_CONTROL branch in the dispatch). */
+static u32 nv_rs_control_cmd[256];
+static u32 nv_rs_control_count[256];
+
 static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -5335,19 +5340,21 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             u32 cmd = *(u32 *)(top + 8);
             u32 size = *(u32 *)(top + 24);
             u32 st = *(u32 *)(top + 28);
-            /* A repeated control is a userspace retry loop: report it at geometrically
-             * growing counts so a stuck loop is visible without flooding the log. */
+            /* A repeated control is a userspace retry loop: count the distinct controls
+             * and dump the table at module exit. */
             {
-                static u32 repeat_cmd;
-                static u32 repeat_count;
-                if (cmd == repeat_cmd) {
-                    repeat_count++;
-                    if (repeat_count == 0x1000 || repeat_count == 0x100000)
-                        pr_info("nvidia_rs: rt RM_CONTROL repeat cmd=0x%x n=%u status=0x%x\n",
-                                cmd, repeat_count, st);
-                } else {
-                    repeat_cmd = cmd;
-                    repeat_count = 0;
+                u32 probe;
+                for (probe = 0; probe < 256; probe++) {
+                    u32 slot = (cmd + probe) & 0xff;
+                    if (nv_rs_control_cmd[slot] == cmd) {
+                        nv_rs_control_count[slot]++;
+                        break;
+                    }
+                    if (nv_rs_control_cmd[slot] == 0) {
+                        nv_rs_control_cmd[slot] = cmd;
+                        nv_rs_control_count[slot] = 1;
+                        break;
+                    }
                 }
             }
             /* paramsSize (NVOS54 offset 24) shows a caller that sends another release's struct size. */
@@ -6419,8 +6426,14 @@ int nv_rs_rmapi_node_init(void)
 
 void nv_rs_rmapi_node_exit(void)
 {
+    u32 control;
     if (!nv_rs_rmapi_state)
         return;
+    for (control = 0; control < 256; control++) {
+        if (nv_rs_control_count[control] >= 16)
+            pr_info("nvidia_rs: RM control cmd=0x%x count=%u\n",
+                    nv_rs_control_cmd[control], nv_rs_control_count[control]);
+    }
 #ifndef NV_RS_PCI_TEST_EDU
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
