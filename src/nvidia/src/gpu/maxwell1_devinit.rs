@@ -258,6 +258,17 @@ impl<'a, I: Io> ExecCtx<'a, I> {
         }
     }
 
+    /// Byte-lane write through the 32-bit register window: read-modify-write the
+    /// aligned word so neighboring bytes are preserved.
+    #[inline]
+    fn wr8_reg(&mut self, reg: u32, value: u8) -> Result<(), ExecError> {
+        let aligned = reg & !3;
+        let shift = (reg & 3) * 8;
+        let current = self.rd32_reg(aligned)?;
+        let mask = 0xffu32 << shift;
+        self.wr32_reg(aligned, (current & !mask) | (u32::from(value) << shift))
+    }
+
     #[inline]
     fn mask_reg(&mut self, reg: u32, mask: u32, val: u32) -> Result<u32, ExecError> {
         if let Some(r) = self.nvreg(reg)
@@ -378,6 +389,15 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let mask = rd32(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     off += 9;
                     self.mask_reg(reg, 0, mask)?;
+                }
+                0x53 => {
+                    // INIT_ZM_CR: VGA CRTC write (index port 0x3d4, data port 0x3d5). The
+                    // VGA window is BAR0 0xC0000 + port for head 0 on NV_40 and later.
+                    let index = rd8(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
+                    let data = rd8(self.rom, off + 2).ok_or(ExecError::Truncated(off as u16))?;
+                    off += 3;
+                    self.wr8_reg(0x000c_03d4, index)?;
+                    self.wr8_reg(0x000c_03d5, data)?;
                 }
                 0x56 => {
                     // INIT_CONDITION_TIME
@@ -756,6 +776,27 @@ mod tests {
         assert_eq!(steps, 4);
         assert_eq!(io.nwrites, 1);
         assert_eq!(io.writes[0], (0x0010_0000, 0x1234_5678));
+    }
+
+    #[test]
+    fn zm_cr_writes_vga_crtc_bytes_in_place() {
+        let mut rom = make_bit_i_rom(0x90);
+        // script[0] at 0x90: INIT_ZM_CR (0x53) index 0x11 data 0x22, INIT_DONE
+        rom[0x90] = 0x53;
+        rom[0x91] = 0x11;
+        rom[0x92] = 0x22;
+        rom[0x93] = 0x71;
+
+        let mut io = MockIo {
+            writes: [(0, 0); 8],
+            nwrites: 0,
+            // All registers read 0, so the byte writes are the whole word.
+            strap: 0,
+        };
+        exec_post(&rom, &mut io).unwrap();
+        assert_eq!(io.nwrites, 2);
+        assert_eq!(io.writes[0], (0x000c_03d4, 0x11));
+        assert_eq!(io.writes[1], (0x000c_03d4, 0x2200));
     }
 
     #[test]
