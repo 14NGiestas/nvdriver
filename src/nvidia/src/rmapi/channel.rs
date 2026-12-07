@@ -403,6 +403,11 @@ pub trait Engine {
     /// membership change pending the original only reads 0x2100. Level 6.
     fn runlist_flush(&mut self, gpu: u32);
 
+    /// Services the runlist event raised by a submit, in the original's traced order
+    /// (`fifo.md`): read PMC interrupt, PFIFO `INTR_0` and its enable, ack `0x2a00` with
+    /// the value read, then confirm `INTR_0` cleared.
+    fn service_runlist_event(&mut self, _gpu: u32) {}
+
     /// Starts the rebuild of `runlist`: the provider selects the buffer that is not the
     /// one last submitted (two 0x20000-byte buffers per runlist) and first writes the
     /// entries of its own kernel groups. Level 6.
@@ -3213,6 +3218,9 @@ impl<A: RmAlloc> Table<A> {
             group.in_use = true;
         }
         let (st, _, submit_attempted) = self.submit_runlist_internal(engine, group.gpu, runlist);
+        if st == status::OK && submit_attempted {
+            engine.service_runlist_event(group.gpu);
+        }
         if st == status::OK {
             if let Some(group) = self.group_mut(client, handle) {
                 group.schedule_pending = false;

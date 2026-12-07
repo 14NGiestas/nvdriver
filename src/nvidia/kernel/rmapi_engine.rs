@@ -6232,6 +6232,24 @@ impl Engine for LiveEngine {
                 };
             }
         }
+        // Final scheduler state: `0x524c1200` 0x2630 SCHED_DISABLE, `0x524c1240` 0x2638
+        // RUNLIST_PREEMPT, `0x524c1280` 0x263c SCHED_STATUS, `0x524c12c0` 0x2a00 runlist
+        // event intr, `0x524c1300` 0x2100 INTR_0, `0x524c1340 + i` ENGINE_STATUS(i).
+        for (i, value) in [
+            self.rd32(0x2630),
+            self.rd32(0x2638),
+            self.rd32(0x263c),
+            self.rd32(0x2a00),
+            self.rd32(0x2100),
+            self.rd32(0x2640),
+            self.rd32(0x2648),
+            self.rd32(0x2650),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            unsafe { nv_rs_bringup_note(self.pci, 0x524c_1200 + (i as u32) * 0x40, value) };
+        }
         // PBDMA0/1 state: `0x524c1000 + p` GP_BASE (0x40048), `0x524c1040 + p` err0
         // (0x40108), `0x524c1080 + p` err1 (0x40148), `0x524c10c0 + p` ctxsw timeout (0x4012c).
         for p in 0..2u32 {
@@ -6294,6 +6312,17 @@ impl Engine for LiveEngine {
     }
 
     fn runlist_flush(&mut self, _gpu: u32) {
+        let _ = self.rd32(0x2100);
+    }
+
+    fn service_runlist_event(&mut self, _gpu: u32) {
+        let _ = self.rd32(0x100);
+        let _ = self.rd32(0x2100);
+        let _ = self.rd32(0x2140);
+        let event = self.rd32(0x2a00);
+        if event != 0 && event != u32::MAX {
+            self.wr32(0x2a00, event);
+        }
         let _ = self.rd32(0x2100);
     }
 
