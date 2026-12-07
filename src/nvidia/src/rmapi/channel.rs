@@ -1255,13 +1255,21 @@ impl<A: RmAlloc> Table<A> {
             .find(|object| object.client == client && object.handle == handle)
             .copied()
     }
-    /// USERD address and GPFIFO base of a live channel by ChID, for FIFO state diagnostics.
-    pub fn channel_userd_by_id(&self, gpu: u32, id: u32) -> Option<(u32, u64, u64)> {
+    /// Handle, USERD address, GPFIFO base and instance address of a live channel by ChID,
+    /// for FIFO state diagnostics.
+    pub fn channel_userd_by_id(&self, gpu: u32, id: u32) -> Option<(u32, u64, u64, u64)> {
         self.channels
             .iter()
             .flatten()
             .find(|channel| channel.gpu == gpu && channel.id == id)
-            .map(|channel| (channel.handle, channel.userd, channel.gpfifo))
+            .map(|channel| {
+                (
+                    channel.handle,
+                    channel.userd,
+                    channel.gpfifo,
+                    channel.instance.address,
+                )
+            })
     }
 
     /// NV2080 engine type of the first engine object allocated on a channel, which

@@ -6203,7 +6203,7 @@ impl Engine for LiveEngine {
         // Diagnostic at teardown: `0x524c0f00 + ch` USERD GP_GET (0x88), `0x524c0f40 + ch`
         // GP_PUT (0x8c), `0x524c0f80 + ch` channel handle. Equal GET/PUT means the kick
         // never reached the FIFO.
-        if let Some((handle, userd, gpfifo)) =
+        if let Some((handle, userd, gpfifo, instance)) =
             unsafe { crate::rmapi_node::channel_userd_by_id(self.gpu_id, channel) }
         {
             let get = self.pramin_read32(userd + 0x88);
@@ -6215,6 +6215,21 @@ impl Engine for LiveEngine {
                 nv_rs_bringup_note(self.pci, base + 0x80, handle);
                 nv_rs_bringup_note(self.pci, 0x524c_1100, gpfifo as u32);
                 nv_rs_bringup_note(self.pci, 0x524c_1140, (gpfifo >> 32) as u32);
+            }
+            // RAMFC words: code `0x524c2000 + (offset / 4) * 64 + ch` carries the word
+            // offset and channel id.
+            for offset in [
+                0x00u64, 0x08, 0x0c, 0x14, 0x30, 0x48, 0x4c, 0x84, 0x94, 0xe4, 0xe8, 0xf4,
+                0xf8, 0xfc,
+            ] {
+                let value = self.pramin_read32(instance + offset);
+                unsafe {
+                    nv_rs_bringup_note(
+                        self.pci,
+                        0x524c_2000 + (offset as u32 / 4) * 64 + (channel & 0x3f),
+                        value,
+                    )
+                };
             }
         }
         // PBDMA0/1 state: `0x524c1000 + p` GP_BASE (0x40048), `0x524c1040 + p` err0

@@ -1636,8 +1636,8 @@ pub(crate) unsafe fn lookup_channel(
     }
 }
 
-/// USERD address and GPFIFO base of a live channel by ChID, for FIFO state diagnostics.
-pub(crate) unsafe fn channel_userd_by_id(gpu: u32, id: u32) -> Option<(u32, u64, u64)> {
+/// Handle, USERD address, GPFIFO base and instance address of a live channel by ChID.
+pub(crate) unsafe fn channel_userd_by_id(gpu: u32, id: u32) -> Option<(u32, u64, u64, u64)> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
