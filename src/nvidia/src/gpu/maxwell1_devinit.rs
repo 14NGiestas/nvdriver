@@ -64,7 +64,9 @@ pub fn find_bit_entry(rom: &[u8], id: u8) -> Option<BitEntry> {
         return None;
     }
     for i in 0..tok_cnt {
-        let off = bit_pos.checked_add(hdr_sz)?.checked_add(i.checked_mul(tok_sz)?)?;
+        let off = bit_pos
+            .checked_add(hdr_sz)?
+            .checked_add(i.checked_mul(tok_sz)?)?;
         let eid = rd8(rom, off)?;
         if eid == id {
             return Some(BitEntry {
@@ -227,7 +229,11 @@ impl<'a, I: Io> ExecCtx<'a, I> {
     fn nvreg(&self, mut reg: u32) -> Option<u32> {
         reg &= !0x0000_0003;
         reg &= 0x00ff_fffc;
-        if reg == 0 { None } else { Some(reg) }
+        if reg == 0 {
+            None
+        } else {
+            Some(reg)
+        }
     }
 
     #[inline]
@@ -400,7 +406,8 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                 }
                 0x58 => {
                     // INIT_ZM_REG_SEQUENCE
-                    let mut base = rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
+                    let mut base =
+                        rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     let count = rd8(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     off += 6;
                     for _ in 0..count {
@@ -531,7 +538,8 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                 0x7a => {
                     // INIT_ZM_REG
                     let addr = rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
-                    let mut data = rd32(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
+                    let mut data =
+                        rd32(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     off += 9;
                     if addr == 0x0000_0200 {
                         data |= 0x0000_0001;
@@ -554,7 +562,8 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                 }
                 0x8f => {
                     // INIT_RAM_RESTRICT_ZM_REG_GROUP
-                    let mut addr = rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
+                    let mut addr =
+                        rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     let incr = rd8(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     let num = rd8(self.rom, off + 6).ok_or(ExecError::Truncated(off as u16))?;
                     off += 7;
@@ -573,7 +582,8 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     };
                     for _ in 0..num {
                         for j in 0..count {
-                            let data = rd32(self.rom, off).ok_or(ExecError::Truncated(off as u16))?;
+                            let data =
+                                rd32(self.rom, off).ok_or(ExecError::Truncated(off as u16))?;
                             off += 4;
                             if index == Some(j) {
                                 self.wr32_reg(addr, data)?;
@@ -811,7 +821,7 @@ mod tests {
         rom[tok + 4..tok + 6].copy_from_slice(&0x60u16.to_le_bytes());
         rom[0x60] = 8; // ramcfg_count
         rom[0x63..0x65].copy_from_slice(&0x80u16.to_le_bytes()); // M0203 ptr
-        // M0203 header v0x10, hdr=5, len=2, cnt=2, type=0
+                                                                 // M0203 header v0x10, hdr=5, len=2, cnt=2, type=0
         rom[0x80] = 0x10;
         rom[0x81] = 5;
         rom[0x82] = 2;
@@ -827,7 +837,10 @@ mod tests {
         assert_eq!(ramcfg_count(&rom), 8);
         assert_eq!(ramcfg_index(&rom, 5), Ok(2));
         assert_eq!(ramcfg_index(&rom, 3), Ok(1));
-        assert_eq!(ramcfg_index(&rom[..0x88], 5), Err(ExecError::Truncated(0x88)));
+        assert_eq!(
+            ramcfg_index(&rom[..0x88], 5),
+            Err(ExecError::Truncated(0x88))
+        );
     }
 
     fn make_bit_i_rom(script_off: u16) -> [u8; 256] {
@@ -1072,7 +1085,10 @@ mod tests {
         rom[0x90] = 0x65; // INIT_RESET
         rom[0x91..0x95].copy_from_slice(&0x0010_0000u32.to_le_bytes());
         rom[0x9d] = 0x71;
-        let mut io = BudgetIo { writes: 0, reads: 0 };
+        let mut io = BudgetIo {
+            writes: 0,
+            reads: 0,
+        };
         assert_eq!(exec_post(&rom, &mut io), Err(ExecError::Io(-110)));
         assert_eq!(io.writes, 0);
         assert_eq!(io.reads, 0);
@@ -1080,7 +1096,7 @@ mod tests {
         // Disabled INIT_RAM_RESTRICT_ZM_REG_GROUP must not read strap
         let mut rom2 = make_bit_i_rom(0x90);
         rom2[0x90] = 0x73; // INIT_STRAP_CONDITION (disabled when strap=0)
-        // Wait: INIT_STRAP_CONDITION reads 0x101000 when is_exec() is true! Use INIT_CONDITION on cond_table=0 instead:
+                           // Wait: INIT_STRAP_CONDITION reads 0x101000 when is_exec() is true! Use INIT_CONDITION on cond_table=0 instead:
         rom2[0x90] = 0x75; // INIT_CONDITION 0 (table=0 -> false, no MMIO read)
         rom2[0x91] = 0;
         rom2[0x92] = 0x8f; // INIT_RAM_RESTRICT_ZM_REG_GROUP (count=0, num=1)
@@ -1089,7 +1105,10 @@ mod tests {
         rom2[0x98] = 1;
         rom2[0x99] = 0x72; // INIT_RESUME
         rom2[0x9a] = 0x71; // INIT_DONE
-        let mut io2 = BudgetIo { writes: 0, reads: 0 };
+        let mut io2 = BudgetIo {
+            writes: 0,
+            reads: 0,
+        };
         assert!(exec_post(&rom2, &mut io2).is_ok());
         assert_eq!(io2.reads, 0);
     }
