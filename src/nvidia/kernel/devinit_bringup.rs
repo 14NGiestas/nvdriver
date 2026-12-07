@@ -925,8 +925,9 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
             }
             self.check_delay_us(us)?;
             self.total_delay_us = self.total_delay_us.saturating_add(us);
+            self.guard.release_window()?;
             unsafe { nv_rs_os_sleep_us(us) };
-            Ok(())
+            self.guard.reacquire_window()
         }
         fn check_delay_us(&self, us: u32) -> Result<(), i32> {
             if self.total_delay_us.saturating_add(us) > MAX_POST_DELAY_US {
