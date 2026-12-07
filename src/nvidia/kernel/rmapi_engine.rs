@@ -278,6 +278,10 @@ const NOTE_IRQ_SERVICED: u32 = 0x4952_0001;
 const NOTE_IRQ_STORM: u32 = 0x4952_0002;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
+/// `runlist_wait` timeout diagnostics, emitted as four consecutive notes:
+/// `+0` the runlist number, `+1` `NV_PFIFO_ENG_RUNLIST(rl)`, `+2` `NV_PFIFO_INTR_0`,
+/// `+3` `NV_PMC_ENABLE`.
+const NOTE_RUNLIST_WAIT: u32 = 0x524c_0001;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
@@ -997,6 +1001,25 @@ impl LiveEngine {
             unsafe {
                 let _ = nv_rs_pci_write32(self.pci, offset, val);
             }
+        }
+    }
+
+    /// Dumps the FIFO state that decides whether PFIFO can parse a pending runlist
+    /// image: the runlist number, its `PENDING` bit, the FIFO interrupt latch and the
+    /// engines still enabled in PMC.
+    fn note_runlist_timeout(&self, runlist: u32) {
+        if self.pci.is_null() {
+            return;
+        }
+        let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
+        let samples = [
+            (NOTE_RUNLIST_WAIT, runlist),
+            (NOTE_RUNLIST_WAIT + 1, self.rd32(eng_rl_reg)),
+            (NOTE_RUNLIST_WAIT + 2, self.rd32(0x2100)),
+            (NOTE_RUNLIST_WAIT + 3, self.rd32(0x0200)),
+        ];
+        for (code, value) in samples {
+            unsafe { nv_rs_bringup_note(self.pci, code, value) };
         }
     }
 
@@ -6180,6 +6203,7 @@ impl Engine for LiveEngine {
             self.runlist_pending[rl] = [false; 2];
             status::OK
         } else {
+            self.note_runlist_timeout(runlist);
             NvStatus(0x65)
         }
     }
@@ -6193,6 +6217,7 @@ impl Engine for LiveEngine {
             let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
             let v = self.rd32(eng_rl_reg);
             if v == u32::MAX || (v & (1 << 20)) != 0 {
+                self.note_runlist_timeout(runlist);
                 return NvStatus(0x65);
             }
             self.runlist_pending[rl] = [false; 2];

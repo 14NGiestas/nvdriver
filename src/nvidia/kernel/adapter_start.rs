@@ -2986,16 +2986,31 @@ impl PascalFlushOwnerStore {
                 value: *mut u32,
             ) -> i32;
             fn nv_rs_pci_write32(pci: *mut core::ffi::c_void, offset: u64, value: u32) -> i32;
+            fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
         }
+        // `NOTE_FLUSH_PARK` values: 1 not quiesced/not torn down (pci_quiesce << 8
+        // | teardown_ok), 2 GR not idle (0x88004), 3 flush address not cleared
+        // (readback), 4 force close failed.
+        const NOTE_FLUSH_PARK: u32 = 0x464c_0001;
         if pci_quiesce == 2 {
             // Device is permanently disconnected (`pci_dev_is_disconnected`): it can no
             // longer reach host memory, so closing the DMA context is safe.
             return match unsafe { page.dma.force_close() } {
                 Ok(_) => Ok(()),
-                Err(_) => Err(page),
+                Err(_) => {
+                    unsafe { nv_rs_bringup_note(page.pci, NOTE_FLUSH_PARK, 4) };
+                    Err(page)
+                }
             };
         }
         if pci_quiesce != 1 || !teardown_ok {
+            unsafe {
+                nv_rs_bringup_note(
+                    page.pci,
+                    NOTE_FLUSH_PARK,
+                    (pci_quiesce as u32 & 0xff) << 8 | u32::from(teardown_ok),
+                )
+            };
             return Err(page);
         }
         let mut idle = 0u32;
@@ -3009,11 +3024,21 @@ impl PascalFlushOwnerStore {
                 == 0
             && rb == 0;
         if !cleared {
+            unsafe {
+                nv_rs_bringup_note(
+                    page.pci,
+                    NOTE_FLUSH_PARK,
+                    if idle_ok { 3 << 16 | rb & 0xffff } else { 2 << 16 | idle & 0xffff },
+                )
+            };
             return Err(page);
         }
         match unsafe { page.dma.force_close() } {
             Ok(_) => Ok(()),
-            Err(_) => Err(page),
+            Err(_) => {
+                unsafe { nv_rs_bringup_note(page.pci, NOTE_FLUSH_PARK, 4) };
+                Err(page)
+            }
         }
     }
 
