@@ -1542,8 +1542,14 @@ pub fn parse_riscv_bootloader(bytes: &[u8]) -> Result<(&[u8], u32, u32, u32)> {
 }
 
 /// Returns `(pciConfigMirrorBase, pciConfigMirrorSize)` for `GspSystemInfo` (`+0x50/+0x54`)
-/// matching stock 580.178.04 (`NV_PBUS_PCI_NV_0` = `0x88000` on Turing/Ampere/Ada, `0x92000` on Hopper,
-/// `0` on Blackwell where BAR0 PCI config mirroring is removed).
+/// matching stock 580.178.04 (`NV_PBUS_PCI_NV_0` = `0x88000` on Turing/Ampere/Ada, `0x92000` on Hopper).
+///
+/// GB20x [A] (580.178.04 kernel-open `nv-kernel.o_binary`): `rpcGspSetSystemInfo_v17_00` fills
+/// `+0x50/+0x54` through `kbifGetPciConfigSpacePriMirror_HAL` (KernelBif slot `+0x298`), and
+/// `__nvoc_init_funcTable_KernelBif_1` binds ChipHal group 2 bits 5..11 (`0xfe0`) to
+/// `kbifGetPciConfigSpacePriMirror_GH100` (`0x92000`, `0x1000`); `__nvoc_init_halspec_ChipHal` maps
+/// arch `0x1b` impl 2/3/5/6/7 (GB202/GB203/GB205/GB206/GB207) to indices `0x45..0x49`.
+/// The other Blackwell families are not covered by that evidence and keep `0`.
 pub const fn pci_config_mirror_for_family(
     family: crate::gpu::gsp_boot::GspFirmwareChipFamily,
 ) -> (u32, u32) {
@@ -1554,13 +1560,27 @@ pub const fn pci_config_mirror_for_family(
         | GspFirmwareChipFamily::Ga100
         | GspFirmwareChipFamily::Ga10x
         | GspFirmwareChipFamily::Ad10x => (0x08_8000, 0x1000),
-        GspFirmwareChipFamily::Gh100 => (0x09_2000, 0x1000),
+        GspFirmwareChipFamily::Gh100 | GspFirmwareChipFamily::Gb20x => (0x09_2000, 0x1000),
         GspFirmwareChipFamily::Gb10x
         | GspFirmwareChipFamily::Gb10y
-        | GspFirmwareChipFamily::Gb20x
         | GspFirmwareChipFamily::Gb20y
         | GspFirmwareChipFamily::Null => (0, 0),
     }
+}
+
+/// [`pci_config_mirror_for_family`] for a decoded boot ID. `GspFirmwareChipFamily::from_boot_id`
+/// folds Rubin (arch `0x1c`) into `Gb20x`, but 580.178.04 has no Rubin, so the GB20x evidence
+/// does not cover it and Rubin keeps `(0, 0)`.
+pub const fn pci_config_mirror_for_boot(boot: &crate::gpu::chip_arch::BootId) -> (u32, u32) {
+    if matches!(
+        boot.arch_family(),
+        Some(crate::gpu::chip_arch::ArchFamily::Rubin)
+    ) {
+        return (0, 0);
+    }
+    pci_config_mirror_for_family(crate::gpu::gsp_boot::GspFirmwareChipFamily::from_boot_id(
+        boot,
+    ))
 }
 
 /// `HYPERVISOR_TYPE` enum values from 580.178.04 `nv-hypervisor.h:31-38`.
@@ -2498,6 +2518,24 @@ mod tests {
     }
 
     #[test]
+    fn pci_config_mirror_for_boot_keeps_rubin_at_zero() {
+        use crate::gpu::chip_arch::BootId;
+        // GB206 as read on silicon: PMC_BOOT_0 0x1b6000a1, PMC_BOOT_42 0x1b6a1000 (arch 0x1b, impl 6).
+        let gb206 = BootId::from_pmc_boot(0x1b60_00a1, 0x1b6a_1000);
+        assert_eq!(pci_config_mirror_for_boot(&gb206), (0x09_2000, 0x1000));
+        // Rubin (arch 0x1c) folds into GspFirmwareChipFamily::Gb20x, but 580.178.04 has no Rubin.
+        let rubin = BootId::from_pmc_boot(0, 0x1c0a_1000);
+        assert_eq!(pci_config_mirror_for_boot(&rubin), (0, 0));
+        // Gb10x (arch 0x1a impl 0/2/3/4): __nvoc_init_halspec_ChipHal gives 0x3d/0x3e (group 1 bits
+        // 29..30, 0x60000000) and 0x41/0x42 (group 2 bits 1..2, 0x6); both masks bind
+        // kbifGetPciConfigSpacePriMirror_48d5a7 (0x52), so stock leaves +0x50/+0x54 zero.
+        for boot42 in [0x1a00_0000, 0x1a20_0000, 0x1a30_0000, 0x1a40_0000] {
+            let gb10x = BootId::from_pmc_boot(0, boot42);
+            assert_eq!(pci_config_mirror_for_boot(&gb10x), (0, 0), "{boot42:#x}");
+        }
+    }
+
+    #[test]
     fn system_info_and_ga100_fb_layout_match_multi_gen() {
         use crate::gpu::gsp_boot::GspFirmwareChipFamily;
         assert_eq!(
@@ -2508,9 +2546,11 @@ mod tests {
             pci_config_mirror_for_family(GspFirmwareChipFamily::Gh100),
             (0x09_2000, 0x1000)
         );
+        // 580.178.04 kernel-open: __nvoc_init_funcTable_KernelBif_1 gives ChipHal group 2 bits 5..11
+        // (0xfe0; GB202..GB207 are 0x45..0x49) kbifGetPciConfigSpacePriMirror_GH100.
         assert_eq!(
             pci_config_mirror_for_family(GspFirmwareChipFamily::Gb20x),
-            (0, 0)
+            (0x09_2000, 0x1000)
         );
 
         let ga100 = fb_layout_for_family(40960, 1, false).unwrap();
