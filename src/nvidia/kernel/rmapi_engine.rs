@@ -6244,6 +6244,7 @@ impl Engine for LiveEngine {
             self.rd32(0x2640),
             self.rd32(0x2648),
             self.rd32(0x2650),
+            self.rd32(0x2284),
         ]
         .into_iter()
         .enumerate()
