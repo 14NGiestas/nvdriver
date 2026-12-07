@@ -83,6 +83,21 @@ and the GV100 offset (`0x810090`) with the ChID changed nothing (`GP_GET` stayed
    original `_nv058224rm` dispatches into the FIFO ISR `_nv037739rm` and other
    engine services. libcuda calls it ~89 times per run.
 
+## HAL assignment: `_nv005912rm`
+
+`objdump` on `.text+0xbd0a00` (inside `_nv005912rm`, the chip HAL initializer) shows
+function pointers stored into object fields under architecture masks, e.g.
+`movq $imm, 0x1d8(%rdi)` with `R_X86_64_32S _nv040437rm` (the doorbell) only after
+`cmp $0x3,%ecx; jne ...`, and neighbors gated by `bt %rcx` against masks like
+`0x9f8fc00`, `0x19f8fc00`, `0x3e0`, `0xff000000`, `0xfc000000`. So whether Maxwell gets a
+doorbell function at `+0x1d8` at all is decided by the arch id in `%ecx` - decode the mask
+bit for GM108 before assuming the doorbell exists on Maxwell (the live write to
+`0x810056`/`0x810090` changed nothing either way).
+
+Note on coordinates: `readelf -r` offsets are relative to the relocation's own section
+(`R_X86_64_PC32 ... _nv040437rm` is in `.rela.text`, so `.text+0xbd0b5f`); always read the
+preceding `Relocation section` line (with `LC_ALL=C` - the host locale is Portuguese).
+
 ## Tooling
 
 - Ghidra 12.1.2 is available on this host through a local flake
