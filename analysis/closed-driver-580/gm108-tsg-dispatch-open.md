@@ -109,6 +109,15 @@ and writing `0x810090`/`0x810056` with the ChID on live hardware changed nothing
 is not the blocker. `_nv040435rm` (returns `0x56`) is assigned elsewhere and is not the
 doorbell register.
 
+## Schedule path does not touch the preempt/activation registers
+
+A direct-call reachability search (depth 8) over the annotated disassembly shows
+`_nv028267rm` cannot reach any of the functions that write `0x2634`/`0x2638`
+(`_nv028103rm`, `_nv028338rm`, `_nv040364rm`, `_nv028344rm`, `_nv028063rm`,
+`_nv027673rm`). Vtable calls break the direct graph, so this is not conclusive, but together
+with the idle `SCHED_STATUS` and absent runlist event it points at the hardware never being
+asked to schedule the first timeslice - or at an entry field the scheduler rejects silently.
+
 ## Tooling
 
 - Ghidra 12.1.2 is available on this host through a local flake
