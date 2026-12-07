@@ -3,6 +3,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 OUT="$ROOT/target/vm"
 FS="$OUT/root"
+rm -rf "$FS"
 mkdir -p "$FS/bin" "$FS/dev" "$FS/proc" "$FS/sys" "$FS/tmp"
 
 BUSYBOX_BIN=${BUSYBOX:-$(command -v busybox 2>/dev/null || echo /usr/bin/busybox)}
@@ -77,13 +78,18 @@ if [ -n "${NV_RS_VMLINUZ:-}" ]; then cat "$NV_RS_VMLINUZ" > "$OUT/vmlinuz"
 elif [ -r "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then cat "/usr/lib/modules/$(uname -r)/vmlinuz" > "$OUT/vmlinuz"
 elif [ -r "/boot/vmlinuz-$(uname -r)" ]; then cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"
 else sudo -n cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"; fi
-if [ ! -e "$FS/dev/console" ]; then sudo -n mknod "$FS/dev/console" c 5 1; fi
+if [ ! -e "$FS/dev/console" ]; then
+    # A plain file is enough: init reattaches stdio after devtmpfs is mounted.
+    sudo -n mknod "$FS/dev/console" c 5 1 2>/dev/null || touch "$FS/dev/console"
+fi
 cat > "$FS/init" <<'INIT'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
+# Reattach stdio to the real console: the initramfs placeholder may not be one.
+exec </dev/console >/dev/console 2>&1
 echo NV_RS_VM_START
 for irq_mode in 2 4; do
     if [ "$irq_mode" -eq 2 ]; then
