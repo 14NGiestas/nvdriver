@@ -6400,6 +6400,27 @@ impl Engine for LiveEngine {
         let idx = usize::from(self.runlist_flip[rl]);
         let buf = self.runlist_bufs[rl][idx];
         self.flush_bus();
+        // Experiment: a stale FIFO interrupt latch blocks PFIFO before the submit.
+        // `0x524c0800` pre-clear NV_PFIFO_INTR_0, `0x524c0801` its 0x100e60, `0x524c0802`
+        // post-clear NV_PFIFO_INTR_0, then the PBDMA latches that are readable after
+        // the clear (`0x524c0810 + p` err0, `0x524c0820 + p` err1).
+        let pre_intr = self.rd32(0x2100);
+        unsafe { nv_rs_bringup_note(self.pci, 0x524c_0800, pre_intr) };
+        if pre_intr != 0 && pre_intr != u32::MAX {
+            unsafe { nv_rs_bringup_note(self.pci, 0x524c_0801, self.rd32(0x10_0e60)) };
+            self.clear_pfifo_pbdma_intrs();
+            unsafe { nv_rs_bringup_note(self.pci, 0x524c_0802, self.rd32(0x2100)) };
+            for p in 0..14u32 {
+                let err0 = self.rd32(0x4_0108 + u64::from(p) * 0x2000);
+                if err0 != 0 && err0 != u32::MAX {
+                    unsafe { nv_rs_bringup_note(self.pci, 0x524c_0810 + p, err0) };
+                }
+                let err1 = self.rd32(0x4_0148 + u64::from(p) * 0x2000);
+                if err1 != 0 && err1 != u32::MAX {
+                    unsafe { nv_rs_bringup_note(self.pci, 0x524c_0820 + p, err1) };
+                }
+            }
+        }
         self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
         self.wr32(RUNLIST_SUBMIT_REG, (runlist << 20) | self.runlist_entries);
         // `_nv028101rm` (slot +0x1e0): wait for NV_PFIFO_ENG_RUNLIST(rl) PENDING (bit 20) to
