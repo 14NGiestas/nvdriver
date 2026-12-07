@@ -1217,6 +1217,24 @@ impl<A: RmAlloc> Table<A> {
             .find(|object| object.client == client && object.handle == handle)
             .copied()
     }
+    /// USERD address and GPFIFO base of a live channel by ChID, for FIFO state diagnostics.
+    pub fn channel_userd_by_id(&self, gpu: u32, id: u32) -> Option<(u32, u64, u64)> {
+        self.channels
+            .iter()
+            .flatten()
+            .find(|channel| channel.gpu == gpu && channel.id == id)
+            .map(|channel| (channel.handle, channel.userd, channel.gpfifo))
+    }
+
+    /// NV2080 engine type of the first engine object allocated on a channel, which
+    /// decides whether RM reports channel resources (GR has context buffers, CE does not).
+    pub fn channel_engine(&self, client: u32, channel: u32) -> Option<u32> {
+        self.objects
+            .iter()
+            .flatten()
+            .find(|object| object.client == client && object.channel == channel)
+            .map(|object| object.engine)
+    }
     /// Member channels of a group, in the order they joined (`pChanList`).
     fn members(&self, client: u32, group: u32) -> impl Iterator<Item = &Channel> + '_ {
         self.channels.iter().flatten().filter(move |channel| {

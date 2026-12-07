@@ -4201,6 +4201,12 @@ impl Engine for LiveEngine {
     fn bind(&mut self, _gpu: u32, channel: u32, word: u32) -> NvStatus {
         self.record_channel(channel);
         self.wr32(CCSR_BASE + 8 * u64::from(channel), word);
+        // Experiment: `0x524c0b00 + ch` the bind word, `0x524c0b80 + ch` its readback.
+        let rb = self.rd32(CCSR_BASE + 8 * u64::from(channel));
+        unsafe {
+            nv_rs_bringup_note(self.pci, 0x524c_0b00 + (channel & 0xff), word);
+            nv_rs_bringup_note(self.pci, 0x524c_0b80 + (channel & 0xff), rb);
+        }
         status::OK
     }
 
@@ -4213,7 +4219,14 @@ impl Engine for LiveEngine {
         } else {
             self.wr32(reg, cur | 0x400);
         }
-        let _ = self.rd32(reg);
+        let after = self.rd32(reg);
+        // Diagnostic: `0x524c0c00 + ch` status before enable, `0x524c0d00 + ch` after.
+        if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x524c_0c00 + (channel & 0xff), cur);
+                nv_rs_bringup_note(self.pci, 0x524c_0d00 + (channel & 0xff), after);
+            }
+        }
         status::OK
     }
 
@@ -4409,7 +4422,8 @@ impl Engine for LiveEngine {
                 };
                 words
             } else {
-                legacy_fifo::encode_runlist_channel_v1(chid)
+                let instance = (u64::from(entry[3]) << 32) | u64::from(entry[2] & !0xfff);
+                legacy_fifo::encode_runlist_channel_v1(chid, instance)
             };
             self.pramin_write32(base, v1[0]);
             self.pramin_write32(base + 4, v1[1]);

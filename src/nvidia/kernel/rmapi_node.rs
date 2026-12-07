@@ -1636,6 +1636,28 @@ pub(crate) unsafe fn lookup_channel(
     }
 }
 
+/// USERD address and GPFIFO base of a live channel by ChID, for FIFO state diagnostics.
+pub(crate) unsafe fn channel_userd_by_id(gpu: u32, id: u32) -> Option<(u32, u64, u64)> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        (*ptr).classes.channels.channel_userd_by_id(gpu, id)
+    }
+}
+
+/// NV2080 engine type of the first engine object on a channel, if any.
+pub(crate) unsafe fn channel_engine(client: u32, handle: u32) -> Option<u32> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        (*ptr).classes.channels.channel_engine(client, handle)
+    }
+}
+
 /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
 /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) referenced by the saved golden context.
 #[cfg(not(nv_rs_edu_guest))]
