@@ -98,6 +98,17 @@ Note on coordinates: `readelf -r` offsets are relative to the relocation's own s
 (`R_X86_64_PC32 ... _nv040437rm` is in `.rela.text`, so `.text+0xbd0b5f`); always read the
 preceding `Relocation section` line (with `LC_ALL=C` - the host locale is Portuguese).
 
+## Doorbell HAL per architecture
+
+The arch id in `_nv005912rm` is the 5-bit `PMC_BOOT_42` architecture value from
+object+0x10 (Maxwell1 = `0x11`). For `0x11` the `+0x1d8` slot receives `_nv040436rm`, which
+writes `u32(FIFO+0x416c) + 0x30090` - the same doorbell address family as GV100's
+`_nv040437rm` (`0x810090` when the base is `0x510000`; `_nv029315rm` hands out
+`base+0x30080/0x30084` as the usermode time words). So Maxwell does have a doorbell path,
+and writing `0x810090`/`0x810056` with the ChID on live hardware changed nothing - the kick
+is not the blocker. `_nv040435rm` (returns `0x56`) is assigned elsewhere and is not the
+doorbell register.
+
 ## Tooling
 
 - Ghidra 12.1.2 is available on this host through a local flake
