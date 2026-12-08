@@ -7,7 +7,6 @@ and verify clean module unload with zero kernel oops/warnings.
 from pathlib import Path
 import json
 import os
-import pwd
 import re
 import shutil
 import subprocess
@@ -18,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "target" / "vm-desktop"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from emulated_qemu import qemu_command
 from run_vfio_guest import stage_busybox  # noqa: E402
 
 PROJECT_MODULES = ("nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko")
@@ -233,15 +233,7 @@ shutdown_guest
         assert cpio_p.wait() == 0
         assert find_p.wait() == 0
 
-    user = pwd.getpwuid(os.getuid()).pw_name
-    qemu = (
-        ["qemu-system-x86_64"]
-        if os.access("/dev/kvm", os.R_OK | os.W_OK)
-        else ["sudo", "-n", "-u", user, "-g", "kvm", "qemu-system-x86_64"]
-    )
-    args = qemu + [
-        "-machine", "q35,accel=kvm",
-        "-cpu", "host",
+    args = qemu_command() + [
         "-m", "1024",
         "-smp", "2",
         "-nodefaults",
