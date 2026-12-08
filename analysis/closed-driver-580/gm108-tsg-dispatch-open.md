@@ -336,6 +336,13 @@ queries four methods (`0x10`, `0x16`, `0x25`, `0x1a`). Ours reported MAIN = `0x1
 which is implausibly small. Next: REA `_nv033633rm` for the four size queries, mailbox
 registers and units, then build the full context buffer list.
 
+Measured FECS answers live (naive extra queries of `0x16`, `0x25`, `0x1a` after the
+normal `0x10`): `0x14e00`, `0x102c0`, `0x1200`, `0x0`. Their sum is far below the stock
+`0x2fc000`, and the extra queries disturbed FECS enough that the open then failed with
+`EIO` - so the original's exact query sequence and handshakes must be followed, not
+improvised (diagnostic reverted). No `0x2fb000`/`0x2fc000` constants exist in the closed
+object, so the stock total is probably computed, not a table entry.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
