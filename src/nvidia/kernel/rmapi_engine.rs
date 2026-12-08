@@ -6618,6 +6618,21 @@ impl Engine for LiveEngine {
             self.runlist_pending[rl][idx] = true;
         }
         self.runlist_flip[rl] ^= 1;
+        // Experiment: ask the scheduler to re-evaluate this runlist after the submit
+        // (NV_PFIFO_RUNLIST_PREEMPT). `0x524c4100 + rl` is the readback.
+        if cleared {
+            let bit = 1u32 << (runlist & 31);
+            self.wr32(0x2638, bit);
+            let mut final_preempt = bit;
+            for _ in 0..10_000 {
+                final_preempt = self.rd32(0x2638);
+                if final_preempt == u32::MAX || (final_preempt & bit) == 0 {
+                    break;
+                }
+                unsafe { nv_rs_os_busy_us(1) };
+            }
+            unsafe { nv_rs_bringup_note(self.pci, 0x524c_4100 + runlist, final_preempt) };
+        }
         if cleared {
             status::OK
         } else {

@@ -258,6 +258,11 @@ Both outcomes are consistent with a channel that never runs (libcuda's wait path
 spins or times out), so treat the submit-path observations as intermittent rather than
 attributing them to the 2026-12-08 system rebuild - the root cause is unchanged.
 
+A runlist-preempt kick experiment after each submit (`0x2638 = 1 << runlist`, polled;
+`0x524c4100 + rl` readback) only executed on teardown submits (runlist 7, the scrub CE):
+the CUDA path still never reaches `runlist_submit` in the current machine state. The kick
+hypothesis remains untested; it needs a run that reaches the schedule path again.
+
 ## Submit gate decompiled
 
 `_nv028192rm` refuses a submit with `0x40`/`0x65` when `_nv040361rm` says the runlist is
