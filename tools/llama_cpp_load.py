@@ -296,9 +296,8 @@ def run_profile(cmd, timeout, options, generate):
     if not cuda:
         errors.append("runtime reported no CUDA model buffers")
     report = {
-        "passed": not errors, "returncode": result.returncode, "elapsed_ms": elapsed,
+        "returncode": result.returncode, "elapsed_ms": elapsed,
         "runtime_load_ms": float(load[1]) if load else None, "cuda_model_mib": cuda,
-        "errors": errors, "stderr_tail": result.stderr[-2000:] if errors else None,
     }
     if generate:
         rates = {}
@@ -309,8 +308,12 @@ def run_profile(cmd, timeout, options, generate):
             else:
                 # llama.cpp can print a clamped count for a fully cached prompt.
                 rates[stage] = {"count": None, "reported_count": int(count), "tokens_per_second": None}
-        report.update(prompt_eval=rates.get("prompt eval"), decode_eval=rates.get("eval"),
-                      output_text=result.stdout.strip())
+        output = result.stdout.strip()
+        measured = any(stage["count"] and stage["tokens_per_second"] > 0 for stage in rates.values())
+        if not output and not measured:
+            errors.append("runtime reported no inference output or measured token evaluation")
+        report.update(prompt_eval=rates.get("prompt eval"), decode_eval=rates.get("eval"), output_text=output)
+    report.update(passed=not errors, errors=errors, stderr_tail=result.stderr[-2000:] if errors else None)
     return report
 
 

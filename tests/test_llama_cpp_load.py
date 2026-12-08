@@ -217,6 +217,32 @@ print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
         self.assertEqual(result.returncode, 1)
         self.assertIn("no CUDA model buffers", result.stdout)
 
+    def test_load_only_response_cannot_pass_a_requested_inference_run(self):
+        # This runtime advertises the requested flags but performs only model loading.
+        self.binary.write_text("""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+if '--help' in sys.argv:
+    print('--no-warmup --perf --prompt-cache --prompt-cache-ro')
+    sys.exit(0)
+print('load_tensors: CUDA0 model buffer size = 8.00 MiB', file=sys.stderr)
+if '--prompt-cache' in sys.argv:
+    Path(sys.argv[sys.argv.index('--prompt-cache') + 1]).write_bytes(b'partial')
+if os.environ.get('FIXTURE_EOS'):
+    print('llama_perf_context_print: prompt eval time = 2 ms / 1 tokens (2 ms per token, 500.0 tokens per second)', file=sys.stderr)
+""")
+        self.binary.chmod(0o755)
+        prompt = self.root / "prompt.txt"
+        prompt.write_text("Test")
+        cache = self.root / "prompt-cache"
+        args = ("--run", "--prompt-file", str(prompt), "--prompt-cache-dir", str(cache))
+        result = self.invoke(*args)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("inference", " ".join(json.loads(result.stdout)["errors"]))
+        self.assertEqual(list(cache.glob("*.cache")), [])
+        self.assertEqual(self.invoke("--run").returncode, 0)
+        self.assertEqual(self.invoke(*args, env={"FIXTURE_EOS": "1"}).returncode, 0)
+
     def test_profiles_inference_and_reuses_only_matching_prompt_cache(self):
         self.mock_runtime()
         prompt = self.root / "prompt.txt"
