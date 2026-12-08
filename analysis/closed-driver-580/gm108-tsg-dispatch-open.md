@@ -1,0 +1,248 @@
+# GM108 CUDA context: why PFIFO never dispatches the TSG
+
+Status 2026-12-07. Open question, evidence and next REA steps for the Maxwell
+(`GM107`/`GM108`) host-channel path. Written after live reproduction on
+`0000:01:00.0` (GM108, 10de:134d) with the exact 580.178.04 userspace.
+
+## Symptom
+
+`cuInit` and `cuDeviceGet` succeed, `cuCtxCreate_v2` hangs. The process spins in
+userspace (`utime` grows, `stime` flat, `wchan` 0): libcuda busy-waits on a
+mapped page, almost certainly the channel USERD `GP_GET`, which never advances.
+
+## Live evidence (notes in dmesg, `0x524c....`/`0x4c47....` codes)
+
+- Runlist submit completes: `NV_PFIFO_ENG_RUNLIST(0)` PENDING clears, no
+  `SCHED_ERROR` is raised any more after the encoding fixes.
+- `NV_PFIFO_ENG_RUNLIST(0) = 0x00000011` at first teardown: `LENGTH` (bits 15:0)
+  17, PENDING clear.
+- Channel is bound and enabled: CCSR status reads `0x11000001` (matches the
+  V100 reference expectation).
+- RAMFC (read back through PRAMIN): distinct `GP_BASE` per channel
+  (`0x2_00XX0000`, 1024 entries), USERD pointer and ChID all correct.
+- USERD at teardown: `GP_PUT (0x8c) = 1`, `GP_GET (0x88) = 0` for every channel:
+  the kick happened, nothing consumed it.
+- Scheduler idle at first teardown: `0x2630 = 0`, `0x2638 = 0`, `0x263c = 0`,
+  `0x2a00 = 0`, `0x2100 = 0`, `NV_PFIFO_ENGINE_STATUS(0..2)` show no context.
+- PBDMA0/1 (the only GM108 PBDMAs) error latches are clean; PBDMA2..13 read
+  the `0xbadxxxxx` PRI sentinel because they do not exist.
+- `NV_PFIFO_INTR_SCHED_ERROR (0x254c)` code was `0x20` in the runs where it was
+  read; neither the GV100 reference header nor Nouveau decodes `0x20`.
+
+## Channel preconditions verified against the reference checklist
+
+Bind and enable (`CCSR 0x11000001`), USERD pointer, ChID, per-channel `GP_BASE`, and the GR
+context commit (`RAMFC 0xac = 0x30000`, `0x210 = ctx_va | 4`, `0x214 = ctx_va >> 32`) all
+match. The host doorbell is not the blocker: writing both the Maxwell offset (`0x810056`)
+and the GV100 offset (`0x810090`) with the ChID changed nothing (`GP_GET` stayed 0).
+
+## Already fixed and verified live in this line
+
+- Maxwell 8-byte runlist entries: channel entry `[chid, inst >> 12]`
+  (Nouveau `gm107_runl_insert_chan`), TSG header in the `gk110_runl_insert_cgrp`
+  layout. These removed the `RUNLIST_FETCH_BUSY` / `SCHED_ERROR` stall.
+- CCSR enable trigger is `0x400` (bit 10), not `0x100`.
+- UVM `0x1b` channel resources only for GR engine channels (a CE channel in the
+  same TSG has none; UVM ignores `base`/`length` when the count is 0).
+
+## Ruled out
+
+- Runlist image malformed or referencing unbound channels (image matches CCSR).
+- Channel not bound/enabled.
+- RAMFC fields missing.
+- PBDMA error latches (the `0xbad` reads are absent hardware).
+- A tight ioctl retry loop (histogram: no control hotter than ~90 calls).
+
+## Next REA steps (needs the closed object; `nv-kernel.o_binary` from the .run)
+
+1. Find the runlist entry writer. `fifo.md` line 71/180: object at
+   `OBJFIFO+0x858`, methods `+0x48` (channel) and `+0x50` (TSG header), created
+   by `_nv028064rm`. Recover the vtable by emulating `_nv028064rm` with
+   binder-selected tables (the repo's Unicorn oracle harness pattern), or by
+   reading the packed HAL table referenced around `.data` offset `0xbd0b4b`
+   (32-bit function pointers, `R_X86_64_32S` relocations).
+2. Compare the Maxwell TSG header bytes the original writes with ours.
+   Ours: `(members << 26) | (128 << 18) | (3 << 14) | 0x2000 | tsg`. The
+   `128 << 18` / `3 << 14` fields correspond to timeslice timeout `0x80` /
+   scale `3`, the same values the V100 trace shows at bits `18..25` / `14..17`.
+3. Trace the TSG activation. After the runlist submit the original services the
+   runlist event (`R 0x100, R 0x2100, R 0x2140, R 0x2a00, W 0x2a00, R 0x2100`)
+   and the trace shows the hardware raising `INTR_0` bit 30. Our submits raise
+   nothing. Find where the original triggers the first timeslice (PTIMER alarm
+   writes `0x9420..0x9428` were seen in the trace but not attributed; see
+   `fifo.md` open question 3) and whether `NV_PFIFO_PREEMPT (0x2634)` is used.
+4. Check the engine-to-PBDMA assignment for GM108 (`fifo.md` line 95: engine
+   info rows carry two PBDMA ids at `+0x40/+0x44`; table built by `_nv027760rm`
+   from PTOP) against what our `engine_runlist` mapping assumes.
+5. Resolve the CE2 runlist mapping: `gm108-full-test` maps CE2 (engine 11) to
+   runlist 6 with the generic `11..=17 => engine - 5`, while a later version on
+   `gm108-bit-i-devinit` special-cases Maxwell CE2 as sharing runlist 0 with
+   GR0 (GRCE). Only one can match the hardware; check which channels of the
+   CUDA TSG are affected.
+6. Reconsider `MC_SERVICE_INTERRUPTS`: our handler is a stub returning OK; the
+   original `_nv058224rm` dispatches into the FIFO ISR `_nv037739rm` and other
+   engine services. libcuda calls it ~89 times per run.
+
+## HAL assignment: `_nv005912rm`
+
+`objdump` on `.text+0xbd0a00` (inside `_nv005912rm`, the chip HAL initializer) shows
+function pointers stored into object fields under architecture masks, e.g.
+`movq $imm, 0x1d8(%rdi)` with `R_X86_64_32S _nv040437rm` (the doorbell) only after
+`cmp $0x3,%ecx; jne ...`, and neighbors gated by `bt %rcx` against masks like
+`0x9f8fc00`, `0x19f8fc00`, `0x3e0`, `0xff000000`, `0xfc000000`. So whether Maxwell gets a
+doorbell function at `+0x1d8` at all is decided by the arch id in `%ecx` - decode the mask
+bit for GM108 before assuming the doorbell exists on Maxwell (the live write to
+`0x810056`/`0x810090` changed nothing either way).
+
+Note on coordinates: `readelf -r` offsets are relative to the relocation's own section
+(`R_X86_64_PC32 ... _nv040437rm` is in `.rela.text`, so `.text+0xbd0b5f`); always read the
+preceding `Relocation section` line (with `LC_ALL=C` - the host locale is Portuguese).
+
+## Doorbell HAL per architecture
+
+The arch id in `_nv005912rm` is the 5-bit `PMC_BOOT_42` architecture value from
+object+0x10 (Maxwell1 = `0x11`). For `0x11` the `+0x1d8` slot receives `_nv040436rm`, which
+writes `u32(FIFO+0x416c) + 0x30090` - the same doorbell address family as GV100's
+`_nv040437rm` (`0x810090` when the base is `0x510000`; `_nv029315rm` hands out
+`base+0x30080/0x30084` as the usermode time words). So Maxwell does have a doorbell path,
+and writing `0x810090`/`0x810056` with the ChID on live hardware changed nothing - the kick
+is not the blocker. `_nv040435rm` (returns `0x56`) is assigned elsewhere and is not the
+doorbell register.
+
+## Schedule path does not touch the preempt/activation registers
+
+A direct-call reachability search (depth 8) over the annotated disassembly shows
+`_nv028267rm` cannot reach any of the functions that write `0x2634`/`0x2638`
+(`_nv028103rm`, `_nv028338rm`, `_nv040364rm`, `_nv028344rm`, `_nv028063rm`,
+`_nv027673rm`). Vtable calls break the direct graph, so this is not conclusive, but together
+with the idle `SCHED_STATUS` and absent runlist event it points at the hardware never being
+asked to schedule the first timeslice - or at an entry field the scheduler rejects silently.
+
+## Runlist-owner vtable resolved
+
+`_nv006688rm` (owner ctor, 0xdc18 bytes) stores the owner vtable pointer `0x4da68c0`
+(`[D]`, the one `fifo.md` cites). In the Ghidra program the three packed sub-tables start at
+`0x5d23740` (`.rodata` base `0xf7e880` + `0x4da68c0`). Slots:
+
+- `+0x48 = _nv011488rm` (channel entry), `+0x50 = _nv011486rm` (TSG header) - both thunks
+  that forward to `*(owner+0x18)` vtable slots `+0xa0` (channel) and `+0xb8` (TSG).
+- The same packed region also holds `_nv040062rm`, `_nv040063rm`, `_nv040064rm` and
+  `_nv006169rm`; `_nv040063rm` decompiles to channel/engine setup (not a plain entry writer).
+- `_nv003389rm` (the sub-object init at owner+0x10) decompiles to a plain `return 0`, so
+  `*(owner+0x18)` is set elsewhere.
+- Dynamically confirmed in Unicorn (harness: relocate both thunks, synthetic owner,
+  probe vtable): `_nv011488rm` calls `*(owner+0x18) + 0xa0` with rdi = owner+0x18, and
+  `_nv011486rm` calls `*(owner+0x18) + 0xb8` with rsi = owner+0x18. The packed region at
+  `0x4da68c0` is a sequence of 0x18-byte engine records `{func, 0x40, packed, data_ptr}`,
+  not a plain vtable, so the real sub-vtable is runtime state.
+- Next: find the writer of owner+0x18 (grep the 39 KB `_nv028064rm`/owner-ctor C for
+  `+ 0x18` stores), then apply the thunk offsets to the real vtable; all decompiled C is in
+  `/tmp/nvrs-work/decomp_*.c`.
+
+## Vtable chain is runtime-populated past the first hop
+
+`_nv004418rm` (target of `0x4da68f0 + 0xa0`) is itself a thunk: it reads `*(rdi-8)` and
+dispatches `+0x1a8`. With rdi = owner+0x18 that reads `*(owner+0x10) = 0x4da68f0` again, and
+`0x4da68f0 + 0x1a8` is **zero** in the static image - the slot is populated at runtime by
+later object initialization (the `_nv006169rm` constructor sets `0x4da4bc0`-family vtables
+on its objects). The emulation harness reproduces exactly this: the owner constructs
+correctly, the first thunk dispatches, and the second hop calls a null slot.
+
+Conclusion: finishing the dispatch trace needs the runtime vtable population sequence, not
+just the constructor - i.e., the full FIFO load with `InitLocked` as the pre-existing
+harness did. The static evidence chain above (thunk offsets, owner layout, arch HAL
+assignment) is complete and independent of that.
+
+## Method tour on the constructed owner
+
+Calling every function entry of the owner's vtable (`0x4da68c0`) with the owner as
+argument in the emulator: the methods at `+0x18..+0x58` fault reading unmapped memory
+(they need the wider FIFO/GPU object graph), and the vtable pointer at `owner+0x10` is never
+replaced by a heap copy. So the runtime-populated `+0x1a8` slot is filled by the FIFO
+load/`InitLocked` sequence, not by any owner method alone.
+
+## FIFO load protocol traced
+
+`_nv028025rm(GPU, OBJFIFO)` runs in the emulator against a fake OBJFIFO whose every
+vtable slot is a hooked stub. It calls, in order and all with `(rdi=GPU, rsi=OBJFIFO)`:
+`+0x660, +0x668, +0x1d8` (the doorbell HAL), `+0x1d0, +0x128, +0x540, +0x118, +0x150,
++0x140` (the last two with `rdx=1`). This is the load-time HAL protocol. Mapping each slot to its chip function needs the
+per-chip conditions in the HAL assignment code (each slot has many `.text` targets for
+different chips; e.g. `_nv055132rm` assigns `+0x660 = _nv054454rm` and
+`+0x668 = _nv054844rm` in one device-id range). Running the real HAL functions instead of
+stubs needs the BAR0 fixture wired into `_nv053907rm`/`_nv053912rm` and the global HAL
+registry `_nv029075rm` initialized (the first real HAL function dereferences its `+0x1e0`
+table), i.e. essentially the module init state - the same conclusion as the owner tour.
+
+## FIFO load executes end to end in emulation
+
+`tools/ghidra/fifo_auto_harness.py` runs the original `_nv028025rm(GPU, OBJFIFO)` against
+fixtures and auto-converges the relocated set: a fault inside an unrelocated `.text`
+function adds that function and restarts (a zero page lets absent optional sub-objects
+take their "absent" branches). It converges with 44 functions and no faults, dispatching
+HAL slots `0x18, 0x20, 0x18, 0x20, 0x1d0, 0x128, 0x540, 0x150, 0x140` (the `0x660`,
+`0x668` and `0x1d8` slots run as real functions) and producing the doorbell write
+`0x30090 = 0x40007f48` (with the real `0x510000` base: `0x810090`). This is the FIFO-load
+state source the earlier owner-thunk trace was missing.
+
+## PTOP on GM108 and the real parser
+
+Live PTOP dump (`0x22700`, 16 words) on GM108: `8006183e 80000003 00400005 90828c3e
+80000007 001040ad 00000000 00000000 00000000 9403aa3e 8000000f 001060dd ...`. The table is
+populated and uses the type-based record format decoded from the original `_nv027760rm`
+(12 KB C): type = word & 3; type 2 = record (`PBDMA id = bits 21..24`, another id at
+`26..29`, bit 5); type 1 = data (`runlist = bits 13:9`, valid flag = bit 2, unlike the
+GV100-era parser in `legacy_hal.rs` which tests bit 28); type 3 = engine descriptor
+(`bits 2..29`). The PBDMA present mask is read from BAR0 `0x2390 + i*4`. Decoding the
+GM108 engine/runlist assignment from this is the next step; it decides whether the fixed
+Maxwell mapping in `engine_runlist` matches the hardware.
+
+## Tooling
+
+- Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
+  `.../lib/ghidra/support/analyzeHeadless`, JDK 21 from the store.
+- The 112 MB RM object OOMs the box during full auto-analysis (~4.3 GB RSS killed at
+  ~15 GB used by other workloads). What works: import `nvk.rel.o` with `-noanalysis`,
+  then run `tools/ghidra/DecompileFifo.java` with `-noanalysis -postScript` - the script
+  disassembles each named function on demand and decompiles it (11 FIFO functions done:
+  `_nv028267rm` schedule, `_nv028266rm`, `_nv028203rm` submit, `_nv028192rm`,
+  `_nv015976rm`/`_nv015977rm` runlist owner, `_nv055557rm`, `_nv055489rm`, `_nv028159rm`,
+  `_nv040436rm`/`_nv040437rm` doorbells; plus `_nv028064rm` entry-writer ctor, 39 KB C).
+  Decompiled output goes to `/tmp/nvrs-work/decomp_<fn>.c`. `tools/ghidra/FindHalTable.java`
+  scans data sections for function-pointer clusters.
+- The ELF import applies the PC-relative call relocations but not the 32-bit absolute ones
+  (`R_X86_64_32S`/`32`). `tools/ghidra/ApplyRelocs.java` applies all 74,925 of them from a
+  `readelf -r` dump (generate `relocs.txt` with `LC_ALL=C` - the host locale is Portuguese),
+  which gives fully resolved constants in the decompiler output.
+- Vtable calls remain unresolved in the decompiler output (`func_0x...`, 5 in `_nv028267rm`),
+  which is where the object-graph REA has to continue.
+- The binary oracles now run locally. `tools/rmapi_binary_emulator.py` accepts our
+  extracted `nv-kernel.o_binary` (sha256 matches its pinned digest `5269a23f...`). The
+  system python (3.15.0rc1) cannot load the nixpkgs Unicorn bindings (built for 3.14), so
+  use the environment `/nix/store/javisckv86lbxzy32aamcjv8dvaky7cg-python3-3.14.6-env`
+  (`pkgs.python3.withPackages (ps: [ ps.unicorn ])`):
+  `NV_RS_RM_OBJECT=<nv-kernel.o_binary> $PY tools/check_channel_binary_oracle.py --check`
+  reports `2496 original instruction-emulated channel vectors`, and
+  `NV_KERNEL_O_BINARY=... NV_RS_OPEN_GPU_SRC=<open source>
+  python3 tools/check_ramin_oracle.py --check` reports `576 original C RAMIN vectors`.
+  The open 580 source tree comes from nixpkgs `nvidiaPackages.dc_580.open.src`
+  (GitHub `NVIDIA/open-gpu-kernel-modules` tag `580.178.04`).
+- A first owner-constructor harness works mechanically (transitive callee expansion from
+  `.rela.text`, stubbed open-interface symbols, mock MMIO, fixture heap): it selects 14
+  functions around `_nv006688rm`, but emulation stops at RIP 0 because the constructor
+  dispatches through vtables on sub-objects built by code outside the direct-call closure.
+  Completing it needs the vtable construction traced as well (or a pre-existing FIFO-load
+  harness; `tools/check_gpu_fifo_load_binary.py` is cited in `fifo.md` but is not in this
+  tree).
+
+- `nvk.rel.o`: `ld -r` of `kernel/nvidia/nv-kernel.o_binary` from
+  `/nix/store/dk06vdpbxlzr73cjf5rfax5049si6lcc-NVIDIA-Linux-x86_64-580.178.04.run`
+  (extract with `sh <run> --extract-only`).
+- `nvk.dr.dis` / `nvk.dis`: full `objdump -dr` disassembly (relocation targets
+  included with `-r`).
+- Live loop: `insmod nvidia_rs.ko`, hold `/dev/nvidia-rs-0000:01:00.0` +
+  `/dev/nvidia-rs-rmapi-ctl` + `/dev/nvidia-rs-uvm`, run
+  `tools/rmapi_namespace_launcher.py --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0
+  --bdf 0=0000:01:00.0 --user 1003:100 -- <cuda test>`, then `rmmod`.
+  Userspace: nixpkgs rev `d83daba3` `nvidiaPackages.dc_580` (580.178.04,
+  `allowUnfree`).
