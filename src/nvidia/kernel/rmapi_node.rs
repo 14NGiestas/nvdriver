@@ -1786,6 +1786,36 @@ pub(crate) unsafe fn stop_channel_context(
 static mut INFOROM_SCAN_SCRATCH: nv_rs_core::gpu::inforom_spi::InfoRomScanScratch =
     nv_rs_core::gpu::inforom_spi::InfoRomScanScratch::new();
 
+/// GP100 InfoROM per GPU (`gp100_inforom`), referenced from `GpuFacts`. A slot belongs to
+/// the GPU id in `GP100_INFOROM_OWNER` (0 = free). Keyed by GPU id because the GPU instance
+/// is not assigned yet when the runtime is activated. Kept out of `GpuFacts` itself, which
+/// only holds a reference, so the 300-byte object is not copied with the facts.
+/// One slot per GPU the node can hold (`MAX_GPUS`), not per runtime engine: a slot is never
+/// freed (a `GpuFacts` may still refer to it), and the GPU id is the PCI domain, bus and
+/// slot, so a GPU that comes back gets its own slot again.
+#[cfg(not(nv_rs_edu_guest))]
+const GP100_INFOROM_SLOTS: usize = nv_rs_core::rmapi::client::MAX_GPUS;
+#[cfg(not(nv_rs_edu_guest))]
+static mut GP100_INFOROM: [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom; GP100_INFOROM_SLOTS] =
+    [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY; GP100_INFOROM_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+static mut GP100_INFOROM_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
+
+/// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under the RM API lock.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
+    if gpu_id == 0 {
+        return None;
+    }
+    let owners = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) };
+    let slot = owners
+        .iter()
+        .position(|&o| o == gpu_id)
+        .or_else(|| owners.iter().position(|&o| o == 0))?;
+    owners[slot] = gpu_id;
+    Some(slot)
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 struct PciPromRegs {
     pci: *mut core::ffi::c_void,
@@ -2251,6 +2281,18 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 // activation of this record read, so it falls back to "896".
                 facts.vbios_chip_sku =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
+                facts.gp100_inforom = None;
+                // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
+                // and is only written here.
+                if let Some(slot) = gp100_inforom_slot(gpu_id) {
+                    let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
+                    // A failed PCI read gives a priv error word, which stops the reader,
+                    // instead of the zero `rd` would give.
+                    let inforom_rd = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
+                    if nv_rs_core::gpu::gp100_inforom::read_into(inforom_rd, ir) {
+                        facts.gp100_inforom = Some(&*ir);
+                    }
+                }
             }
             if profile.id.is_pascal() {
                 let ecc_ctl = rd(0x9a_050c);
