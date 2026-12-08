@@ -197,6 +197,13 @@ GV100-era parser in `legacy_hal.rs` which tests bit 28); type 3 = engine descrip
 GM108 engine/runlist assignment from this is the next step; it decides whether the fixed
 Maxwell mapping in `engine_runlist` matches the hardware.
 
+Tentative manual decode of the live words with that format (not yet verified against the
+executing parser): records list engine descriptors 0, 1, 3 with PBDMA ids 0, 4, 0 and data
+words whose runlist field is 0 in every case; PBDMA 4 does not exist on GM108, so that
+record would be dropped by the presence-mask check. If this reading holds, every GM108
+engine in the table sits on runlist 0, which matches the assumption in `engine_runlist`
+(GR0 -> 0) and means the TSG-dispatch stall is not a runlist-assignment mismatch.
+
 ## PTOP parser runs in emulation
 
 `_nv027760rm` executes under Unicorn with the live GM108 PTOP words seeded into the
