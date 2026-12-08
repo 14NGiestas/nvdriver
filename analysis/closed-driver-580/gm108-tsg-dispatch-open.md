@@ -166,10 +166,11 @@ load/`InitLocked` sequence, not by any owner method alone.
 `_nv028025rm(GPU, OBJFIFO)` runs in the emulator against a fake OBJFIFO whose every
 vtable slot is a hooked stub. It calls, in order and all with `(rdi=GPU, rsi=OBJFIFO)`:
 `+0x660, +0x668, +0x1d8` (the doorbell HAL), `+0x1d0, +0x128, +0x540, +0x118, +0x150,
-+0x140` (the last two with `rdx=1`). This is the load-time HAL protocol; mapping each slot
-to its chip function (via the OBJFIFO HAL table, a different and larger table than the
-runlist owner's `0x4da68c0`) is the next step and gives the initialization sequence that
-populates the runtime vtables.
++0x140` (the last two with `rdx=1`). This is the load-time HAL protocol. Mapping each slot to its chip function needs the
+per-chip conditions in the HAL assignment code (each slot has many `.text` targets for
+different chips; e.g. `_nv055132rm` assigns `+0x660 = _nv054454rm` and
+`+0x668 = _nv054844rm` in one device-id range). Running the real HAL functions instead of
+stubs needs the BAR0 fixture wired into `_nv053907rm`/`_nv053912rm`.
 
 ## Tooling
 
