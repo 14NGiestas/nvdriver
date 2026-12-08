@@ -70,6 +70,15 @@ class MediaSelectionTests(unittest.TestCase):
             env[name] = '1'
         return subprocess.run([str(self.bin), *args], env=env, capture_output=True, text=True, timeout=5)
 
+    def test_decoder_sequence_matches_the_encoded_format(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "media-format"
+            fixture = Path(__file__).with_name("media_bitstream_format.c")
+            subprocess.run([os.environ.get("CC", "cc"), "-O2", "-Wall", "-Wextra",
+                            str(fixture), "-ldl", "-o", str(out)], check=True)
+            result = subprocess.run([str(out)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_explicit_target_and_codec_order(self):
         for args in [('--pci-bdf', '0000:0a:00.0'), ('--hevc', '--pci-bdf', '0000:0a:00.0'), ('--pci-bdf', '0000:0a:00.0', '--hevc')]:
             with self.subTest(args=args):
