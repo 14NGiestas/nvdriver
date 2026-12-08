@@ -40,6 +40,14 @@ def tensor_digest(t: torch.Tensor) -> str:
     return _payload_digest(raw)
 
 
+def ddp_parameter_digests(model) -> dict:
+    parameters = torch.nn.utils.parameters_to_vector(p.detach() for p in model.parameters())
+    return {
+        "ddp_weight_digest": tensor_digest(model[0].weight),
+        "ddp_parameters_digest": tensor_digest(parameters),
+    }
+
+
 def set_deterministic(seed: int = 42) -> None:
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
@@ -235,7 +243,7 @@ def _nccl_worker(rank: int, world_size: int, ret_queue: mp.Queue, rendezvous: st
             "all_gather_digest": tensor_digest(ag_cat),
             "reduce_scatter_val": float(rs_out[0].item()),
             "reduce_scatter_digest": tensor_digest(rs_out),
-            "ddp_weight_digest": tensor_digest(ddp.module[0].weight),
+            **ddp_parameter_digests(ddp.module),
         }
         dist.barrier()
         ret_queue.put(res)
@@ -262,6 +270,7 @@ def main() -> int:
         all_synced = (
             _collectives_match_expected(items, n_gpus)
             and len({r["ddp_weight_digest"] for r in items}) == 1
+            and len({r["ddp_parameters_digest"] for r in items}) == 1
         )
         nccl_results = {
             "world_size": n_gpus,
@@ -271,6 +280,7 @@ def main() -> int:
             "all_gather_digest": items[0]["all_gather_digest"],
             "reduce_scatter_vals": [r["reduce_scatter_val"] for r in items],
             "ddp_weight_digest": items[0]["ddp_weight_digest"],
+            "ddp_parameters_digest": items[0]["ddp_parameters_digest"],
         }
 
     out = {

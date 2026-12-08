@@ -71,6 +71,24 @@ class UpdateScheduling(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch not installed")
 class TorchMath(unittest.TestCase):
+    def test_ddp_digest_covers_every_parameter(self):
+        import torch
+        from pytorch_nccl_cudnn_parity import ddp_parameter_digests
+
+        model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 4))
+        baseline = ddp_parameter_digests(model)
+        with torch.no_grad():
+            for name, parameter in model.named_parameters():
+                with self.subTest(parameter=name):
+                    original = parameter.clone()
+                    parameter.view(-1)[-1] += 1
+                    changed = ddp_parameter_digests(model)
+                    self.assertNotEqual(changed["ddp_parameters_digest"], baseline["ddp_parameters_digest"])
+                    self.assertEqual(changed["ddp_weight_digest"] == baseline["ddp_weight_digest"],
+                                     name != "0.weight")
+                    parameter.copy_(original)
+        self.assertEqual(ddp_parameter_digests(model), baseline)
+
     def test_two_rank_cpu_reduction_count(self):
         import torch.distributed as dist
 
@@ -166,6 +184,7 @@ class TorchMath(unittest.TestCase):
                 "all_gather_digest": digest([3] * parity.ALL_GATHER_CHUNK_SIZE
                                             + [13] * parity.ALL_GATHER_CHUNK_SIZE),
                 "ddp_weight_digest": "fixture",
+                "ddp_parameters_digest": "all-fixture-parameters",
             }
             results.get.side_effect = [
                 dict(common, rank=0, reduce_scatter_val=3.0,
