@@ -773,8 +773,11 @@ pub fn validate_mode_index_from_edid(
     }
     let mut sel = ModeSelector::new(mode_index);
     {
-        let w_mm = (edid[21] as u32) * 10;
-        let h_mm = (edid[22] as u32) * 10;
+        // E-EDID 1.4 Table 3.12: a single nonzero byte encodes an aspect ratio.
+        let (w_mm, h_mm) = match (edid[21], edid[22]) {
+            (0, _) | (_, 0) => (0, 0),
+            (w, h) => (u32::from(w) * 10, u32::from(h) * 10),
+        };
 
         // 1. Base-block Detailed Timing Descriptors (4 slots at bytes 54..126).
         let mut slot = 0usize;
@@ -992,6 +995,29 @@ mod tests {
             .find(|d| d[..4] == [0, 0, 0, 0xfd])
             .expect("display range limits descriptor");
         assert_eq!(range[10], 0x01, "fixed-mode display timing support");
+    }
+
+    #[test]
+    fn edid_size_requires_both_axes_unless_the_dtd_supplies_its_own() {
+        for (size, expected) in [
+            ([79, 0], (0, 0)),
+            ([0, 79], (0, 0)),
+            ([0, 0], (0, 0)),
+            ([53, 30], (530, 300)),
+        ] {
+            let mut edid = virtual_edid();
+            edid[21..23].copy_from_slice(&size);
+            for (image_size, dtd_expected) in [([0, 0, 0], expected), ([8, 41, 0x21], (520, 297))] {
+                edid[66..69].copy_from_slice(&image_size);
+                edid[127] =
+                    0u8.wrapping_sub(edid[..127].iter().fold(0u8, |a, b| a.wrapping_add(*b)));
+                let mut mode = NvkmsModeTiming::default();
+                assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+                assert_eq!((mode.width_mm, mode.height_mm), dtd_expected);
+                assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 0);
+                assert_eq!((mode.width_mm, mode.height_mm), expected);
+            }
+        }
     }
 
     #[test]
