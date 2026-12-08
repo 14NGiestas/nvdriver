@@ -358,6 +358,20 @@ class StageBusyboxTests(unittest.TestCase):
     def _staged_libs(self) -> list[str]:
         return [p.name for p in (self.fs / "usr").rglob("*") if p.is_file()]
 
+    def test_discovers_static_busybox_and_respects_an_explicit_source(self) -> None:
+        tools = self.fs.parent / "bin"
+        tools.mkdir()
+        for name in ("busybox", "busybox.static"):
+            binary = tools / name
+            binary.write_text(f"#!/bin/sh\necho {name}\n")
+            binary.chmod(0o755)
+        with mock.patch.dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}", BUSYBOX=""):
+            vfio.stage_busybox(self.fs)
+            self.assertEqual((self.fs / "bin/busybox").read_bytes(), (tools / "busybox.static").read_bytes())
+            with mock.patch.dict(os.environ, BUSYBOX=str(tools / "busybox")):
+                vfio.stage_busybox(self.fs)
+                self.assertEqual((self.fs / "bin/busybox").read_bytes(), (tools / "busybox").read_bytes())
+
     def test_dynamic_binary_stages_elf_interpreter_and_libraries(self) -> None:
         src = Path(self.fs.parent) / "fake-busybox"
         shutil.copy2(sys.executable, src)

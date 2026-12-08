@@ -365,9 +365,15 @@ def stage_busybox(fs: Path, src: Path | None = None) -> None:
     `src` is overridable so the staging behaviour is unit-testable without touching the
     host's own busybox."""
     if src is None:
-        src = Path("/usr/bin/busybox")
-        if not src.exists():
-            src = Path("/bin/busybox")
+        search_path = os.pathsep.join((os.environ.get("PATH", os.defpath), os.defpath))
+        configured = (
+            os.environ.get("BUSYBOX")
+            or shutil.which("busybox.static", path=search_path)
+            or shutil.which("busybox", path=search_path)
+        )
+        if not configured:
+            raise FileNotFoundError("BusyBox not found (set BUSYBOX to its executable)")
+        src = Path(configured)
     src = Path(src)
     (fs / "bin").mkdir(parents=True, exist_ok=True)
     dst = fs / "bin/busybox"

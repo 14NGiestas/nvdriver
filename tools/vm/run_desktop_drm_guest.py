@@ -160,8 +160,7 @@ def main() -> int:
         fs = Path(tmp)
         for d in ("bin", "dev", "proc", "sys", "tmp", "mods"):
             (fs / d).mkdir(parents=True, exist_ok=True)
-        busybox_env = os.environ.get("BUSYBOX")
-        stage_busybox(fs, Path(busybox_env) if busybox_env else None)
+        stage_busybox(fs)
         shutil.copy2(smoke_bin, fs / "desktop-drm-smoke")
 
         project_ko_paths = [ROOT / "kernel-open" / ko for ko in PROJECT_MODULES]
