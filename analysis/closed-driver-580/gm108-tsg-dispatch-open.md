@@ -267,6 +267,14 @@ not usable. `_nv040361rm(chip, x, runlist)` is the restricted-runlist check: onl
 `_nv028203rm` then writes `0x2270 = base | target << 28` and
 `0x2274 = entries | runlist << 20`, matching our implementation.
 
+## Timeslice suspect
+
+`Engine::set_timeslice` in `rmapi_engine.rs` is a no-op returning OK, and the driver never
+programs the PTIMER alarm registers the original writes (`0x9420..0x9428` appeared six
+times in the V100 trace, once per scheduled TSG). The software scheduler may need that
+alarm for the first timeslice, so this is a prime suspect for the missing TSG dispatch
+(see `fifo.md` open question 3).
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
