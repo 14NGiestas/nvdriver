@@ -187,8 +187,10 @@ state source the earlier owner-thunk trace was missing.
 
 ## PTOP on GM108 and the real parser
 
-Live PTOP dump (`0x22700`, 16 words) on GM108: `8006183e 80000003 00400005 90828c3e
-80000007 001040ad 00000000 00000000 00000000 9403aa3e 8000000f 001060dd ...`. The table is
+Live PTOP dump (`0x22700`, all 64 words) on GM108: `8006183e 80000003 00400005 90828c3e
+80000007 001040ad 00000000 00000000 00000000 9403aa3e 8000000f 001060dd` followed by
+zeros - i.e. exactly three engine records (engine descriptors 0, 1, 3), no video engine
+entry in the PTOP table. The table is
 populated and uses the type-based record format decoded from the original `_nv027760rm`
 (12 KB C): type = word & 3; type 2 = record (`PBDMA id = bits 21..24`, another id at
 `26..29`, bit 5); type 1 = data (`runlist = bits 13:9`, valid flag = bit 2, unlike the
