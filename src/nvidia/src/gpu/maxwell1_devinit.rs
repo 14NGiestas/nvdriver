@@ -1107,19 +1107,25 @@ mod tests {
         rom[0x10a..0x10c].copy_from_slice(&0x200u16.to_le_bytes());
         rom[0x200] = 0x41; // GPIO table version
         rom[0x201] = 6;
-        rom[0x202] = 1;
+        rom[0x202] = 2;
         rom[0x203] = 5;
+        // Entry 0: pin 1, function 7, init state 0, log0 = 3 (drive output high).
         rom[0x206..0x20a].copy_from_slice(&0x0000_0701_u32.to_le_bytes());
-        rom[0x20a] = 0xbf; // log0 = 3
+        rom[0x20a] = 0xbf;
+        // Entry 1: pin 2, function 8, init state 1 (bit 7), log1 = 1 (input, low).
+        rom[0x20b..0x20f].copy_from_slice(&0x0000_0882_u32.to_le_bytes());
+        rom[0x20f] = 0x40;
         let mut io = MockIo {
             writes: [(0, 0); 8],
             nwrites: 0,
             strap: 0,
         };
         exec_post(&rom, &mut io).unwrap();
-        assert_eq!(io.nwrites, 2);
+        assert_eq!(io.nwrites, 4);
         assert_eq!(io.writes[0], (0x0000_d614, 0x1000));
         assert_eq!(io.writes[1], (0x0000_d604, 1));
+        assert_eq!(io.writes[2], (0x0000_d618, 0x3000));
+        assert_eq!(io.writes[3], (0x0000_d604, 1));
     }
 
     #[test]
