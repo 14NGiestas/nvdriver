@@ -385,7 +385,11 @@ GPU fixture's BAR0 base at 0 and direct MMIO writes captured. The captured regis
 writes are `0x810090 = 1`, then `0`, then `0` (the usermode doorbell), dispatching HAL
 slots `0x19e50, 0x19e50, 0x1c8, 0x540, 0x5f38`. That is the original's load-time
 doorbell sequence on this architecture, and the harness is now a working source for
-register-level comparison with `fifo_bringup.rs`.
+register-level comparison with `fifo_bringup.rs`. Running the PostLoad entry
+(`_nv040427rm`) as well reaches the same fixture-convergence limit one layer deeper: the
+HAL table mixes 32- and 64-bit fields, and the stub fill cannot satisfy both (a 64-bit
+read needs a pointer in the low half, after which a 32-bit read of the high half sees
+zero). Continuing needs typed fixture fields rather than a uniform fill.
 
 ## Tooling
 
