@@ -24,6 +24,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 /* =========================================================================
@@ -1116,29 +1117,59 @@ static uint32_t find_primary_plane_id(int fd, uint32_t crtc_mask)
 	return found;
 }
 
+static int64_t monotonic_ms(void)
+{
+	struct timespec t;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &t) != 0)
+		return -1;
+	return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 static int wait_drm_flip_event(int fd, int timeout_ms, uint64_t expected_cookie)
 {
-	struct pollfd pfd;
-	uint8_t evbuf[256];
-	ssize_t n;
-	struct drm_event *ev;
-	struct drm_event_vblank *vbl;
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	uint8_t evbuf[4096]; /* DRM's per-file event space. */
+	int64_t start = monotonic_ms();
+	int64_t deadline = start + timeout_ms;
 
-	pfd.fd = fd;
-	pfd.events = POLLIN;
-	pfd.revents = 0;
-	if (poll(&pfd, 1, timeout_ms) <= 0 || !(pfd.revents & POLLIN))
+	if (start < 0)
 		return 0;
-	n = read(fd, evbuf, sizeof(evbuf));
-	if (n < (ssize_t)sizeof(struct drm_event_vblank))
-		return 0;
-	ev = (struct drm_event *)evbuf;
-	if (ev->type != DRM_EVENT_FLIP_COMPLETE ||
-	    ev->length < sizeof(struct drm_event_vblank) ||
-	    (ssize_t)ev->length > n)
-		return 0;
-	vbl = (struct drm_event_vblank *)evbuf;
-	return (vbl->user_data == expected_cookie);
+	for (;;) {
+		int64_t now = monotonic_ms();
+		size_t offset = 0;
+		ssize_t n;
+		int ready;
+
+		if (now < 0 || now > deadline)
+			return 0;
+		ready = poll(&pfd, 1, (int)(deadline - now));
+		if (ready < 0 && errno == EINTR)
+			continue;
+		if (ready <= 0 || !(pfd.revents & POLLIN))
+			return 0;
+		n = read(fd, evbuf, sizeof(evbuf));
+		if (n < 0 && (errno == EINTR || errno == EAGAIN))
+			continue;
+		if (n <= 0)
+			return 0;
+		while (offset + sizeof(struct drm_event) <= (size_t)n) {
+			struct drm_event ev;
+
+			memcpy(&ev, evbuf + offset, sizeof(ev));
+			if (ev.length < sizeof(ev) || ev.length > (size_t)n - offset)
+				return 0;
+			if (ev.type == DRM_EVENT_FLIP_COMPLETE &&
+			    ev.length >= sizeof(struct drm_event_vblank)) {
+				struct drm_event_vblank flip;
+
+				memcpy(&flip, evbuf + offset, sizeof(flip));
+				if (flip.user_data == expected_cookie)
+					return 1;
+			}
+			offset += ev.length;
+		}
+	}
 }
 
 static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
