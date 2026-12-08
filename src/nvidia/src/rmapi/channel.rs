@@ -416,6 +416,9 @@ pub trait Engine {
     /// the value read, then confirm `INTR_0` cleared.
     fn service_runlist_event(&mut self, _gpu: u32) {}
 
+    /// Services pending MC/FIFO interrupts (`NV2080_CTRL_CMD_MC_SERVICE_INTERRUPTS`).
+    fn service_mc_interrupts(&mut self) {}
+
     /// Starts the rebuild of `runlist`: the provider selects the buffer that is not the
     /// one last submitted (two 0x20000-byte buffers per runlist) and first writes the
     /// entries of its own kernel groups. Level 6.

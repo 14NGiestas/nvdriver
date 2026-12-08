@@ -7676,7 +7676,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_ARCH_INFO => arch_info(gpu, params),
             // 0x20801702 `_nv058224rm` [D]: NV2080_CTRL_CMD_MC_SERVICE_INTERRUPTS (4 bytes).
-            CMD_MC_SERVICE_INTERRUPTS => status::OK,
+            CMD_MC_SERVICE_INTERRUPTS => {
+                self.engine.service_mc_interrupts();
+                status::OK
+            }
             // 0x20801703 `_nv058221rm` [D]: NV2080_CTRL_CMD_MC_GET_MANUFACTURER (4 bytes, GPU+0xcf0).
             CMD_MC_GET_MANUFACTURER => {
                 put(params, 0, 0x10de);

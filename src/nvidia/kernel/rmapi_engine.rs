@@ -6403,6 +6403,39 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn service_mc_interrupts(&mut self) {
+        // Samples only when NV_PFIFO_INTR_0 changes: `0x524c2500` PMC_INTR_0,
+        // `+1` PFIFO INTR_0, `+2` FECS CPUCTL (0x409100), `+3` ENG_RUNLIST(0).
+        static LAST_INTR: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(u32::MAX);
+        static SAMPLES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        let pmc = self.rd32(0x100);
+        let intr = self.rd32(0x2100);
+        if intr == u32::MAX {
+            return;
+        }
+        let sample = SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if intr != LAST_INTR.load(core::sync::atomic::Ordering::Relaxed)
+            || sample < 8
+            || sample % 16 == 0
+        {
+            LAST_INTR.store(intr, core::sync::atomic::Ordering::Relaxed);
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x524c_2500, pmc);
+                nv_rs_bringup_note(self.pci, 0x524c_2501, intr);
+                nv_rs_bringup_note(self.pci, 0x524c_2502, self.rd32(0x40_9100));
+                nv_rs_bringup_note(self.pci, 0x524c_2503, self.rd32(0x2284));
+            }
+        }
+        // The runlist event is acknowledged through 0x2a00 (the original's order).
+        if intr & 0x4000_0000 != 0 {
+            let event = self.rd32(0x2a00);
+            if event != u32::MAX {
+                self.wr32(0x2a00, event);
+            }
+        }
+    }
+
     fn service_runlist_event(&mut self, _gpu: u32) {
         let pmc = self.rd32(0x100);
         let intr = self.rd32(0x2100);
