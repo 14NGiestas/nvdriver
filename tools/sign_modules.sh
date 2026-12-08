@@ -18,7 +18,7 @@ if [ ! -x "$SIGN_FILE" ]; then
 fi
 
 # Auto-detect standard Ubuntu MOK locations unless explicitly overridden.
-if [ -z "${MOK_KEY:-}" ] || [ -z "${MOK_CERT:-}" ]; then
+if [ -z "${MOK_KEY:-}" ] && [ -z "${MOK_CERT:-}" ]; then
     if [ -r /var/lib/shim-signed/mok/MOK.priv ] && [ -r /var/lib/shim-signed/mok/MOK.der ]; then
         MOK_KEY=/var/lib/shim-signed/mok/MOK.priv
         MOK_CERT=/var/lib/shim-signed/mok/MOK.der
@@ -29,6 +29,9 @@ if [ -z "${MOK_KEY:-}" ] || [ -z "${MOK_CERT:-}" ]; then
         echo "error: could not find readable MOK key/cert (set MOK_KEY and MOK_CERT, or run with sudo)" >&2
         exit 1
     fi
+elif [ -z "${MOK_KEY:-}" ] || [ -z "${MOK_CERT:-}" ]; then
+    echo "error: set both MOK_KEY and MOK_CERT to override the signing identity" >&2
+    exit 1
 fi
 
 if [ ! -r "$MOK_KEY" ] || [ ! -r "$MOK_CERT" ]; then
