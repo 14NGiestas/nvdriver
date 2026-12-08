@@ -6,6 +6,9 @@ OUT := $(ROOT)/kernel-open/nvidia
 ABI_SRC := $(ROOT)/src/common/abi/src/lib.rs
 CORE_SRC := $(shell find src -name '*.rs' -o -name '*.bin')
 KERNEL_SRC := $(shell find kernel -name '*.rs')
+# The final Rust object must pass both the linker and objcopy before a later
+# build can reuse it.
+.DELETE_ON_ERROR:
 .PHONY: all clean
 all: $(OUT)/nv-rust.o_binary
 $(OUT)/libnv_rs_abi.rlib: $(ABI_SRC) Makefile $(ROOT)/utils.mk
