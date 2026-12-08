@@ -294,20 +294,18 @@ pub fn parse_dtd(
     if (dtd[17] & 0x80) != 0 {
         flags |= MODE_FLAG_INTERLACE;
     }
-    if (dtd[17] & 0x18) == 0x18 {
-        flags |= if (dtd[17] & 0x02) != 0 {
-            MODE_FLAG_PHSYNC
-        } else {
-            MODE_FLAG_NHSYNC
-        };
-        flags |= if (dtd[17] & 0x04) != 0 {
-            MODE_FLAG_PVSYNC
-        } else {
-            MODE_FLAG_NVSYNC
-        };
+    // E-EDID Table 3.22. Only digital sync uses the horizontal polarity bit.
+    // In the 580 NVKMS raster representation, composite sync uses positive V.
+    flags |= if dtd[17] & 0x10 != 0 && dtd[17] & 0x02 != 0 {
+        MODE_FLAG_PHSYNC
     } else {
-        flags |= MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC;
-    }
+        MODE_FLAG_NHSYNC
+    };
+    flags |= if dtd[17] & 0x18 == 0x18 && dtd[17] & 0x04 == 0 {
+        MODE_FLAG_NVSYNC
+    } else {
+        MODE_FLAG_PVSYNC
+    };
 
     let interlaced = (flags & MODE_FLAG_INTERLACE) != 0;
     let hsync_start = hactive.saturating_add(hsync_off);
@@ -1257,6 +1255,30 @@ mod tests {
                 "SVD {vic}"
             );
             assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
+        }
+    }
+
+    #[test]
+    fn dtd_sync_types_use_their_own_polarity_bits() {
+        // 2000x1000 from the v4l-utils Dell UP2715K / Optomedia CMV535 capture.
+        let mut dtd = [
+            0xf1, 0x40, 0xd0, 0xa0, 0x72, 0xe8, 0x26, 0x30, 0x80, 0xd0, 0x3a, 0x00, 0x58, 0x54,
+            0x21, 0x00, 0x00, 0x14,
+        ];
+        let mode = parse_dtd(&dtd, 0, 0, false).unwrap();
+        assert_eq!((mode.hdisplay, mode.vdisplay), (2000, 1000));
+        assert_eq!(mode.flags, MODE_FLAG_NHSYNC | MODE_FLAG_PVSYNC);
+        for (sync_type, expected) in [
+            (0x00, [6, 6, 6, 6]),  // analog composite
+            (0x08, [6, 6, 6, 6]),  // bipolar analog composite
+            (0x10, [6, 5, 6, 5]),  // digital composite, with/without serrations
+            (0x18, [10, 9, 6, 5]), // digital separate
+        ] {
+            for (control, flags) in expected.into_iter().enumerate() {
+                dtd[17] = sync_type | (control as u8) << 1;
+                let mode = parse_dtd(&dtd, 0, 0, false).unwrap();
+                assert_eq!(mode.flags, flags, "DTD flags {:#04x}", dtd[17]);
+            }
         }
     }
 
