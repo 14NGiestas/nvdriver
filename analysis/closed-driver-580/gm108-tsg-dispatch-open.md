@@ -349,8 +349,10 @@ The original handler for `0x20801218` is `_nv058163rm` (control table id 58163).
 delegates into the GR context-buffer machinery: `_nv041164rm` then `_nv000114rm` /
 `_nv041110rm` / `_nv041111rm` / `_nv041112rm`, allocating a `count * 0x50` descriptor
 array. The size total is therefore computed there, not from the FECS image-size mailbox
-alone (the FECS answers we can read are far smaller than the stock total). Next hop:
-decompile `_nv041112rm` and its neighbours.
+alone (the FECS answers we can read are far smaller than the stock total). `_nv041112rm`
+sorts a `count * 0x50` descriptor array and drives `_nv041099rm` per entry, so the
+descriptor list (and its sizes) is built upstream of it. Next hop: `_nv041099rm` and the
+builder of the descriptor array (`_nv041111rm` callers).
 
 ## Tooling
 
