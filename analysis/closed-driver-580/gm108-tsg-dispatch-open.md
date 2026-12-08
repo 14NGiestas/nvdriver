@@ -364,6 +364,16 @@ load, which the PBDMA never completes. So the early abort was the size reply, an
 TSG-dispatch stall is exactly what remains. The size reply must be fixed properly via
 the `_nv058163rm` chain above; the pin is only an experiment.
 
+## Maxwell HAL table recovered by emulation
+
+Emulating the chip HAL initializer `_nv005912rm` with a fixture whose arch id is Maxwell 1
+(`0x11`) converges (41 functions) and writes real chip function pointers into the HAL
+object: `+0x118 = 0x511320`, `+0x128 = 0x51c6d0`, `+0x140 = 0x51c510`,
+`+0x150 = 0x51c6e0`, `+0x1d0 = 0x51f410`, `+0x1d8 = 0x51f790` (`_nv040436rm`, the Maxwell
+doorbell writer), and so on through `+0x1a0..`. This is the architecture-conditional
+assignment table executing correctly for Maxwell 1, and it gives the real function for
+each FIFO slot (the earlier FIFO-load protocol used synthetic stubs for these).
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
