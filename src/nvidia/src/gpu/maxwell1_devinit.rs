@@ -266,13 +266,21 @@ impl<'a, I: Io> ExecCtx<'a, I> {
         let Some((table, version, header, entries, length)) = dcb_gpio_table(self.rom) else {
             return Ok(());
         };
+        // An absent table is a no-op, but declared metadata that is not readable
+        // is an error: never commit some pins and skip the rest.
+        let end = header
+            .checked_add(entries.saturating_mul(length))
+            .and_then(|span| table.checked_add(span));
+        if end.is_none_or(|end| end > self.rom.len()) {
+            return Err(ExecError::Truncated(table as u16));
+        }
         for index in 0..entries {
             let entry = table + header + index * length;
             let Some((pin, function, defs, log0, log1)) = dcb_gpio_entry(self.rom, entry, version)
             else {
                 continue;
             };
-            if function == 0xff {
+            if function == 0xff || pin == 0xff {
                 continue;
             }
             let excluded = (0..usize::from(count))
@@ -286,10 +294,15 @@ impl<'a, I: Io> ExecCtx<'a, I> {
             let current = self.rd32_reg(reg)?;
             self.wr32_reg(reg, (current & !0x3000) | data)?;
             self.wr32_reg(0xd604, 1)?;
+            let mut committed = false;
             for _ in 0..1000 {
                 if self.rd32_reg(0xd604)? == 0 {
+                    committed = true;
                     break;
                 }
+            }
+            if !committed {
+                return Err(ExecError::Io(-110));
             }
         }
         Ok(())
@@ -709,9 +722,12 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                 }
                 0xa9 => {
                     // INIT_GPIO_NE: program the primary DCB GPIO defaults, excluding the
-                    // listed functions.
+                    // listed functions. A truncated operand must not change GPIO state.
                     let count = rd8(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     let list = off + 2;
+                    if self.rom.get(list..list + usize::from(count)).is_none() {
+                        return Err(ExecError::Truncated(off as u16));
+                    }
                     off += 2 + usize::from(count);
                     self.program_gpio_defaults(list, count)?;
                 }
@@ -807,11 +823,23 @@ fn dcb_gpio_entry(rom: &[u8], entry: usize, version: u8) -> Option<(u8, u8, u8, 
             ((info >> 11) & 0x3) as u8,
             ((info >> 13) & 0x3) as u8,
         ))
+    } else if version == 0x40 {
+        // DCB 4.0: four-byte entry, init state at bit 24, logical states at 27..30
+        // (`rom_dcb::DcbGpioEntry::decode_v40`).
+        let word = rd32(rom, entry)?;
+        Some((
+            (word & 0x1f) as u8,
+            ((word >> 8) & 0xff) as u8,
+            ((word >> 24) & 1) as u8,
+            ((word >> 27) & 0x3) as u8,
+            ((word >> 29) & 0x3) as u8,
+        ))
     } else {
+        // DCB 4.1: `u32` word plus a trailing byte holding the logical states.
         let word = rd32(rom, entry)?;
         let info1 = rd8(rom, entry + 4)?;
         Some((
-            (word & 0x3f) as u8,
+            if word & 0x40 != 0 { 0xff } else { (word & 0x3f) as u8 },
             ((word >> 8) & 0xff) as u8,
             ((word >> 7) & 1) as u8,
             (info1 & 0x30) >> 4,
