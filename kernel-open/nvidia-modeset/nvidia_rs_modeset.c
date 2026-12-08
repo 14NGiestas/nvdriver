@@ -37,6 +37,7 @@
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#include <uapi/drm/drm_mode.h>
 
 #include "nv_rs_kms_abi.h"
 
@@ -788,17 +789,26 @@ static u32 kms_rm_dup(u32 h_client, u32 h_parent, u32 h_object,
 
 static unsigned long kms_vblank_delay_jiffies(const struct nv_rs_kms_head_state *hs)
 {
-	unsigned int ms = 16;
+	u64 clock_hz, ticks;
+	u32 htotal, vtotal, flags;
 
-	if (hs && hs->mode.pixel_clock_khz > 0 &&
-	    hs->mode.htotal > 0 && hs->mode.vtotal > 0) {
-		u64 total_px = (u64)hs->mode.htotal * (u64)hs->mode.vtotal;
-		u64 frame_ms = div_u64(total_px, hs->mode.pixel_clock_khz);
+	if (!hs)
+		return msecs_to_jiffies(16);
+	htotal = READ_ONCE(hs->mode.htotal);
+	vtotal = READ_ONCE(hs->mode.vtotal);
+	clock_hz = (u64)READ_ONCE(hs->mode.pixel_clock_khz) * 1000;
+	if (!htotal || !vtotal || !clock_hz)
+		return msecs_to_jiffies(16);
 
-		if (frame_ms >= 2 && frame_ms <= 33)
-			ms = (unsigned int)frame_ms;
-	}
-	return max_t(unsigned long, msecs_to_jiffies(ms), 1UL);
+	/* DRM supplies full-frame totals. An interlaced field takes half a
+	 * frame and double-scan repeats each line. Round only in timer ticks. */
+	flags = READ_ONCE(hs->mode.flags);
+	ticks = (u64)htotal * vtotal * HZ;
+	if (flags & DRM_MODE_FLAG_INTERLACE)
+		clock_hz *= 2;
+	if (flags & DRM_MODE_FLAG_DBLSCAN)
+		ticks *= 2;
+	return max_t(unsigned long, div64_u64(ticks + clock_hz / 2, clock_hz), 1UL);
 }
 
 static void nv_rs_modeset_signal_unicast_file(struct file *ev_filp);
