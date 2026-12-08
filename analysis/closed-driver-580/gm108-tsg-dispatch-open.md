@@ -359,7 +359,9 @@ buffers. Implementing the real buffer set is the proper fix for the size reply.
 `_nv041022rm` shows the source: the GR engine object's table at `+0x1e0`, entries of
 `0x60` bytes indexed by the buffer number, each carrying its size at `+0x38` (the field
 `_nv041099rm` copies into the descriptor). Our `ContextBuffer { size, alignment }` array
-is the same model - it just needs the full set of entries and their sizes.
+is the same model - it just needs the full set of entries and their sizes. The table is
+written from six sites in the closed object; attributing them to the GR engine
+constructor is the next hop.
 
 ## Size reply gates reaching the dispatch stall
 
