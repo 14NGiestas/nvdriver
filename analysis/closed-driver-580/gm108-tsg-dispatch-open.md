@@ -174,6 +174,17 @@ stubs needs the BAR0 fixture wired into `_nv053907rm`/`_nv053912rm` and the glob
 registry `_nv029075rm` initialized (the first real HAL function dereferences its `+0x1e0`
 table), i.e. essentially the module init state - the same conclusion as the owner tour.
 
+## FIFO load executes end to end in emulation
+
+`tools/ghidra/fifo_auto_harness.py` runs the original `_nv028025rm(GPU, OBJFIFO)` against
+fixtures and auto-converges the relocated set: a fault inside an unrelocated `.text`
+function adds that function and restarts (a zero page lets absent optional sub-objects
+take their "absent" branches). It converges with 44 functions and no faults, dispatching
+HAL slots `0x18, 0x20, 0x18, 0x20, 0x1d0, 0x128, 0x540, 0x150, 0x140` (the `0x660`,
+`0x668` and `0x1d8` slots run as real functions) and producing the doorbell write
+`0x30090 = 0x40007f48` (with the real `0x510000` base: `0x810090`). This is the FIFO-load
+state source the earlier owner-thunk trace was missing.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
