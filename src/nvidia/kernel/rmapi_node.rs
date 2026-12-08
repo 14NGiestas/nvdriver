@@ -250,6 +250,12 @@ mod kernel_alloc {
 static EMPTY: Node = Node::new();
 #[cfg(not(nv_rs_edu_guest))]
 static mut LIVE_ENGINES: LiveEnginePool = LiveEnginePool::new();
+
+/// Caller holds the RM API node lock and has no outstanding borrow of the live engines.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn with_live_engines_locked<T>(run: impl FnOnce(&mut LiveEnginePool) -> T) -> T {
+    run(unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) })
+}
 #[cfg(not(nv_rs_edu_guest))]
 static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 
@@ -1297,6 +1303,7 @@ pub(crate) unsafe fn on_gsp_interleave_request(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 pub(crate) unsafe fn on_gsp_legacy_object_alloc(
     gpu_id: u32,
     client: u32,
@@ -1304,23 +1311,25 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
     object: u32,
     class: u32,
     h_client_share: u32,
-) {
+) -> Result<bool, nv_rs_abi::NvStatus> {
+    use nv_rs_core::rmapi::status;
     if client == 0 || object == 0 || object == client {
-        return;
+        return Err(status::INVALID_OBJECT_HANDLE);
     }
     unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if ptr.is_null() {
-            return;
-        }
-        if (&*ptr).classes.find(client, object).is_some() {
-            return;
-        }
+        let node = RMAPI_NODE_PTR.as_mut().ok_or(status::INVALID_STATE)?;
+        let classes = &mut node.classes;
         let kind = match class {
             0x0080 => nv_rs_core::rmapi::gpu::Kind::Device,
             0x2080 => nv_rs_core::rmapi::gpu::Kind::Subdevice,
             _ => nv_rs_core::rmapi::gpu::Kind::BinaryApi,
         };
+        if let Some(entry) = classes.find(client, object) {
+            if class == 0x0080 && (entry.kind != kind || entry.gpu_id != gpu_id) {
+                return Err(status::INVALID_OBJECT_HANDLE);
+            }
+            return Ok(false);
+        }
         let instance = if class == 0x0080 || class == 0x2080 {
             0
         } else {
@@ -1328,38 +1337,59 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
         };
         let (default_space_id, default_pdb) = if class == 0x0080 {
             if h_client_share != 0 && h_client_share != client {
-                (&*ptr)
-                    .classes
+                classes
                     .shared_device_default_space(h_client_share, gpu_id)
-                    .unwrap_or_else(|| ((&mut *ptr).classes.alloc_space_id(), None))
+                    .unwrap_or_else(|| (classes.alloc_space_id(), None))
             } else {
-                ((&mut *ptr).classes.alloc_space_id(), None)
+                (classes.alloc_space_id(), None)
             }
         } else {
             (0, None)
         };
-        let _ = (&mut *ptr)
-            .classes
-            .insert_entry(nv_rs_core::rmapi::gpu::Entry {
-                client,
-                handle: object,
-                parent,
-                kind,
+        classes.insert_entry(nv_rs_core::rmapi::gpu::Entry {
+            client,
+            handle: object,
+            parent,
+            kind,
+            gpu_id,
+            instance,
+            cache_instance: None,
+            watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb,
+            default_space_id,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            is_notifier: false,
+        })?;
+        Ok(true)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn rollback_gsp_device_mirror(client: u32, object: u32) {
+    unsafe {
+        if let Some(node) = RMAPI_NODE_PTR.as_mut() {
+            node.classes.remove_entry(client, object);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_ga10x_dma_quiesced(gpu_id: u32) {
+    unsafe {
+        if let Some(node) = RMAPI_NODE_PTR.as_mut() {
+            node.recover_mem_mapper_map_pins(
+                &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 gpu_id,
-                instance,
-                cache_instance: None,
-                watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
-                va_mode: 0,
-                va_plain: false,
-                dma_offset: 0,
-                dma_limit: 0,
-                default_pdb,
-                default_space_id,
-                ctxdma_flags: 0,
-                ctxdma_offset: 0,
-                ctxdma_limit: 0,
-                is_notifier: false,
-            });
+                true,
+            );
+        }
     }
 }
 
@@ -2380,11 +2410,19 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             }
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
             nv_rs_rmapi_node_lock();
+            let node_ptr = RMAPI_NODE_PTR;
+            if !node_ptr.is_null() {
+                (&mut *node_ptr).recover_mem_mapper_map_pins(
+                    &mut KernelOs,
+                    &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                    gpu_id,
+                    false,
+                );
+            }
             if crate::gsp_bringup::has_active_session(gpu_id) {
                 crate::gsp_bringup::teardown_gsp_rm(gpu_id);
             }
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
-            let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
@@ -3864,8 +3902,16 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
         #[cfg(not(nv_rs_edu_guest))]
         {
             if crate::ga10x::any_active() {
-                if crate::gsp_route::pre(&mut *node, MODESET_OWNER, escape, top, params, nested)
-                    .is_some()
+                if crate::gsp_route::pre(
+                    &mut *node,
+                    &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                    MODESET_OWNER,
+                    escape,
+                    top,
+                    params,
+                    nested,
+                )
+                .is_some()
                 {
                     return;
                 }
@@ -4064,6 +4110,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             if crate::ga10x::any_active() {
                 if let Some(v) = crate::gsp_route::pre(
                     &mut *node,
+                    &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                     owner,
                     escape,
                     top,
