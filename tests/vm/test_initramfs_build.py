@@ -91,6 +91,16 @@ class ArchiveBuildTests(unittest.TestCase):
         self.assertIn("missing shared library", result.stderr)
         self.assertEqual(self.output.read_bytes(), b"previous archive")
 
+    def test_archive_build_without_a_staged_console_needs_no_privileged_helper(self):
+        (self.root / "target/vm/root/dev/console").unlink()
+        self.stub("ldd", 'echo "statically linked"')
+        result = self.build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with gzip.open(self.output) as archive:
+            members = subprocess.run(["cpio", "-it"], input=archive.read(), capture_output=True, check=True)
+        self.assertIn(b"init", members.stdout.splitlines())
+        self.assertNotIn(b"dev/console", members.stdout.splitlines())
+
     def test_dynamic_busybox_and_guest_elf_stage_loader_and_libraries(self):
         cc = shutil.which("cc")
         if not cc:
