@@ -161,6 +161,16 @@ argument in the emulator: the methods at `+0x18..+0x58` fault reading unmapped m
 replaced by a heap copy. So the runtime-populated `+0x1a8` slot is filled by the FIFO
 load/`InitLocked` sequence, not by any owner method alone.
 
+## FIFO load protocol traced
+
+`_nv028025rm(GPU, OBJFIFO)` runs in the emulator against a fake OBJFIFO whose every
+vtable slot is a hooked stub. It calls, in order and all with `(rdi=GPU, rsi=OBJFIFO)`:
+`+0x660, +0x668, +0x1d8` (the doorbell HAL), `+0x1d0, +0x128, +0x540, +0x118, +0x150,
++0x140` (the last two with `rdx=1`). This is the load-time HAL protocol; mapping each slot
+to its chip function (via the OBJFIFO HAL table, a different and larger table than the
+runlist owner's `0x4da68c0`) is the next step and gives the initialization sequence that
+populates the runtime vtables.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
