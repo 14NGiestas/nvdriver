@@ -2716,6 +2716,12 @@ static u32 nvdisp_fourcc_to_hw_fmt(u32 win_class, u32 fourcc)
 	}
 }
 
+static u32 nvdisp_cursor_ctrl_disabled(const struct nv_rs_kms_device *dev)
+{
+	/* C67D still validates FORMAT with ENABLE clear. */
+	return dev->caps.core_channel_class == 0xc67dU ? 0xcfU : 0U;
+}
+
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
 				    const struct nv_rs_kms_head_commit *commit)
 {
@@ -2757,7 +2763,8 @@ static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
 	}
 	if (!cur_valid) {
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				hbase + NVDISP_HEAD_SET_CTRL_CURSOR, 0U);
+				hbase + NVDISP_HEAD_SET_CTRL_CURSOR,
+				nvdisp_cursor_ctrl_disabled(dev));
 	}
 }
 
@@ -2793,7 +2800,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, 0x0fU);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				hbase + NVDISP_HEAD_SET_CTRL_CURSOR, 0U);
+				hbase + NVDISP_HEAD_SET_CTRL_CURSOR,
+				nvdisp_cursor_ctrl_disabled(dev));
 		if (hs->crc_notifier_ready) {
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					hbase + NVDISP_HEAD_SET_CRC_CONTROL, 0U);
@@ -2842,6 +2850,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	 * and DP/HDMI link training are active before the first Window channel flip. */
 	if (needs_modeset && commit->mode.hdisplay > 0 && commit->mode.vdisplay > 0) {
 		const struct nv_rs_kms_mode_timings *m = &commit->mode;
+		bool is_c67d = dev->caps.core_channel_class == 0xc67dU;
 		bool is_10bpc = nvdisp_fourcc_is_10bpc(commit->fb_format);
 		u64 pclk_hz = (u64)m->pixel_clock_khz * 1000ULL;
 		u32 pclk_lo = (u32)(pclk_hz & 0x7fffffffULL);
@@ -2898,12 +2907,16 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, head & 0xfU);
+		/* The primary plane advertises packed RGB at 2, 4 and 8 bytes per pixel. */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF +
-				win * 0x80U, 0x0003ffffU);
+				win * 0x80U, is_c67d ? 0x0eU : 0x0003ffffU);
+		/* C67D unscaled viewport: allow ILUT/TMO LUT and two input taps.
+		 * At unity scale nvGetMaxPixelsFetchedPerLine is width + 14 + 8. */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF +
-				win * 0x80U, 0x00120000U);
+				win * 0x80U, is_c67d ? 0x10110000U | ((m->hdisplay + 22U) & 0x7fffU)
+						     : 0x00120000U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_SOR_SET_CTRL_BASE + sor * 0x20U,
 				((sor_proto & 0xfU) << 8) | (1U << head));
@@ -2929,8 +2942,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					hbase + NVDISP_HEAD_SET_PCLK_MAX_HI, pclk_hi);
 		}
+		/* C67D: cursor up to 256x256, OLUT allowed, two output scaler taps. */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				hbase + NVDISP_HEAD_SET_USAGE_BOUNDS, 0x00000004U);
+				hbase + NVDISP_HEAD_SET_USAGE_BOUNDS, is_c67d ? 0x1014U : 0x4U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_RASTER_SIZE,
 				((m->vtotal & 0x7fffU) << 16) |
