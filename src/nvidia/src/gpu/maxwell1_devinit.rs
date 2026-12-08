@@ -283,8 +283,8 @@ impl<'a, I: Io> ExecCtx<'a, I> {
             if function == 0xff || pin == 0xff {
                 continue;
             }
-            let excluded = (0..usize::from(count))
-                .any(|i| rd8(self.rom, list + i) == Some(function));
+            let excluded =
+                (0..usize::from(count)).any(|i| rd8(self.rom, list + i) == Some(function));
             if excluded {
                 continue;
             }
@@ -839,7 +839,11 @@ fn dcb_gpio_entry(rom: &[u8], entry: usize, version: u8) -> Option<(u8, u8, u8, 
         let word = rd32(rom, entry)?;
         let info1 = rd8(rom, entry + 4)?;
         Some((
-            if word & 0x40 != 0 { 0xff } else { (word & 0x3f) as u8 },
+            if word & 0x40 != 0 {
+                0xff
+            } else {
+                (word & 0x3f) as u8
+            },
             ((word >> 8) & 0xff) as u8,
             ((word >> 7) & 1) as u8,
             (info1 & 0x30) >> 4,
