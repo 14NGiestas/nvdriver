@@ -138,6 +138,25 @@ VKMARK_RC=0
         self.assertEqual(vk["score"], 3200)
         self.assertEqual([s["scene"] for s in vk["scenes"]], ["cube"])
 
+    def test_selected_benchmarks_identify_their_own_renderer(self) -> None:
+        for vendor, renderer, expected in (
+            ("NVIDIA Corporation", "Quadro P2000/PCIe/SSE2", True),
+            ("Mesa", "zink Vulkan 1.4 (NVIDIA GeForce RTX 3060)", True),
+            ("nouveau", "NV117", True),
+            ("Mesa", "llvmpipe (LLVM 19.1.7, 256 bits)", False),
+        ):
+            with self.subTest(vendor=vendor, renderer=renderer):
+                section = f"GL_VENDOR: {vendor}\nGL_RENDERER: {renderer}"
+                self.assertEqual(harness.parse_glmark2(section)["nvidia_renderer"], expected)
+        for vendor_id, name, expected in (
+            ("0x10DE", "Quadro P2000", True),
+            ("0x10005", "llvmpipe (LLVM 19.1.7, 256 bits)", False),
+            ("0x8086", "Intel UHD Graphics", False),
+        ):
+            with self.subTest(vendor_id=vendor_id):
+                section = f"Vendor ID: {vendor_id}\nDevice Name: {name}"
+                self.assertEqual(harness.parse_vkmark(section)["nvidia_renderer"], expected)
+
     def test_vkmark_help_zero_scenes_is_not_marked_supported(self) -> None:
         vk_section = """
 VKMARK_ATTEMPT_BEGIN=headless
