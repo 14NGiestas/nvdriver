@@ -411,6 +411,22 @@ fn synthesize_standard_timing(
 
 /// Exact CTA-861 Short Video Descriptor (VIC) timing lookup for common desktop/TV modes.
 fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
+    // CTA-861-G tables 1 and 2: all 2160p formats share a vertical raster,
+    // an 88-pixel horizontal sync pulse, and positive sync polarity.
+    let progressive_2160 = |clock, width, sync_start, total| {
+        (
+            clock,
+            width,
+            sync_start,
+            sync_start + 88,
+            total,
+            2160,
+            2168,
+            2178,
+            2250,
+            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
+        )
+    };
     // (pclk_khz, hdisp, hss, hse, htot, vdisp, vss, vse, vtot, flags)
     let (pclk, hd, hss, hse, ht, vd, vss, vse, vt, flags) = match vic {
         1 => (
@@ -521,78 +537,22 @@ fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
             1125,
             MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
         ),
-        93 => (
-            297_000,
-            3840,
-            5116,
-            5204,
-            5500,
-            2160,
-            2168,
-            2178,
-            2250,
-            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
-        ),
-        95 => (
-            297_000,
-            3840,
-            4016,
-            4104,
-            4400,
-            2160,
-            2168,
-            2178,
-            2250,
-            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
-        ),
-        96 => (
-            594_000,
-            3840,
-            4896,
-            4984,
-            5280,
-            2160,
-            2168,
-            2178,
-            2250,
-            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
-        ),
-        97 => (
-            594_000,
-            3840,
-            4016,
-            4104,
-            4400,
-            2160,
-            2168,
-            2178,
-            2250,
-            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
-        ),
-        117 => (
-            1_188_000,
-            3840,
-            4896,
-            4984,
-            5280,
-            2160,
-            2168,
-            2178,
-            2250,
-            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
-        ),
-        118 => (
-            1_188_000,
-            3840,
-            4016,
-            4104,
-            4400,
-            2160,
-            2168,
-            2178,
-            2250,
-            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
-        ),
+        93 | 103 => progressive_2160(297_000, 3840, 5116, 5500),
+        94 | 104 => progressive_2160(297_000, 3840, 4896, 5280),
+        95 | 105 => progressive_2160(297_000, 3840, 4016, 4400),
+        96 | 106 => progressive_2160(594_000, 3840, 4896, 5280),
+        97 | 107 => progressive_2160(594_000, 3840, 4016, 4400),
+        98 => progressive_2160(297_000, 4096, 5116, 5500),
+        99 => progressive_2160(297_000, 4096, 5064, 5280),
+        100 => progressive_2160(297_000, 4096, 4184, 4400),
+        101 => progressive_2160(594_000, 4096, 5064, 5280),
+        102 => progressive_2160(594_000, 4096, 4184, 4400),
+        114 | 116 => progressive_2160(594_000, 3840, 5116, 5500),
+        115 => progressive_2160(594_000, 4096, 5116, 5500),
+        117 | 119 => progressive_2160(1_188_000, 3840, 4896, 5280),
+        118 | 120 => progressive_2160(1_188_000, 3840, 4016, 4400),
+        218 => progressive_2160(1_188_000, 4096, 4896, 5280),
+        219 => progressive_2160(1_188_000, 4096, 4184, 4400),
         _ => return None,
     };
     // A short descriptor selects the fractional field rate for the 24, 30,
@@ -1381,6 +1341,73 @@ mod tests {
             idx += 1;
         }
         assert!(found_4k, "CTA VIC-only 4K60 must be enumerated");
+    }
+
+    #[test]
+    fn cta_2160p_video_codes_enumerate_valid_rasters() {
+        let mut edid = [0u8; 256];
+        edid[..128].copy_from_slice(&virtual_edid());
+        edid[126] = 1;
+        edid[127] = edid[127].wrapping_sub(1);
+        edid[128..133].copy_from_slice(&[2, 3, 6, 0, 0x41]);
+        for (rate, stock_clock_and_rate, (total, wide_sync, cinema_sync), [wide, cinema, ultra]) in [
+            (24, (296_700, 23_976), (5500, 5116, 5116), [93, 98, 103]),
+            (25, (297_000, 25_000), (5280, 4896, 5064), [94, 99, 104]),
+            (30, (296_700, 29_970), (4400, 4016, 4184), [95, 100, 105]),
+            (48, (593_380, 47_950), (5500, 5116, 5116), [114, 115, 116]),
+            (50, (594_000, 50_000), (5280, 4896, 5064), [96, 101, 106]),
+            (60, (593_410, 59_940), (4400, 4016, 4184), [97, 102, 107]),
+            (
+                100,
+                (1_188_000, 100_000),
+                (5280, 4896, 4896),
+                [117, 218, 119],
+            ),
+            (
+                120,
+                (1_186_810, 119_880),
+                (4400, 4016, 4184),
+                [118, 219, 120],
+            ),
+        ] {
+            for (vic, width, sync) in [
+                (wide, 3840, wide_sync),
+                (cinema, 4096, cinema_sync),
+                (ultra, 3840, wide_sync),
+            ] {
+                edid[133] = vic;
+                edid[255] = edid[128..255]
+                    .iter()
+                    .fold(0u8, |sum, &b| sum.wrapping_sub(b));
+                let mut mode = NvkmsModeTiming::default();
+                assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 0);
+                assert_eq!(
+                    (mode.hdisplay, mode.hsync_start, mode.hsync_end, mode.htotal),
+                    (width, sync, sync + 88, total),
+                    "VIC {vic}"
+                );
+                assert_eq!(
+                    (mode.vdisplay, mode.vsync_start, mode.vsync_end, mode.vtotal),
+                    (2160, 2168, 2178, 2250)
+                );
+                assert_eq!(mode.flags, MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC);
+                let integer_clock_and_rate = (total * 2250 * rate / 1000, rate * 1000);
+                assert!(
+                    [integer_clock_and_rate, stock_clock_and_rate]
+                        .contains(&(mode.pixel_clock_khz, mode.refresh_mhz)),
+                    "VIC {vic}"
+                );
+                assert_eq!(
+                    validate_mode_timing(
+                        &mode,
+                        MAX_DISPLAY_WIDTH,
+                        MAX_DISPLAY_HEIGHT,
+                        MAX_PIXEL_CLOCK_KHZ
+                    ),
+                    Ok(())
+                );
+            }
+        }
     }
 
     #[test]
