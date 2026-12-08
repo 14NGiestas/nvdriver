@@ -88,11 +88,11 @@ def main(argv=None):
                 k = re.search(r'code (\d+): (.*)', line)
                 errors[k.group(0) if k else 'unknown'] += 1
                 continue
-            m = re.search(r'(\d+\.\d+):.*? ([0-9a-f]+) (_nv\d+rm)\+[^ ]+ .*?=> ([0-9a-f]+) ([^ +]+)\+([^ ]+)', line)
+            m = re.search(r'(\d+)\.(\d{1,9}):.*? ([0-9a-f]+) (_nv\d+rm)\+[^ ]+ .*?=> ([0-9a-f]+) ([^ +]+)\+([^ ]+)', line)
             if not m:
                 continue
-            t, ip, sym, addr, dest, off = m.groups()
-            ns = int(t.replace('.', ''))
+            seconds, fraction, ip, sym, addr, dest, off = m.groups()
+            ns = int(seconds + fraction.ljust(9, '0'))
             phase = None  # Recorder did not request CLOCK_MONOTONIC; do not join clock domains.
             e = {
                 'time_perf_ns': ns,
