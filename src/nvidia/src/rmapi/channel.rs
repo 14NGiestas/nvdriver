@@ -3868,6 +3868,10 @@ impl<A: RmAlloc> Table<A> {
             Err(status) => return status,
         };
         let total = image::context_buffer_total(&buffers[..count]);
+        // EXPERIMENT (dev branch): pin the context image total to the stock GM108
+        // baseline measured from a working 580 context creation (0x2fc000). If
+        // libcuda proceeds past this control, the size reply is the gate.
+        let total = if total < 0x2f_c000 { 0x2f_c000 } else { total };
         params[8..16].copy_from_slice(&total.to_le_bytes());
         status::OK
     }

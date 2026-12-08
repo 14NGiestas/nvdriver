@@ -354,6 +354,16 @@ sorts a `count * 0x50` descriptor array and drives `_nv041099rm` per entry, so t
 descriptor list (and its sizes) is built upstream of it. Next hop: `_nv041099rm` and the
 builder of the descriptor array (`_nv041111rm` callers).
 
+## Size reply gates reaching the dispatch stall
+
+Pinning our `0x20801218` reply to the stock total (`0x2fc000`, dev-branch experiment)
+makes libcuda proceed all the way to `0xa06c0101` - previously it aborted before it. The
+schedule then returns `0x65` with `NV_PFIFO_ENG_RUNLIST(0) = 0x00100009` (PENDING set,
+LENGTH 9): the runlist engine starts the TSG and blocks on the first channel's context
+load, which the PBDMA never completes. So the early abort was the size reply, and the
+TSG-dispatch stall is exactly what remains. The size reply must be fixed properly via
+the `_nv058163rm` chain above; the pin is only an experiment.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
