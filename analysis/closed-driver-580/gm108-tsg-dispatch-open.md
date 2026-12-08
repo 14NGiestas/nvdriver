@@ -304,6 +304,17 @@ offsets across objects without type information is unreliable. Recovering GM108'
 needs typed object reconstruction (Ghidra types or the FIFO-load harness), not more
 symbol greps.
 
+## Stock 580.178.04 driver runs on this GM108
+
+A stock `nvidia.ko` 580.178.04 built for the running kernel (nixpkgs `dc_580.mod`
+overridden with the system's `6.18.42` kernel) loads and claims `0000:01:00.0`
+(`enabling device (0002 -> 0003)`, `NVRM: loading ... 580.178.04`) and unloads cleanly.
+The 595 module ignores the GPU ("No NVIDIA GPU found" - Maxwell support ended with 580)
+and legacy_470 has no module for this kernel. Loading the stock driver and then
+nvidia_rs did not change the immediate `cuCtxCreate_v2 = 999`, so that failure is not the
+"first load after boot" trap described on #856. This also gives a way to capture stock
+baseline traces on real GM108 hardware for parity work.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
