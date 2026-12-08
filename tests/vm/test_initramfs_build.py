@@ -186,6 +186,29 @@ class ArchiveBuildTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertFalse((self.root / "target/vm/root/init").exists())
 
+    def test_invalid_lock_wait_is_rejected_before_retrying(self):
+        lock = self.root / "target/vm/.build.lock"
+        self.stub("sleep", 'echo "unexpected lock retry" >&2; exit 85')
+        with lock.open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            for duration in ("forever", "-1", "1.5", "9223372036854775808", "999999999999999999999999"):
+                with self.subTest(duration=duration):
+                    env = dict(os.environ, NV_RS_INITRAMFS_LOCK_WAIT=duration,
+                               PATH=f"{self.bin_dir}:/usr/bin:/bin")
+                    result = subprocess.run(["/bin/sh", str(self.script)], env=env,
+                                            capture_output=True, text=True, timeout=3)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("NV_RS_INITRAMFS_LOCK_WAIT", result.stderr)
+                    self.assertNotIn("unexpected lock retry", result.stderr)
+            for duration in ("0008", "2147483647"):
+                with self.subTest(valid_duration=duration):
+                    env = dict(os.environ, NV_RS_INITRAMFS_LOCK_WAIT=duration,
+                               PATH=f"{self.bin_dir}:/usr/bin:/bin")
+                    result = subprocess.run(["/bin/sh", str(self.script)], env=env,
+                                            capture_output=True, text=True, timeout=3)
+                    self.assertEqual(result.returncode, 85, result.stderr)
+        self.assertFalse(self.output.exists())
+
     def test_a_lock_file_left_by_a_killed_build_does_not_block(self):
         # the kernel released the killed build's lock: its file alone holds nothing
         lock = self.root / "target/vm/.build.lock"

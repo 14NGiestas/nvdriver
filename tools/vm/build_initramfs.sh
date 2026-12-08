@@ -21,6 +21,14 @@ fi
 trap 'exit 1' HUP INT TERM
 exec 9>>"$OUT/.build.lock"
 lock_wait=${NV_RS_INITRAMFS_LOCK_WAIT:-600}
+# Some test builtins saturate an overflowing operand. printf reports overflow,
+# but reads leading zeros as octal, so pass it the decimal digits without padding.
+digits=${lock_wait#+}
+digits=${digits#"${digits%%[!0]*}"}
+if ! [ "$lock_wait" -ge 0 ] 2>/dev/null || ! printf '%d' "${digits:-0}" >/dev/null 2>&1; then
+    echo "error: NV_RS_INITRAMFS_LOCK_WAIT must be a nonnegative integer: $lock_wait" >&2
+    exit 1
+fi
 lock_waited=0
 while :; do
     if flock -n 9; then
