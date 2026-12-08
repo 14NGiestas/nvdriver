@@ -203,8 +203,11 @@ Maxwell mapping in `engine_runlist` matches the hardware.
 mock register file and stub-filled fixture objects (25 functions auto-selected, no
 faults). Its first HAL dispatch is stubbed, so no real engine table is produced yet - the
 stubbed call is the chip's table-builder HAL, whose Maxwell target is assigned in
-`_nv005912rm`. Wiring that real target (and the row table base from the fixture) is the
-next step to get the hardware's actual GM108 engine/runlist/PBDMA assignment.
+`_nv005912rm`. Wiring `GPU+0x558 = _nv054443rm` (the assignment found in `_nv055132rm`)
+runs real code that calls `_nv054965rm` and then faults on a stack-passed function
+pointer the fixture does not provide - another fixture layer. Getting the hardware's
+actual GM108 engine/runlist/PBDMA assignment still needs those stack arguments wired
+(or a full FIFO object).
 
 ## Tooling
 
