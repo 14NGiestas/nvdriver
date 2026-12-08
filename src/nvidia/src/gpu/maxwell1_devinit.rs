@@ -391,13 +391,19 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     self.mask_reg(reg, 0, mask)?;
                 }
                 0x53 => {
-                    // INIT_ZM_CR: VGA CRTC write (index port 0x3d4, data port 0x3d5). On
-                    // NV_50 and later the VGA ports are at BAR0 0x601000 + port.
+                    // INIT_ZM_CR: CRTC register write. After reading the VGA alias at
+                    // BAR0 0x619000 the original updates the CRTC register file at
+                    // 0x619400 + index with a read-modify-write of the selected byte
+                    // (stock 580 trace on GM107: index 0x3f -> RMW word 0x61943c).
                     let index = rd8(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     let data = rd8(self.rom, off + 2).ok_or(ExecError::Truncated(off as u16))?;
                     off += 3;
-                    self.wr8_reg(0x0060_13d4, index)?;
-                    self.wr8_reg(0x0060_13d5, data)?;
+                    if self.is_exec() {
+                        let alias = self.rd32_reg(0x0061_9000)?;
+                        if alias != u32::MAX && (alias >> 20) != 0xbad {
+                            self.wr8_reg(0x0061_9400 + u32::from(index), data)?;
+                        }
+                    }
                 }
                 0x56 => {
                     // INIT_CONDITION_TIME
@@ -794,9 +800,8 @@ mod tests {
             strap: 0,
         };
         exec_post(&rom, &mut io).unwrap();
-        assert_eq!(io.nwrites, 2);
-        assert_eq!(io.writes[0], (0x0060_13d4, 0x11));
-        assert_eq!(io.writes[1], (0x0060_13d4, 0x2200));
+        assert_eq!(io.nwrites, 1);
+        assert_eq!(io.writes[0], (0x0061_9410, 0x2200));
     }
 
     #[test]
