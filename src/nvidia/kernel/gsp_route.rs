@@ -141,6 +141,7 @@ fn is_gsp_gr_class(class: u32) -> bool {
         class,
         0x902d
             | 0xa140
+            | 0xcd40
             | 0xc5c0
             | 0xc6c0
             | 0xc7c0

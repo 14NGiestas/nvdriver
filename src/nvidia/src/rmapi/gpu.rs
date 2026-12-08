@@ -9209,6 +9209,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0x902d
                 | 0x9072
                 | 0xa140
+                | 0xcd40
                 | 0xc46f
                 | 0xc56f
                 | 0xc86f
