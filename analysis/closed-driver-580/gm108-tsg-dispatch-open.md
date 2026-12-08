@@ -272,8 +272,11 @@ not usable. `_nv040361rm(chip, x, runlist)` is the restricted-runlist check: onl
 `Engine::set_timeslice` in `rmapi_engine.rs` is a no-op returning OK, and the driver never
 programs the PTIMER alarm registers the original writes (`0x9420..0x9428` appeared six
 times in the V100 trace, once per scheduled TSG). The software scheduler may need that
-alarm for the first timeslice, so this is a prime suspect for the missing TSG dispatch
-(see `fifo.md` open question 3).
+alarm for the first timeslice, so this was a prime suspect. It is weakened: the only
+`0x9420` writer in the closed object is `_nv059642rm`, which programs the alarm, polls
+`PTIMER_TIME`, and retries with doubling timeouts - a generic wait-until-time helper (the
+shape of `osDelay`/timeout waits), not a TSG scheduler path. The suspect stays open but is
+no longer the leading explanation.
 
 ## Tooling
 
