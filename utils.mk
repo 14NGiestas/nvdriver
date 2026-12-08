@@ -10,15 +10,21 @@ ifneq ($(shell grep -q '^CONFIG_CC_IS_CLANG=y$$' $(KERNEL_OUTPUT)/.config 2>/dev
 export LLVM := 1
 endif
 endif
-ifeq ($(LLVM),1)
+ifneq ($(LLVM),)
+# Kbuild accepts LLVM=/path/to/bin/ and LLVM=-<version> as well as LLVM=1.
+ifneq ($(filter %/ -%,$(LLVM)),)
+nv_rs_llvm_tool = $(filter %/,$(LLVM))$(1)$(filter -%,$(LLVM))
+else
+nv_rs_llvm_tool = $(or $(shell command -v $(1) 2>/dev/null),$(2))
+endif
 ifeq ($(origin LD),default)
-LD := $(or $(shell command -v ld.lld 2>/dev/null),ld)
+LD := $(call nv_rs_llvm_tool,ld.lld,ld)
 endif
 ifeq ($(origin AR),default)
-AR := $(or $(shell command -v llvm-ar 2>/dev/null),ar)
+AR := $(call nv_rs_llvm_tool,llvm-ar,ar)
 endif
-NM ?= $(or $(shell command -v llvm-nm 2>/dev/null),nm)
-OBJCOPY ?= $(or $(shell command -v llvm-objcopy 2>/dev/null),objcopy)
+NM ?= $(call nv_rs_llvm_tool,llvm-nm,nm)
+OBJCOPY ?= $(call nv_rs_llvm_tool,llvm-objcopy,objcopy)
 else
 OBJCOPY ?= objcopy
 endif
