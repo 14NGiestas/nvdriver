@@ -153,9 +153,14 @@ asked to schedule the first timeslice - or at an entry field the scheduler rejec
   which gives fully resolved constants in the decompiler output.
 - Vtable calls remain unresolved in the decompiler output (`func_0x...`, 5 in `_nv028267rm`),
   which is where the object-graph REA has to continue.
-- The Unicorn oracle harness works locally: `tools/rmapi_binary_emulator.py` accepts our
-  extracted `nv-kernel.o_binary` (sha256 matches its pinned digest `5269a23f...`), and
-  `NV_KERNEL_O_BINARY=... NV_RS_OPEN_GPU_SRC=<open-gpu-kernel-modules 580.178.04 source>
+- The binary oracles now run locally. `tools/rmapi_binary_emulator.py` accepts our
+  extracted `nv-kernel.o_binary` (sha256 matches its pinned digest `5269a23f...`). The
+  system python (3.15.0rc1) cannot load the nixpkgs Unicorn bindings (built for 3.14), so
+  use the environment `/nix/store/javisckv86lbxzy32aamcjv8dvaky7cg-python3-3.14.6-env`
+  (`pkgs.python3.withPackages (ps: [ ps.unicorn ])`):
+  `NV_RS_RM_OBJECT=<nv-kernel.o_binary> $PY tools/check_channel_binary_oracle.py --check`
+  reports `2496 original instruction-emulated channel vectors`, and
+  `NV_KERNEL_O_BINARY=... NV_RS_OPEN_GPU_SRC=<open source>
   python3 tools/check_ramin_oracle.py --check` reports `576 original C RAMIN vectors`.
   The open 580 source tree comes from nixpkgs `nvidiaPackages.dc_580.open.src`
   (GitHub `NVIDIA/open-gpu-kernel-modules` tag `580.178.04`).
