@@ -25,7 +25,7 @@ DATA = 0x30000000
 STACK = 0x40000000
 STUB = 0x50000000
 STOP = 0x60000000
-SLOT = 0x70000000
+SLOT = 0x7f00000000
 HEAP = DATA + 0x380000
 CAP = 700
 
@@ -146,6 +146,10 @@ def attempt(parsed, unicorn, x86, roots):
             return
         if address == TEXT + 0x51c74a:
             print("rbx at write:", hex(emu.reg_read(x86.UC_X86_REG_RBX)))
+        if address == TEXT + 0x51b14d:
+            print("51b14d r12:", hex(emu.reg_read(x86.UC_X86_REG_R12)),
+                  "r10:", hex(emu.reg_read(x86.UC_X86_REG_R10)),
+                  "rbx:", hex(emu.reg_read(x86.UC_X86_REG_RBX)))
         name = hooks.get(address)
         if not name:
             return
@@ -197,10 +201,12 @@ def attempt(parsed, unicorn, x86, roots):
     uc.mem_write(DATA + 0x8, struct.pack("<Q", DATA + 0x20000))
     # Global tables (e.g. the 0xe8-byte entries at 0x5b60) hold function pointers:
     # give every field a callable probe stub; specific pointers are set below.
+    # HAL fields alternate 32- and 64-bit. With the stub region at 0x7f00000000
+    # (canonical, high half 0x7f) every view is mapped: the full value and its low
+    # half in the stub region, its high half (0x7f) in the zero page.
+    FIXTURE = SLOT + 0x1000
     for off in range(0x100, 0x40000, 8):
-        # 32-bit HAL fields: stub in the low word, zero in the high word, so an
-        # 8-byte read still yields a callable pointer.
-        uc.mem_write(DATA + off, struct.pack("<II", SLOT + (off & 0x1ffff), 0))
+        uc.mem_write(DATA + off, struct.pack("<Q", FIXTURE))
     uc.mem_write(DATA + 0x20000 + 0x1e0, struct.pack("<Q", DATA + 0x30000))
     for slot in range(0, 0x800, 8):
         uc.mem_write(objfifo + slot, struct.pack("<Q", SLOT + slot))
