@@ -153,6 +153,16 @@ asked to schedule the first timeslice - or at an entry field the scheduler rejec
   which gives fully resolved constants in the decompiler output.
 - Vtable calls remain unresolved in the decompiler output (`func_0x...`, 5 in `_nv028267rm`),
   which is where the object-graph REA has to continue.
+- The Unicorn oracle harness works locally: `tools/rmapi_binary_emulator.py` accepts our
+  extracted `nv-kernel.o_binary` (sha256 matches its pinned digest `5269a23f...`), and
+  `NV_KERNEL_O_BINARY=... NV_RS_OPEN_GPU_SRC=<open-gpu-kernel-modules 580.178.04 source>
+  python3 tools/check_ramin_oracle.py --check` reports `576 original C RAMIN vectors`.
+  The open 580 source tree comes from nixpkgs `nvidiaPackages.dc_580.open.src`
+  (GitHub `NVIDIA/open-gpu-kernel-modules` tag `580.178.04`).
+- Next: a FIFO-schedule harness in the same style - construct the runlist owner with the
+  original `_nv006688rm` under Unicorn, drive the add/schedule path, and trace the entry
+  writes and any TSG activation registers. This avoids needing the runtime object graph
+  statically.
 
 - `nvk.rel.o`: `ld -r` of `kernel/nvidia/nv-kernel.o_binary` from
   `/nix/store/dk06vdpbxlzr73cjf5rfax5049si6lcc-NVIDIA-Linux-x86_64-580.178.04.run`
