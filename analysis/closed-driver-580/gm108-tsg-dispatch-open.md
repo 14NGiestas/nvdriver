@@ -244,6 +244,12 @@ context commit is independently verified (`0xac = 0x30000`). A note hook on the 
 from the UVM-side page-table code (`uvm_node.rs`), not from RM map controls - the walk
 should move there, where the page-table pages also have kernel CPU mappings.
 
+Note that the UVM page-table writes are themselves already validated against the
+original (the UVM CRC oracle passes 76/76), so a raw PTE-encoding bug is unlikely; if the
+walk is pursued it is to check that the GPFIFO/context VAs are mapped at all, not their
+encoding. `NV_PFIFO_ENG_RUNLIST(0)` `LENGTH` reading 17 after two 9-entry submits is the
+other open observation worth checking (a possible resubmission with fewer entries).
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
