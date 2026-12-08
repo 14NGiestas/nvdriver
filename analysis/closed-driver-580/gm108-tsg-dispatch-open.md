@@ -197,6 +197,15 @@ GV100-era parser in `legacy_hal.rs` which tests bit 28); type 3 = engine descrip
 GM108 engine/runlist assignment from this is the next step; it decides whether the fixed
 Maxwell mapping in `engine_runlist` matches the hardware.
 
+## PTOP parser runs in emulation
+
+`_nv027760rm` executes under Unicorn with the live GM108 PTOP words seeded into the
+mock register file and stub-filled fixture objects (25 functions auto-selected, no
+faults). Its first HAL dispatch is stubbed, so no real engine table is produced yet - the
+stubbed call is the chip's table-builder HAL, whose Maxwell target is assigned in
+`_nv005912rm`. Wiring that real target (and the row table base from the fixture) is the
+next step to get the hardware's actual GM108 engine/runlist/PBDMA assignment.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
