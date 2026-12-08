@@ -258,6 +258,43 @@ impl<'a, I: Io> ExecCtx<'a, I> {
         }
     }
 
+    /// `INIT_GPIO_NE`: for every primary DCB GPIO entry whose function is not in the
+    /// exclusion list, drive the pin's default state and commit it. Register layout and
+    /// commit protocol follow the stock 580 GM107 trace: direction at bit 13 and output
+    /// data at bit 12 of `0xd610 + pin * 4`, committed through `0xd604`.
+    fn program_gpio_defaults(&mut self, list: usize, count: u8) -> Result<(), ExecError> {
+        let Some((table, version, header, entries, length)) = dcb_gpio_table(self.rom) else {
+            return Ok(());
+        };
+        for index in 0..entries {
+            let entry = table + header + index * length;
+            let Some((pin, function, defs, log0, log1)) = dcb_gpio_entry(self.rom, entry, version)
+            else {
+                continue;
+            };
+            if function == 0xff {
+                continue;
+            }
+            let excluded = (0..usize::from(count))
+                .any(|i| rd8(self.rom, list + i) == Some(function));
+            if excluded {
+                continue;
+            }
+            let log = u32::from(if defs != 0 { log1 } else { log0 });
+            let data = ((((log >> 1) & 1) ^ 1) << 13) | ((log & 1) << 12);
+            let reg = 0xd610 + u32::from(pin) * 4;
+            let current = self.rd32_reg(reg)?;
+            self.wr32_reg(reg, (current & !0x3000) | data)?;
+            self.wr32_reg(0xd604, 1)?;
+            for _ in 0..1000 {
+                if self.rd32_reg(0xd604)? == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Byte-lane write through the 32-bit register window: read-modify-write the
     /// aligned word so neighboring bytes are preserved.
     #[inline]
@@ -671,15 +708,12 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     off += 4;
                 }
                 0xa9 => {
-                    // INIT_GPIO_NE
+                    // INIT_GPIO_NE: program the primary DCB GPIO defaults, excluding the
+                    // listed functions.
                     let count = rd8(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
-                    if self.is_exec() {
-                        return Err(ExecError::UnsupportedOpcode {
-                            opcode: op,
-                            offset: op_off,
-                        });
-                    }
+                    let list = off + 2;
                     off += 2 + usize::from(count);
+                    self.program_gpio_defaults(list, count)?;
                 }
                 _ => {
                     return Err(ExecError::UnknownOpcode {
@@ -721,6 +755,69 @@ pub fn exec_post(rom: &[u8], io: &mut impl Io) -> Result<usize, ExecError> {
         ctx.exec_script(tables.extra_script, 1)?;
     }
     Ok(ctx.steps)
+}
+
+/// DCB GPIO table location as `(table, version, header, entries, entry length)`.
+fn dcb_gpio_table(rom: &[u8]) -> Option<(usize, u8, usize, usize, usize)> {
+    let dcb = usize::from(rd16(rom, 0x36)?);
+    if dcb == 0 || rd32(rom, dcb + 6)? != 0x4edc_bdcb {
+        return None;
+    }
+    if !(0x30..0x42).contains(&rd8(rom, dcb)?) {
+        return None;
+    }
+    let dcb_header = usize::from(rd8(rom, dcb + 1)?);
+    let gpio = if dcb_header >= 0x0c {
+        usize::from(rd16(rom, dcb + 0x0a)?)
+    } else if dcb >= 0x0f && rd8(rom, dcb - 1)? >= 0x13 {
+        usize::from(rd16(rom, dcb - 0x0f)?)
+    } else {
+        return None;
+    };
+    if gpio == 0 {
+        return None;
+    }
+    let version = rd8(rom, gpio)?;
+    let (header, entries, length) = if version < 0x30 {
+        (
+            3,
+            usize::from(rd8(rom, gpio + 2)?),
+            usize::from(rd8(rom, gpio + 1)?),
+        )
+    } else if version <= 0x41 {
+        (
+            usize::from(rd8(rom, gpio + 1)?),
+            usize::from(rd8(rom, gpio + 2)?),
+            usize::from(rd8(rom, gpio + 3)?),
+        )
+    } else {
+        return None;
+    };
+    Some((gpio, version, header, entries, length))
+}
+
+/// One DCB GPIO entry as `(pin, function, init state, log0, log1)`.
+fn dcb_gpio_entry(rom: &[u8], entry: usize, version: u8) -> Option<(u8, u8, u8, u8, u8)> {
+    if version < 0x40 {
+        let info = rd16(rom, entry)?;
+        Some((
+            (info & 0x1f) as u8,
+            ((info >> 5) & 0x3f) as u8,
+            0,
+            ((info >> 11) & 0x3) as u8,
+            ((info >> 13) & 0x3) as u8,
+        ))
+    } else {
+        let word = rd32(rom, entry)?;
+        let info1 = rd8(rom, entry + 4)?;
+        Some((
+            (word & 0x3f) as u8,
+            ((word >> 8) & 0xff) as u8,
+            ((word >> 7) & 1) as u8,
+            (info1 & 0x30) >> 4,
+            (info1 & 0xc0) >> 6,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -974,16 +1071,55 @@ mod tests {
             })
         );
 
-        rom[0x90] = 0xa9; // INIT_GPIO_NE
+        // INIT_GPIO_NE without a DCB table is a no-op, not a refusal.
+        rom[0x90] = 0xa9;
         rom[0x91] = 2;
         rom[0x94] = 0x71;
-        assert_eq!(
-            exec_post(&rom, &mut io),
-            Err(ExecError::UnsupportedOpcode {
-                opcode: 0xa9,
-                offset: 0x90,
-            })
-        );
+        io.nwrites = 0;
+        assert!(exec_post(&rom, &mut io).is_ok());
+        assert_eq!(io.nwrites, 0);
+    }
+
+    #[test]
+    fn gpio_ne_programs_dcb_defaults_and_commits() {
+        // DCB at 0x100 with a GPIO table at 0x200 holding one entry: pin 1, function
+        // 7, init state 0, log0 = 3 (drive output high).
+        let mut rom = [0u8; 768];
+        rom[0x20..0x26].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[0x28] = 12;
+        rom[0x29] = 6;
+        rom[0x2a] = 1;
+        let tok = 0x20 + 12;
+        rom[tok] = b'I';
+        rom[tok + 1] = 2;
+        rom[tok + 2..tok + 4].copy_from_slice(&0x12u16.to_le_bytes());
+        rom[tok + 4..tok + 6].copy_from_slice(&0x60u16.to_le_bytes());
+        rom[0x60..0x62].copy_from_slice(&0x80u16.to_le_bytes());
+        rom[0x80..0x82].copy_from_slice(&0x90u16.to_le_bytes());
+        rom[0x90] = 0xa9; // INIT_GPIO_NE, exclude function 0x80 (none)
+        rom[0x91] = 1;
+        rom[0x92] = 0x80;
+        rom[0x93] = 0x71;
+        rom[0x36..0x38].copy_from_slice(&0x100u16.to_le_bytes());
+        rom[0x100] = 0x40; // DCB version
+        rom[0x101] = 0x0c; // header
+        rom[0x106..0x10a].copy_from_slice(&0x4edcbdcb_u32.to_le_bytes());
+        rom[0x10a..0x10c].copy_from_slice(&0x200u16.to_le_bytes());
+        rom[0x200] = 0x41; // GPIO table version
+        rom[0x201] = 6;
+        rom[0x202] = 1;
+        rom[0x203] = 5;
+        rom[0x206..0x20a].copy_from_slice(&0x0000_0701_u32.to_le_bytes());
+        rom[0x20a] = 0xbf; // log0 = 3
+        let mut io = MockIo {
+            writes: [(0, 0); 8],
+            nwrites: 0,
+            strap: 0,
+        };
+        exec_post(&rom, &mut io).unwrap();
+        assert_eq!(io.nwrites, 2);
+        assert_eq!(io.writes[0], (0x0000_d614, 0x1000));
+        assert_eq!(io.writes[1], (0x0000_d604, 1));
     }
 
     #[test]
