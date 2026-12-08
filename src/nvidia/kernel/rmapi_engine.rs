@@ -5979,6 +5979,7 @@ impl Engine for LiveEngine {
             flag_3f9: false,
             engine_mode_84c: Some(2),
             subdevice: 0,
+            maxwell_ramfc: self.arch_mode.is_maxwell(),
         }
     }
 
@@ -8350,6 +8351,7 @@ impl Engine for LiveEnginePool {
                 flag_3f9: false,
                 engine_mode_84c: Some(2),
                 subdevice: 0,
+                maxwell_ramfc: false,
             },
         }
     }

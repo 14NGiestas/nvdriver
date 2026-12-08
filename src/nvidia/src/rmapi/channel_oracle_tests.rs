@@ -308,6 +308,7 @@ impl Engine for OracleEngine {
             flag_3f9: false,
             engine_mode_84c: Some(2),
             subdevice: 0,
+            maxwell_ramfc: false,
         }
     }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {

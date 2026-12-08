@@ -82,6 +82,7 @@ impl Default for RecordingEngine {
                 flag_3f9: false,
                 engine_mode_84c: None,
                 subdevice: 0,
+                maxwell_ramfc: false,
             },
             time: 0x1122_3344_5566_7788,
             log: Vec::new(),
@@ -1258,6 +1259,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
             flag_3f9: true,
             engine_mode_84c: Some(2),
             subdevice: 0,
+            maxwell_ramfc: false,
         },
         ..Default::default()
     };
@@ -4016,6 +4018,44 @@ impl RamfcServices for NoServices {
 }
 
 /// Applying the RAMFC write list to zeroed memory gives the image of the verified
+/// Maxwell writes FEATURE_ENABLE and skips the Volta-only slots.
+#[test]
+fn maxwell_ramfc_writes_feature_enable() {
+    let parameters = RamfcParameters {
+        gpfifo_va: 0x2_0040_3000,
+        gpfifo_entries: 0x400,
+        channel_id: 0x2f,
+        veid: 0,
+        device_mask: 0,
+        default_device: 0,
+        acquire_timeout_ms: 0,
+        acquire_timeout_enabled: false,
+        privileged: false,
+        flag_3f9: false,
+        engine_mode_84c: Some(2),
+        method_buffer: None,
+    };
+    let mut expected = [0u8; image::RAMFC_IMAGE_BYTES];
+    fifo::initialize_ramfc(&mut expected, parameters, &mut NoServices).unwrap();
+    let mut slots = Vec::new();
+    let mut words = Vec::new();
+    let result = image::ramfc_words_maxwell(&expected, &parameters, &mut |op| {
+        if let image::Op::Write(entries) = op {
+            for (offset, value) in entries {
+                slots.push(*offset);
+                words.push((*offset, *value));
+            }
+        }
+        status::OK
+    });
+    assert_eq!(result, status::OK);
+    assert_eq!(
+        slots,
+        vec![0x48, 0x4c, 0x00, 0x14, 0x10, 0x9c, 0x84, 0x94, 0x30, 0xf8, 0xe8, 0xe4]
+    );
+    assert!(words.contains(&(0x9c, 0x100)));
+}
+
 /// encoder, for every combination of the optional inputs.
 #[test]
 fn ramfc_write_list_reproduces_the_encoder() {

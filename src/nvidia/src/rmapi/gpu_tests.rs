@@ -4232,6 +4232,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
                 flag_3f9: false,
                 engine_mode_84c: None,
                 subdevice: 0,
+                maxwell_ramfc: false,
             }
         }
         fn timestamp(&mut self, _: u32) -> [u32; 2] {

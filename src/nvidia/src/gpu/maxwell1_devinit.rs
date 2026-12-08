@@ -61,7 +61,9 @@ pub fn find_bit_entry(rom: &[u8], id: u8) -> Option<BitEntry> {
         return None;
     }
     for i in 0..tok_cnt {
-        let off = bit_pos.checked_add(hdr_sz)?.checked_add(i.checked_mul(tok_sz)?)?;
+        let off = bit_pos
+            .checked_add(hdr_sz)?
+            .checked_add(i.checked_mul(tok_sz)?)?;
         let eid = rd8(rom, off)?;
         if eid == id {
             return Some(BitEntry {
@@ -215,7 +217,11 @@ impl<'a, I: Io> ExecCtx<'a, I> {
     fn nvreg(&self, mut reg: u32) -> Option<u32> {
         reg &= !0x0000_0003;
         reg &= 0x00ff_fffc;
-        if reg == 0 { None } else { Some(reg) }
+        if reg == 0 {
+            None
+        } else {
+            Some(reg)
+        }
     }
 
     #[inline]
@@ -377,7 +383,8 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                 }
                 0x58 => {
                     // INIT_ZM_REG_SEQUENCE
-                    let mut base = rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
+                    let mut base =
+                        rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     let count = rd8(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     off += 6;
                     for _ in 0..count {
@@ -494,7 +501,8 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                 0x7a => {
                     // INIT_ZM_REG
                     let addr = rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
-                    let mut data = rd32(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
+                    let mut data =
+                        rd32(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     off += 9;
                     if addr == 0x0002_00 {
                         data |= 0x0000_0001;
@@ -507,7 +515,8 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                 }
                 0x8f => {
                     // INIT_RAM_RESTRICT_ZM_REG_GROUP
-                    let mut addr = rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
+                    let mut addr =
+                        rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     let incr = rd8(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     let num = rd8(self.rom, off + 6).ok_or(ExecError::Truncated(off as u16))?;
                     off += 7;
@@ -515,7 +524,8 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let index = self.ram_restrict();
                     for _ in 0..num {
                         for j in 0..count {
-                            let data = rd32(self.rom, off).ok_or(ExecError::Truncated(off as u16))?;
+                            let data =
+                                rd32(self.rom, off).ok_or(ExecError::Truncated(off as u16))?;
                             off += 4;
                             if j == index {
                                 self.wr32_reg(addr, data);
@@ -633,7 +643,11 @@ mod tests {
 
     impl Io for MockIo {
         fn read32(&mut self, reg: u32) -> u32 {
-            if reg == 0x10_1000 { self.strap } else { 0 }
+            if reg == 0x10_1000 {
+                self.strap
+            } else {
+                0
+            }
         }
         fn write32(&mut self, reg: u32, val: u32) {
             if self.nwrites < self.writes.len() {
@@ -742,7 +756,7 @@ mod tests {
         rom[tok + 4..tok + 6].copy_from_slice(&0x60u16.to_le_bytes());
         rom[0x60] = 8; // ramcfg_count
         rom[0x63..0x65].copy_from_slice(&0x80u16.to_le_bytes()); // M0203 ptr
-        // M0203 header v0x10, hdr=5, len=2, cnt=2, type=0
+                                                                 // M0203 header v0x10, hdr=5, len=2, cnt=2, type=0
         rom[0x80] = 0x10;
         rom[0x81] = 5;
         rom[0x82] = 2;

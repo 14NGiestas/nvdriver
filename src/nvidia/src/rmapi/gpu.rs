@@ -5110,7 +5110,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             })
     }
     /// The page directory registered for an externally owned address space.
-    pub fn space_directory(&self, client: u32, handle: u32) -> Option<crate::rmapi::channel::PageDir> {
+    pub fn space_directory(
+        &self,
+        client: u32,
+        handle: u32,
+    ) -> Option<crate::rmapi::channel::PageDir> {
         self.spaces
             .iter()
             .flatten()

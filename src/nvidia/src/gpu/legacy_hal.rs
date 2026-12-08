@@ -2465,7 +2465,10 @@ mod tests {
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gm107), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp100), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
-        assert_eq!(fifo::encode_runlist_channel_v1(0x42, 0x1234_5000), [0x42, 0x12345]);
+        assert_eq!(
+            fifo::encode_runlist_channel_v1(0x42, 0x1234_5000),
+            [0x42, 0x12345]
+        );
         assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x1020_e007, 0]);
         assert_eq!(
             fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80),

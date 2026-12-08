@@ -206,6 +206,33 @@ pub fn ramfc_words(
     ]))
 }
 
+/// Maxwell (`GM107`-`GM206`) RAMFC write sequence, matching `_nv028300rm` on GM107:
+/// `0x48/0x4c/0x00/0x14`, `0x10`, `0x9c = 0x100` (FEATURE_ENABLE), `0x84`, `0x94`, `0x30`,
+/// `0xf8`, `0xe8`, `0xe4`. The `0xfc`/`0xf4`/`0xac` slots are no-op stubs on GM107
+/// (`_nv028018rm`, `_nv027966rm`, `_nv028289rm`) and the Volta-only VEID (`0x218`) and
+/// method-buffer (`0x220/0x224`) words do not exist there.
+pub fn ramfc_words_maxwell(
+    memory: &[u8; RAMFC_IMAGE_BYTES],
+    _parameters: &RamfcParameters,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
+    let word = |offset: u32| (offset, get(memory, offset));
+    sink(Op::Write(&[
+        word(0x48),
+        word(0x4c),
+        word(0x00),
+        word(0x14),
+        word(0x10),
+        (0x9c, 0x100),
+        word(0x84),
+        word(0x94),
+        word(0x30),
+        word(0xf8),
+        word(0xe8),
+        word(0xe4),
+    ]))
+}
+
 /// TSG header of a runlist: type, timeslice, number of channel entries, group id.
 pub fn runlist_header(timeout: u8, scale: u8, length: u32, group: u32) -> [u32; 4] {
     [

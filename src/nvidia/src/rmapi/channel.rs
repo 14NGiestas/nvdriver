@@ -202,6 +202,8 @@ pub struct RamfcPolicy {
     pub engine_mode_84c: Option<u32>,
     /// GPU+0xcb0: subdevice instance, selects the RAMFC SUBDEVICE mask bit.
     pub subdevice: u8,
+    /// Maxwell 1/2 RAMFC layout: `0x9c = 0x100` (FEATURE_ENABLE) and no Volta-only words.
+    pub maxwell_ramfc: bool,
 }
 
 /// What the graphics side is asked for when a 0xc3c0 object is allocated.
@@ -693,6 +695,7 @@ impl Engine for NoEngine {
             flag_3f9: false,
             engine_mode_84c: None,
             subdevice: 0,
+            maxwell_ramfc: false,
         }
     }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
@@ -1268,7 +1271,11 @@ impl<A: RmAlloc> Table<A> {
     }
     /// Handle, USERD address, GPFIFO base, instance address, installed page directory,
     /// owner and address-space handle of a live channel by ChID, for FIFO diagnostics.
-    pub fn channel_userd_by_id(&self, gpu: u32, id: u32) -> Option<(u32, u64, u64, u64, (u64, bool), u32, u32)> {
+    pub fn channel_userd_by_id(
+        &self,
+        gpu: u32,
+        id: u32,
+    ) -> Option<(u32, u64, u64, u64, (u64, bool), u32, u32)> {
         self.channels
             .iter()
             .flatten()
@@ -1279,9 +1286,9 @@ impl<A: RmAlloc> Table<A> {
                     channel.userd,
                     channel.gpfifo,
                     channel.instance.address,
-                    channel
-                        .installed_directory
-                        .map_or((0, false), |directory| (directory.address, directory.sysmem)),
+                    channel.installed_directory.map_or((0, false), |directory| {
+                        (directory.address, directory.sysmem)
+                    }),
                     channel.space,
                     channel.client,
                 )
@@ -2286,7 +2293,9 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+            result = ramfc(&parameters, policy.maxwell_ramfc, &mut |op| {
+                apply(engine, gpu, instance, op)
+            });
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -5107,12 +5116,20 @@ struct Physical<'a> {
 /// The RAMFC of a new channel as the write sequence of `_nv028300rm`; the values are
 /// those of `fifo::initialize_ramfc`.
 #[inline(never)]
-fn ramfc(parameters: &RamfcParameters, sink: &mut dyn FnMut(Op) -> NvStatus) -> NvStatus {
+fn ramfc(
+    parameters: &RamfcParameters,
+    maxwell: bool,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
     let mut memory = [0u8; image::RAMFC_IMAGE_BYTES];
     if fifo::initialize_ramfc(&mut memory, *parameters, &mut ImageOnly).is_err() {
         return status::INVALID_ARGUMENT;
     }
-    image::ramfc_words(&memory, parameters, sink)
+    if maxwell {
+        image::ramfc_words_maxwell(&memory, parameters, sink)
+    } else {
+        image::ramfc_words(&memory, parameters, sink)
+    }
 }
 
 impl<A: RmAlloc> RunlistOwner for Table<A> {
@@ -5156,6 +5173,7 @@ mod unit_tests {
                 flag_3f9: false,
                 engine_mode_84c: None,
                 subdevice: 0,
+                maxwell_ramfc: false,
             }
         }
         fn timestamp(&mut self, _: u32) -> [u32; 2] {
@@ -5465,6 +5483,7 @@ mod unit_tests {
                 flag_3f9: false,
                 engine_mode_84c: None,
                 subdevice: 0,
+                maxwell_ramfc: false,
             }
         }
         fn timestamp(&mut self, _: u32) -> [u32; 2] {
