@@ -111,7 +111,17 @@ fn root(node: &mut Node, who: &Caller) -> u32 {
 }
 
 fn alloc(node: &mut Node, who: &Caller, parent: u32, class: u32, params: &[u8]) -> (u32, u32) {
-    let client: u32 = 0xc1d0_0000;
+    alloc_for_client(node, who, 0xc1d0_0000, parent, class, params)
+}
+
+fn alloc_for_client(
+    node: &mut Node,
+    who: &Caller,
+    client: u32,
+    parent: u32,
+    class: u32,
+    params: &[u8],
+) -> (u32, u32) {
     let mut request = [0u8; 0x30];
     request[0..4].copy_from_slice(&client.to_le_bytes());
     request[4..8].copy_from_slice(&parent.to_le_bytes());
@@ -132,6 +142,72 @@ fn device_block(client: u32) -> [u8; 56] {
     block[4..8].copy_from_slice(&client.to_le_bytes());
     block[48] = 2;
     block
+}
+
+#[test]
+fn device_default_va_caps_with_pte_retry() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let caps = |node: &mut Node, owner: u32, share: u32, flags: u32, va_size: u64| {
+        let mut device_params = [0; 56];
+        device_params[4..8].copy_from_slice(&share.to_le_bytes());
+        device_params[16..20].copy_from_slice(&flags.to_le_bytes());
+        device_params[24..32].copy_from_slice(&va_size.to_le_bytes());
+        let (status, device) =
+            alloc_for_client(node, &who, owner, owner, CLASS_DEVICE, &device_params);
+        assert_eq!(status, 0);
+        let mut request = [0u8; 32];
+        request[0..4].copy_from_slice(&owner.to_le_bytes());
+        request[4..8].copy_from_slice(&device.to_le_bytes());
+        request[8..12].copy_from_slice(&super::vaspace::CMD_VA_CAPS.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(super::vaspace::VA_CAPS_BYTES as u32).to_le_bytes());
+        let mut caps = std::vec![0; super::vaspace::VA_CAPS_BYTES];
+        let (rc, reply) = escape_call(node, &call, &request, &mut caps);
+        assert_eq!(rc, 0);
+        (word(&reply, 28), caps)
+    };
+    let (rc, ordinary) = caps(&mut node, client, client, 0, 0);
+    assert_eq!(rc, 0);
+    assert_eq!(word(&ordinary, 0), 49);
+    // Both 192-byte replies are identical in the stock GV100 instruction oracle.
+    let expected = (0, ordinary);
+    assert_eq!(caps(&mut node, client, client, 0x4, 0), expected);
+    let second = root(&mut node, &who);
+    assert_eq!(caps(&mut node, second, client, 0x4, 0), expected);
+    assert_eq!(
+        caps(&mut node, second, client, 0x404, 0).0,
+        status::NOT_SUPPORTED.0
+    );
+    // A null share refers to the GPU global space; an own-space reply is unavailable here.
+    assert_eq!(
+        caps(&mut node, client, 0, 0x4, 0).0,
+        status::NOT_SUPPORTED.0
+    );
+    // A requested 128 KiB page size or a configured VA size needs its own geometry.
+    assert_eq!(
+        caps(&mut node, client, client, 0x404, 0).0,
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        caps(&mut node, client, client, 0x0c, 1 << 32).0,
+        status::NOT_SUPPORTED.0
+    );
+    let mut invalid_size = [0; 56];
+    invalid_size[4..8].copy_from_slice(&client.to_le_bytes());
+    invalid_size[16] = 0x0c;
+    assert_eq!(
+        alloc(&mut node, &who, client, CLASS_DEVICE, &invalid_size).0,
+        status::INVALID_ARGUMENT.0
+    );
 }
 
 #[test]
@@ -5197,6 +5273,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -5219,6 +5296,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -5256,6 +5334,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -9613,6 +9692,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -9646,6 +9726,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,

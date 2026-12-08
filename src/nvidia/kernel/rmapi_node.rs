@@ -1260,6 +1260,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
             watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb,

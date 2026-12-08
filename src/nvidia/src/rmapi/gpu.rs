@@ -2406,6 +2406,7 @@ pub const BYTE_TABLE_ENTRIES: usize = 0x29;
 pub const MAX_SUBDEVICES: u32 = 8;
 pub const MAX_DEVICE_INSTANCE: u32 = 0x1f;
 
+const DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS: u32 = 0x4;
 const DEVICE_FLAG_VASPACE_SIZE: u32 = 0x8;
 const DEVICE_FLAG_RESTRICT_RANGE: u32 = 0x800;
 const DEVICE_FLAG_2000: u32 = 0x2000;
@@ -4730,6 +4731,9 @@ pub struct Entry {
     pub va_mode: u32,
     /// A device made without VA flags and sizes: its default address space is the plain one.
     pub va_plain: bool,
+    /// The selected default VA space has the geometry of `VaSpace::DEVICE_DEFAULT`.
+    /// Retrying page-table allocations in system memory changes placement only.
+    pub default_va_geometry: bool,
     /// `0x2` (`NV01_CONTEXT_DMA`) byte offset and limit within the backing memory object.
     pub dma_offset: u64,
     pub dma_limit: u64,
@@ -6053,6 +6057,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -6387,16 +6392,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         share_client: u32,
         gpu_id: u32,
     ) -> Option<(u64, Option<PageDir>)> {
-        self.entries
-            .iter()
-            .flatten()
-            .find(|e| {
-                e.client == share_client
-                    && e.kind == Kind::Device
-                    && e.gpu_id == gpu_id
-                    && e.default_space_id != 0
-            })
+        self.shared_device_with_default_space(share_client, gpu_id)
             .map(|e| (e.default_space_id, e.default_pdb))
+    }
+
+    fn shared_device_with_default_space(&self, share_client: u32, gpu_id: u32) -> Option<&Entry> {
+        self.entries.iter().flatten().find(|e| {
+            e.client == share_client
+                && e.kind == Kind::Device
+                && e.gpu_id == gpu_id
+                && e.default_space_id != 0
+        })
     }
     /// Visits every live (non-pending) `DmaMapRecord` owned by `client` referencing `handle`
     /// as the virtual DMA object, memory handle, or resolved backing memory handle.
@@ -7263,13 +7269,26 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.gpus.accessible(gpu_id, scope.caller) {
             return status::INSUFFICIENT_PERMISSIONS;
         }
-        let (default_space_id, default_pdb) = if share != 0 && share != object.client {
-            self.classes
-                .shared_device_default_space(share, gpu_id)
-                .unwrap_or_else(|| (self.classes.alloc_space_id(), None))
-        } else {
-            (self.classes.alloc_space_id(), None)
-        };
+        let no_bounds = va_size == 0 && va_start == 0 && va_limit == 0;
+        let va_plain = flags == 0 && no_bounds;
+        let default_geometry = no_bounds && flags & !DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS == 0;
+        let (default_space_id, default_pdb, default_va_geometry) =
+            if share != 0 && share != object.client {
+                self.classes
+                    .shared_device_with_default_space(share, gpu_id)
+                    .map(|owner| {
+                        (
+                            owner.default_space_id,
+                            owner.default_pdb,
+                            default_geometry && owner.default_va_geometry,
+                        )
+                    })
+                    .unwrap_or_else(|| (self.classes.alloc_space_id(), None, va_plain))
+            } else {
+                // hClientShare == 0 names the GPU's global space, not this device's own space.
+                let known_geometry = va_plain || (share == object.client && default_geometry);
+                (self.classes.alloc_space_id(), None, known_geometry)
+            };
         self.classes.insert(Entry {
             client: object.client,
             handle: object.handle,
@@ -7280,7 +7299,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             cache_instance: self.gpus.instance_of(gpu_id).map(|instance| instance as u8),
             watchdog: Requests::default(),
             va_mode: get(params, 48),
-            va_plain: flags == 0 && va_size == 0 && va_start == 0 && va_limit == 0,
+            va_plain,
+            default_va_geometry,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb,
@@ -7321,6 +7341,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -7494,7 +7515,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             if device.va_mode == 2 {
                 return status::INVALID_STATE;
             }
-            if !device.va_plain {
+            if !device.default_va_geometry {
                 return status::NOT_SUPPORTED;
             }
             VaSpace::DEVICE_DEFAULT
@@ -8929,6 +8950,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -9078,6 +9100,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
