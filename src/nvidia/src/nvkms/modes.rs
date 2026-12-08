@@ -36,6 +36,8 @@ pub struct NvkmsModeTiming {
     pub flags: u32,
     pub width_mm: u32,
     pub height_mm: u32,
+    /// Per-timing EDID image dimensions for NvModeTimings, in millimeters.
+    pub image_size_mm: [u16; 2],
     pub refresh_mhz: u32,
     pub preferred: u8,
     pub source: u8,
@@ -61,6 +63,7 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         flags: MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
         width_mm: 530,
         height_mm: 300,
+        image_size_mm: [0; 2],
         refresh_mhz: 60_000,
         preferred: 0,
         source: MODE_SOURCE_VESA,
@@ -79,6 +82,7 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         flags: MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
         width_mm: 530,
         height_mm: 300,
+        image_size_mm: [0; 2],
         refresh_mhz: 60_000,
         preferred: 0,
         source: MODE_SOURCE_VESA,
@@ -97,6 +101,7 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         flags: MODE_FLAG_NHSYNC | MODE_FLAG_NVSYNC,
         width_mm: 530,
         height_mm: 300,
+        image_size_mm: [0; 2],
         refresh_mhz: 60_004,
         preferred: 0,
         source: MODE_SOURCE_VESA,
@@ -115,6 +120,7 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         flags: MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
         width_mm: 530,
         height_mm: 300,
+        image_size_mm: [0; 2],
         refresh_mhz: 60_317,
         preferred: 0,
         source: MODE_SOURCE_VESA,
@@ -133,6 +139,7 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         flags: MODE_FLAG_NHSYNC | MODE_FLAG_NVSYNC,
         width_mm: 530,
         height_mm: 300,
+        image_size_mm: [0; 2],
         refresh_mhz: 59_940,
         preferred: 0,
         source: MODE_SOURCE_VESA,
@@ -164,6 +171,7 @@ const fn dmt(
         flags,
         width_mm: 0,
         height_mm: 0,
+        image_size_mm: [0; 2],
         refresh_mhz: compute_refresh_mhz(pixel_clock_khz * fields, htotal, vtotal),
         preferred: 0,
         source: MODE_SOURCE_EDID,
@@ -328,6 +336,15 @@ pub fn parse_dtd(
         flags,
         width_mm: if w_mm != 0 { w_mm } else { fallback_w_mm },
         height_mm: if h_mm != 0 { h_mm } else { fallback_h_mm },
+        // 580.178.04 _nv003335kms packs both 12-bit DTD dimensions. Its
+        // converter _nv000614kms suppresses these exact pairs. A raw width
+        // of 1..=4 with a zero height passes through as (width, 0).
+        image_size_mm: match (w_mm, h_mm) {
+            (1, 1) | (5, 4) | (4, 3) | (15, 9) | (16, 9) | (16, 10) | (64, 27) | (256, 135) => {
+                [0, 0]
+            }
+            (w, h) => [w as u16, h as u16],
+        },
         // The odd full-frame total includes both half-lines. Count both fields
         // in the numerator so integer division cannot discard a half-line.
         refresh_mhz: compute_refresh_mhz(pixel_clock_khz * v_scale, htotal, vtotal),
@@ -447,6 +464,7 @@ fn synthesize_standard_timing(
         flags,
         width_mm: w_mm,
         height_mm: h_mm,
+        image_size_mm: [0; 2],
         refresh_mhz: compute_refresh_mhz(pclk_khz, htotal, vtotal),
         preferred: 0,
         source: MODE_SOURCE_EDID,
@@ -641,6 +659,7 @@ fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
         flags,
         width_mm: w_mm,
         height_mm: h_mm,
+        image_size_mm: [0; 2],
         refresh_mhz,
         preferred: 0,
         source: MODE_SOURCE_EDID,
@@ -773,6 +792,7 @@ fn displayid_detailed_timing(
         flags: hpol | vpol,
         width_mm: w_mm,
         height_mm: h_mm,
+        image_size_mm: [0; 2],
         refresh_mhz: compute_refresh_mhz(clock, htotal, vtotal),
         // Type VII revision 2 reuses bit 7 for YCbCr 4:2:0 support.
         preferred: u8::from(revision < 2 && d[3] & 0x80 != 0),
@@ -1109,6 +1129,7 @@ mod tests {
                 "{bit:04x}"
             );
             assert_eq!(mode.htotal, htotal);
+            assert_eq!(mode.image_size_mm, [0, 0], "{bit:04x}");
             let validate = |m: &NvkmsModeTiming| {
                 validate_mode_timing(
                     m,
@@ -1249,6 +1270,43 @@ mod tests {
             .find(|d| d[..4] == [0, 0, 0, 0xfd])
             .expect("display range limits descriptor");
         assert_eq!(range[10], 0x01, "fixed-mode display timing support");
+    }
+
+    #[test]
+    fn dtd_image_dimensions_are_independent_of_monitor_size() {
+        let edid = virtual_edid();
+        let mut dtd = [0; 18];
+        dtd.copy_from_slice(&edid[54..72]);
+        for (width, height, image) in [
+            (0u16, 0u16, [0, 0]),
+            (587, 330, [587, 330]),
+            (0, 300, [0, 300]),
+            (470, 0, [470, 0]),
+            (1, 0, [1, 0]),
+            (2, 0, [2, 0]),
+            (3, 0, [3, 0]),
+            (4, 0, [4, 0]),
+            (1, 1, [0, 0]),
+            (5, 4, [0, 0]),
+            (4, 3, [0, 0]),
+            (15, 9, [0, 0]),
+            (16, 9, [0, 0]),
+            (16, 10, [0, 0]),
+            (64, 27, [0, 0]),
+            (256, 135, [0, 0]),
+            (32, 9, [32, 9]),
+        ] {
+            dtd[12] = width as u8;
+            dtd[13] = height as u8;
+            dtd[14] = (((width >> 8) << 4) | (height >> 8)) as u8;
+            let mode = parse_dtd(&dtd, 530, 300, false).unwrap();
+            assert_eq!(mode.image_size_mm, image, "{width} by {height}");
+        }
+
+        let mut mode = NvkmsModeTiming::default();
+        assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 0);
+        assert_eq!(mode.image_size_mm, [0, 0]);
+        assert_eq!((mode.width_mm, mode.height_mm), (530, 300));
     }
 
     #[test]
