@@ -123,6 +123,7 @@ def attempt(parsed, unicorn, x86, roots):
     uc.mem_map(SLOT, 0x20000)
 
     regs, writes, heap, calls, recorded = {}, [], [HEAP], {}, []
+    regs[0x2004] = 0x2  # PBDMA count (GM108 has two)
     hooks = {addr: name for name, addr in external.items()}
     hooks[STUB + 0x8] = "alloc_hook"
     uc.mem_write(DATA + 0x39e50, struct.pack("<Q", STUB + 0x8))
@@ -230,6 +231,17 @@ def attempt(parsed, unicorn, x86, roots):
     uc.reg_write(x86.UC_X86_REG_RBX, DATA + 0x7000)
     try:
         uc.emu_start(TEXT + parsed["defined"]["_nv028025rm"]["st_value"], STOP, count=5_000_000)
+    except Exception as error:
+        return False, uc.reg_read(x86.UC_X86_REG_RIP) - TEXT, names, error
+
+    # FIFO PostLoad (`kfifoStatePostLoad_GM107`) in the same image.
+    uc.reg_write(x86.UC_X86_REG_RSP, STACK + 0xFFF8)
+    uc.mem_write(STACK + 0xFFF8, struct.pack("<Q", STOP))
+    uc.reg_write(x86.UC_X86_REG_RDI, gpu)
+    uc.reg_write(x86.UC_X86_REG_RSI, objfifo)
+    uc.reg_write(x86.UC_X86_REG_RDX, 0)
+    try:
+        uc.emu_start(TEXT + parsed["defined"]["_nv040427rm"]["st_value"], STOP, count=5_000_000)
     except Exception as error:
         return False, uc.reg_read(x86.UC_X86_REG_RIP) - TEXT, names, error
 
