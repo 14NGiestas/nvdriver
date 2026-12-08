@@ -79,6 +79,7 @@ def compare(manifest):
         raise ValueError("at least five paired captures required")
     metadata = None
     versions = None
+    features_by_driver = {}
     ids = set()
     artifacts = set()
     orders = []
@@ -126,6 +127,10 @@ def compare(manifest):
             features = capture.get("features")
             if not isinstance(features, list) or not features or not all(nonempty(x) for x in features) or len(set(features)) != len(features):
                 raise ValueError("explicit unique tested features required")
+            driver = capture["driver"]
+            exercised = set(features)
+            if features_by_driver.setdefault(driver, exercised) != exercised:
+                blockers.append(f"{ident}: tested features changed across {driver} runs")
         if not set(stock["features"]) <= set(cand["features"]):
             blockers.append(f"{ident}: candidate missing tested stock capabilities")
         # Failures may have no metrics. Keep those pairs and prohibit qualification.

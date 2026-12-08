@@ -85,6 +85,25 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(len(out["pairs"]), 5)
         self.assertEqual(len(out["metrics"]["fps"]["pair_ratios"]), 4)
 
+    def test_feature_coverage_is_repeatable_for_each_driver(self):
+        for roles in (("stock", "candidate"), ("candidate",)):
+            with self.subTest(roles=roles):
+                f = fixture()
+                for role in roles:
+                    f["pairs"][2][role]["features"].append("different workload feature")
+                out = p.compare(f)
+                self.assertFalse(out["passes_declared_checks"])
+                self.assertEqual(len(out["pairs"]), 5)
+                self.assertTrue(any("features changed" in reason for reason in out["blockers"]))
+
+    def test_consistent_candidate_superset_and_feature_order_are_allowed(self):
+        f = fixture()
+        for pair in f["pairs"]:
+            pair["candidate"]["features"].append("mesh shaders")
+        f["pairs"][1]["stock"]["features"].reverse()
+        f["pairs"][2]["candidate"]["features"].reverse()
+        self.assertTrue(p.compare(f)["passes_declared_checks"])
+
     def test_no_physical_claim_for_mock_or_quality_failure(self):
         f = fixture()
         f["pairs"][0]["candidate"].update(evidence="simulation", visual_quality_verified=False)

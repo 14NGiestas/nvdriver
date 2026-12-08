@@ -6,6 +6,8 @@ To verify the raw files as part of the comparison, set `artifact_path` on each c
 
 ## Capture contract (schema 1)
 
+Repeat the same set of exercised features in every capture for a given driver. The candidate may exercise additional features consistently. Feature list order has no effect on the comparison.
+
 - `schema`: 1. `required_metrics`: nonempty list of keys from `METRICS` in the tool. `regression_tolerance_pct`: optional, defaults to zero, maximum 5; disclose and justify any tolerance before measurement.
 - `pairs`: at least five pairs, unique `id`, alternating `order` (`stock-first`/`candidate-first`), with `stock` and `candidate` objects. These must be independently captured, not repeated copies of one run.
 - Each capture: `driver` (`nvidia-proprietary` or `nvdriver`), `driver_version` (exact version/revision), `evidence` (`physical` for physical tests), `completed`, `correctness_verified`, `visual_quality_verified` (explicit booleans; for nongraphics, attest the applicable output quality), `errors` (integer), `features` (nonempty list of actually exercised capabilities), `artifact_sha256` (unique lowercase digest of raw capture evidence), and `environment`.
