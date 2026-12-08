@@ -42,6 +42,21 @@ class TestArchGate(unittest.TestCase):
         res = self.mod.from_inventory({"000a00": 123})
         self.assertFalse(res["passed"])
 
+    def test_cli_can_require_one_implementation_within_a_family(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "inventory.json"
+            # The A4500 field report records this GA102 word.
+            report.write_text(json.dumps({"inventory": {"000a00": "172a1000"}}))
+            for expected, rc in (("0x2", 0), ("0x4", 1), ("0", 1)):
+                with self.subTest(expected=expected):
+                    command = [sys.executable, REPO / "tools/arch_gate.py", report,
+                               "--expect-arch", "0x17", "--expect-impl", expected]
+                    result = subprocess.run(command, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, rc, result.stderr)
+                    verdict = json.loads(result.stdout)
+                    self.assertEqual(verdict["passed"], rc == 0)
+                    self.assertEqual(verdict["implementation"], 2)
+
     def test_cli_handles_missing_and_corrupt_report(self):
         proc = subprocess.run(
             [sys.executable, str(REPO / "tools/arch_gate.py"), "/nonexistent/report.json"],
