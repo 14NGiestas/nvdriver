@@ -38,8 +38,13 @@ pub struct NvkmsModeTiming {
     pub height_mm: u32,
     pub refresh_mhz: u32,
     pub preferred: u8,
-    pub pad: [u8; 3],
+    pub source: u8,
+    pub pad: [u8; 2],
 }
+
+// NvKmsValidateModeIndexReply::NvKmsModeSource in the public 580 NVKMS ABI.
+const MODE_SOURCE_EDID: u8 = 1;
+const MODE_SOURCE_VESA: u8 = 2;
 
 /// Fallback VESA modes exposed when an EDID has no parseable timings.
 const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
@@ -57,8 +62,9 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         width_mm: 530,
         height_mm: 300,
         refresh_mhz: 60_000,
-        preferred: 1,
-        pad: [0; 3],
+        preferred: 0,
+        source: MODE_SOURCE_VESA,
+        pad: [0; 2],
     },
     NvkmsModeTiming {
         pixel_clock_khz: 74_250,
@@ -75,7 +81,8 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         height_mm: 300,
         refresh_mhz: 60_000,
         preferred: 0,
-        pad: [0; 3],
+        source: MODE_SOURCE_VESA,
+        pad: [0; 2],
     },
     NvkmsModeTiming {
         pixel_clock_khz: 65_000,
@@ -92,7 +99,8 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         height_mm: 300,
         refresh_mhz: 60_004,
         preferred: 0,
-        pad: [0; 3],
+        source: MODE_SOURCE_VESA,
+        pad: [0; 2],
     },
     NvkmsModeTiming {
         pixel_clock_khz: 40_000,
@@ -109,7 +117,8 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         height_mm: 300,
         refresh_mhz: 60_317,
         preferred: 0,
-        pad: [0; 3],
+        source: MODE_SOURCE_VESA,
+        pad: [0; 2],
     },
     NvkmsModeTiming {
         pixel_clock_khz: 25_175,
@@ -126,7 +135,8 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         height_mm: 300,
         refresh_mhz: 59_940,
         preferred: 0,
-        pad: [0; 3],
+        source: MODE_SOURCE_VESA,
+        pad: [0; 2],
     },
 ];
 
@@ -265,7 +275,8 @@ pub fn parse_dtd(
             if interlaced { vtotal / 2 } else { vtotal },
         ),
         preferred: if preferred { 1 } else { 0 },
-        pad: [0; 3],
+        source: MODE_SOURCE_EDID,
+        pad: [0; 2],
     };
     if validate_mode_timing(
         &timing,
@@ -381,7 +392,8 @@ fn synthesize_standard_timing(
         height_mm: h_mm,
         refresh_mhz: compute_refresh_mhz(pclk_khz, htotal, vtotal),
         preferred: 0,
-        pad: [0; 3],
+        source: MODE_SOURCE_EDID,
+        pad: [0; 2],
     };
     if validate_mode_timing(
         &timing,
@@ -614,7 +626,8 @@ fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
         height_mm: h_mm,
         refresh_mhz,
         preferred: 0,
-        pad: [0; 3],
+        source: MODE_SOURCE_EDID,
+        pad: [0; 2],
     })
 }
 
@@ -692,6 +705,8 @@ impl ModeSelector {
         self.count += 1;
         if selected {
             *out = mode;
+            // Established EDID timings may reuse a built-in VESA timing template.
+            out.source = MODE_SOURCE_EDID;
         }
         selected
     }
@@ -1203,6 +1218,30 @@ mod tests {
             assert_eq!(validate_mode_index_from_edid(&edid, u32::MAX, &mut out), 1);
             assert_eq!(out.pixel_clock_khz, 17);
         }
+    }
+
+    #[test]
+    fn selected_mode_source_distinguishes_edid_from_builtin_timings() {
+        let mut mode = NvkmsModeTiming::default();
+        let mut edid = virtual_edid();
+        assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+        assert_eq!((mode.source, mode.preferred), (MODE_SOURCE_EDID, 1));
+
+        edid[35..126].fill(0);
+        edid[127] = edid[..127].iter().fold(0u8, |sum, &b| sum.wrapping_sub(b));
+        for timing in [&[][..], &edid[..]] {
+            for index in 0..5 {
+                assert_eq!(validate_mode_index_from_edid(timing, index, &mut mode), 0);
+                assert_eq!((mode.source, mode.preferred), (MODE_SOURCE_VESA, 0));
+            }
+        }
+
+        // The same 1024x768 timing comes from EDID when its established bit is set.
+        edid[36] = 0x08;
+        edid[127] = edid[127].wrapping_sub(0x08);
+        assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+        assert_eq!((mode.hdisplay, mode.vdisplay), (1024, 768));
+        assert_eq!((mode.source, mode.preferred), (MODE_SOURCE_EDID, 0));
     }
 
     #[test]

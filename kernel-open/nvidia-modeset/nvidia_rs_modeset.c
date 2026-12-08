@@ -286,7 +286,8 @@ struct nv_rs_nvkms_mode_timing {
 	u32 height_mm;
 	u32 refresh_mhz;
 	u8  preferred;
-	u8  pad[3];
+	u8  source;
+	u8  pad[2];
 };
 
 /* Matches Rust #[repr(C)] nv_rs_core::nvkms::state::NvkmsAttrValidValues. */
@@ -6287,21 +6288,21 @@ static long nv_rs_modeset_validate_mode_index(struct nv_rs_modeset_file *f,
 
 	/* Exact 580 NvKmsValidateModeIndexReply at +0xd0 (512 bytes):
 	 * +0 end(u8), +1 valid(u8), +8 NvKmsMode { timings(48 B), name[32] },
-	 * +236 preferredMode(u8), +237 description[64], +304 source(u32: 1=EDID). */
+	 * +236 preferredMode(u8), +237 description[64], +304 source(u32: NvKmsModeSource). */
 	if (mrc == 0) {
-		u32 src_edid = 1u;
+		u32 source = mt.source;
 
 		reply[0] = 0u; /* end = FALSE */
+		reply[236] = mt.preferred ? 1u : 0u;
+		memcpy(reply + 304u, &source, sizeof(source));
 		if (nv_rs_modeset_check_mode_validation(req_buf + 12u, &mt)) {
 			reply[1] = 1u; /* valid = TRUE */
 			nv_rs_modeset_encode_nv_mode_timings(reply + 8u, &mt);
 			scnprintf((char *)(reply + 8u + 48u), 32, "%ux%u",
 				  mt.hdisplay, mt.vdisplay);
-			reply[236] = mt.preferred ? 1u : 0u;
 			scnprintf((char *)(reply + 237u), 64, "%ux%u@%u.%03uHz",
 				  mt.hdisplay, mt.vdisplay,
 				  mt.refresh_mhz / 1000u, mt.refresh_mhz % 1000u);
-			memcpy(reply + 304u, &src_edid, sizeof(src_edid));
 		} else {
 			reply[1] = 0u; /* candidate exists, but failed validation constraints */
 		}
