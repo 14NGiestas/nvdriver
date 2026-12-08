@@ -258,6 +258,15 @@ Both outcomes are consistent with a channel that never runs (libcuda's wait path
 spins or times out), so treat the submit-path observations as intermittent rather than
 attributing them to the 2026-12-08 system rebuild - the root cause is unchanged.
 
+## Submit gate decompiled
+
+`_nv028192rm` refuses a submit with `0x40`/`0x65` when `_nv040361rm` says the runlist is
+not usable. `_nv040361rm(chip, x, runlist)` is the restricted-runlist check: only when
+`GPU+0x52f3` is set and `GPU+0x52f2` is clear does it look up the runlist in the tree at
+`KernelFifo+0x428`; otherwise it returns 0 (allowed). It is not the blocker for our run.
+`_nv028203rm` then writes `0x2270 = base | target << 28` and
+`0x2274 = entries | runlist << 20`, matching our implementation.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
