@@ -49,7 +49,8 @@ if [ "$#" -eq 0 ]; then
         "$ROOT/kernel-open/nvidia_rs_modeset.ko" \
         "$ROOT/kernel-open/nvidia_rs_drm.ko" \
         "$ROOT/kernel-open/nvidia_rs_peermem.ko" \
-        "$ROOT/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko"
+        "$ROOT/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" \
+        "$ROOT/kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko"
     do
         if [ -f "$candidate" ]; then
             set -- "$@" "$candidate"
