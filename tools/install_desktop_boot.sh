@@ -79,7 +79,19 @@ KVER="\$(uname -r)"
 MOD_DIR="/lib/modules/\${KVER}/updates/nvidia-rs"
 STOCK_DIR="/lib/modules/\${KVER}/kernel/nvidia-580-open"
 PCI_BDF="${PCI_BDF}"
-DRIVER_VER="\$(modinfo -F version "\${STOCK_DIR}/nvidia-modeset.ko" 2>/dev/null || echo 580.178.04)"
+stock_module() {
+    local base="\${STOCK_DIR}/\$1.ko" path
+    for path in "\$base"{,.zst,.xz,.gz}; do
+        if [ -f "\$path" ]; then
+            printf '%s\n' "\$path"
+            return
+        fi
+    done
+    # Keep the canonical path in diagnostics if no form is installed.
+    printf '%s\n' "\$base"
+}
+STOCK_MODESET="\$(stock_module nvidia-modeset)"
+DRIVER_VER="\$(modinfo -F version "\$STOCK_MODESET" 2>/dev/null || echo 580.178.04)"
 
 # Prevent nvidia-modprobe / udev from triggering stock nvidia*.ko during desktop startup.
 mkdir -p /run/modprobe.d
@@ -149,13 +161,13 @@ fi
 
 if [ "\$STAGE" = "stage1" ]; then
     insmod "\${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
-    insmod "\${STOCK_DIR}/nvidia-modeset.ko"
+    insmod "\$STOCK_MODESET"
     if [ ! -e /dev/nvidia-modeset ]; then
         mknod -m 0666 /dev/nvidia-modeset c 195 254
     else
         chmod 0666 /dev/nvidia-modeset
     fi
-    insmod "\${STOCK_DIR}/nvidia-drm.ko" modeset=1
+    insmod "\$(stock_module nvidia-drm)" modeset=1
 elif [ "\$STAGE" = "stage2" ]; then
     insmod "\${MOD_DIR}/nvidia_rs_modeset.ko"
     if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
