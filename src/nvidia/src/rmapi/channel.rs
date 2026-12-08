@@ -406,6 +406,9 @@ pub trait Engine {
     /// Records a client VA mapped into an address space (FIFO diagnostics).
     fn note_va_map(&mut self, _space: u32, _va: u64, _length: u64) {}
 
+    /// Marks a stage of the group schedule path (FIFO diagnostics).
+    fn note_schedule(&mut self, _gpu: u32, _group: u32, _stage: u32) {}
+
     /// Services the runlist event raised by a submit, in the original's traced order
     /// (`fifo.md`): read PMC interrupt, PFIFO `INTR_0` and its enable, ack `0x2a00` with
     /// the value read, then confirm `INTR_0` cleared.
@@ -3077,6 +3080,7 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(client, handle) else {
             return status::INVALID_OBJECT;
         };
+        engine.note_schedule(group.gpu, group.id, 1);
         // kchannelIsSchedulable for every member, before anything else is done: a
         // graphics channel in an externally owned space must be context-bound.
         for channel in self.members(client, handle) {
@@ -3126,6 +3130,7 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_ARGUMENT;
         }
         if self.member_count(client, handle) == 0 || (group.in_use && !group.schedule_pending) {
+            engine.note_schedule(group.gpu, group.id, 2);
             return status::OK;
         }
         if !enable || skip_submit {

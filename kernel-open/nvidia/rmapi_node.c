@@ -5123,6 +5123,9 @@ reply:
  * exit to name a userspace retry loop (see the RM_CONTROL branch in the dispatch). */
 static u32 nv_rs_control_cmd[256];
 static u32 nv_rs_control_count[256];
+/* The last 64 RM controls in call order, dumped at exit. */
+static u32 nv_rs_control_ring[64];
+static u32 nv_rs_control_ring_pos;
 
 static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
 {
@@ -5342,6 +5345,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             u32 st = *(u32 *)(top + 28);
             /* A repeated control is a userspace retry loop: count the distinct controls
              * and dump the table at module exit. */
+            nv_rs_control_ring[nv_rs_control_ring_pos++ & 63] = cmd;
             {
                 u32 probe;
                 for (probe = 0; probe < 256; probe++) {
@@ -6434,6 +6438,13 @@ void nv_rs_rmapi_node_exit(void)
             pr_info("nvidia_rs: RM control cmd=0x%x count=%u\n",
                     nv_rs_control_cmd[control], nv_rs_control_count[control]);
     }
+    pr_info("nvidia_rs: RM control ring (last 64, oldest first):\n");
+    for (control = 0; control < 64; control++) {
+        u32 cmd = nv_rs_control_ring[(nv_rs_control_ring_pos + control) & 63];
+        if (cmd)
+            pr_cont(" %x", cmd);
+    }
+    pr_cont("\n");
 #ifndef NV_RS_PCI_TEST_EDU
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);

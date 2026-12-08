@@ -6368,6 +6368,10 @@ impl Engine for LiveEngine {
         let _ = self.rd32(0x2100);
     }
 
+    fn note_schedule(&mut self, _gpu: u32, group: u32, stage: u32) {
+        unsafe { nv_rs_bringup_note(self.pci, 0x524c_5000 + stage, group) };
+    }
+
     fn note_va_map(&mut self, space: u32, va: u64, length: u64) {
         // `0x524c3000 + slot` VA low, `+0x40` VA high, `+0x80` length, `+0xc0` space
         // handle; the slot rotates modulo 64 so a whole context's mappings fit.
@@ -8562,6 +8566,12 @@ impl Engine for LiveEnginePool {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_channel(gpu, entry),
             None => status::INVALID_STATE,
+        }
+    }
+
+    fn note_schedule(&mut self, gpu: u32, group: u32, stage: u32) {
+        if let Some(engine) = self.by_gpu_mut(gpu) {
+            engine.note_schedule(gpu, group, stage);
         }
     }
 
