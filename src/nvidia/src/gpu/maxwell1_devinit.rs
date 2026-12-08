@@ -391,13 +391,13 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     self.mask_reg(reg, 0, mask)?;
                 }
                 0x53 => {
-                    // INIT_ZM_CR: VGA CRTC write (index port 0x3d4, data port 0x3d5). The
-                    // VGA window is BAR0 0xC0000 + port for head 0 on NV_40 and later.
+                    // INIT_ZM_CR: VGA CRTC write (index port 0x3d4, data port 0x3d5). On
+                    // NV_50 and later the VGA ports are at BAR0 0x601000 + port.
                     let index = rd8(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     let data = rd8(self.rom, off + 2).ok_or(ExecError::Truncated(off as u16))?;
                     off += 3;
-                    self.wr8_reg(0x000c_03d4, index)?;
-                    self.wr8_reg(0x000c_03d5, data)?;
+                    self.wr8_reg(0x0060_13d4, index)?;
+                    self.wr8_reg(0x0060_13d5, data)?;
                 }
                 0x56 => {
                     // INIT_CONDITION_TIME
@@ -795,8 +795,8 @@ mod tests {
         };
         exec_post(&rom, &mut io).unwrap();
         assert_eq!(io.nwrites, 2);
-        assert_eq!(io.writes[0], (0x000c_03d4, 0x11));
-        assert_eq!(io.writes[1], (0x000c_03d4, 0x2200));
+        assert_eq!(io.writes[0], (0x0060_13d4, 0x11));
+        assert_eq!(io.writes[1], (0x0060_13d4, 0x2200));
     }
 
     #[test]
