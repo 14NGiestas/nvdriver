@@ -343,6 +343,15 @@ normal `0x10`): `0x14e00`, `0x102c0`, `0x1200`, `0x0`. Their sum is far below th
 improvised (diagnostic reverted). No `0x2fb000`/`0x2fc000` constants exist in the closed
 object, so the stock total is probably computed, not a table entry.
 
+## 0x20801218 handler chain
+
+The original handler for `0x20801218` is `_nv058163rm` (control table id 58163). It
+delegates into the GR context-buffer machinery: `_nv041164rm` then `_nv000114rm` /
+`_nv041110rm` / `_nv041111rm` / `_nv041112rm`, allocating a `count * 0x50` descriptor
+array. The size total is therefore computed there, not from the FECS image-size mailbox
+alone (the FECS answers we can read are far smaller than the stock total). Next hop:
+decompile `_nv041112rm` and its neighbours.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
