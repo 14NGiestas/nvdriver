@@ -239,7 +239,10 @@ are walked for the GPFIFO VA and for the committed GR context VA (RAMFC `0x210`)
 directories report `sysmem = true` (`0x524c1940`/`0x524c1b40`/`0x524c1d40` read 1), so
 their page tables live in system memory and the PRAMIN (VRAM window) reads of the PDE
 return zeros - the walk is an artifact until a system-memory read path is wired. The GR
-context commit is independently verified (`0xac = 0x30000`).
+context commit is independently verified (`0xac = 0x30000`). A note hook on the client
+`MAP_MEMORY_DMA` path never fires during the CUDA run, so the channel VA mappings come
+from the UVM-side page-table code (`uvm_node.rs`), not from RM map controls - the walk
+should move there, where the page-table pages also have kernel CPU mappings.
 
 ## Tooling
 

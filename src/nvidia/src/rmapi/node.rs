@@ -1501,6 +1501,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             None
         };
+        engine.note_va_map(space, fixed_va.unwrap_or(0), map_len_for_va as u64);
         if let Some(va) = fixed_va {
             if (va & 0xfff) != 0 && (va & 0xfff) != page_off {
                 return status::INVALID_ARGUMENT;

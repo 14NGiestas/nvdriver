@@ -403,6 +403,9 @@ pub trait Engine {
     /// membership change pending the original only reads 0x2100. Level 6.
     fn runlist_flush(&mut self, gpu: u32);
 
+    /// Records a client VA mapped into an address space (FIFO diagnostics).
+    fn note_va_map(&mut self, _space: u32, _va: u64, _length: u64) {}
+
     /// Services the runlist event raised by a submit, in the original's traced order
     /// (`fifo.md`): read PMC interrupt, PFIFO `INTR_0` and its enable, ack `0x2a00` with
     /// the value read, then confirm `INTR_0` cleared.

@@ -6368,6 +6368,19 @@ impl Engine for LiveEngine {
         let _ = self.rd32(0x2100);
     }
 
+    fn note_va_map(&mut self, space: u32, va: u64, length: u64) {
+        // `0x524c3000 + slot` VA low, `+0x40` VA high, `+0x80` length, `+0xc0` space
+        // handle; the slot rotates modulo 64 so a whole context's mappings fit.
+        static SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        let slot = SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 0x3f;
+        unsafe {
+            nv_rs_bringup_note(self.pci, 0x524c_3000 + slot, va as u32);
+            nv_rs_bringup_note(self.pci, 0x524c_3040 + slot, (va >> 32) as u32);
+            nv_rs_bringup_note(self.pci, 0x524c_3080 + slot, length as u32);
+            nv_rs_bringup_note(self.pci, 0x524c_30c0 + slot, space);
+        }
+    }
+
     fn service_runlist_event(&mut self, _gpu: u32) {
         let pmc = self.rd32(0x100);
         let intr = self.rd32(0x2100);
