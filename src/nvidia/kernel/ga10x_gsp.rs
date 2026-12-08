@@ -639,7 +639,7 @@ pub(crate) struct Ga10xGsp {
     rpc_seq: u32,
     seq_save: [u32; 8],
     /// (function, sequence) of requests whose replies were not waited for or timed out: dropped when they come.
-    stale: [(u32, u32); 8],
+    stale: [(u32, u32); fw::RPC_STALE_SLOTS],
     stale_next: usize,
     pub running: bool,
     pub in_lockdown: bool,
@@ -2184,6 +2184,49 @@ impl Ga10xGsp {
             }
         }
     }
+}
+
+impl fw::LargeRpcIo for Ga10xGsp {
+    fn take_seq(&mut self) -> u32 {
+        let s = self.rpc_seq;
+        self.rpc_seq = self.rpc_seq.wrapping_add(1);
+        s
+    }
+
+    fn push_record(
+        &mut self,
+        function: u32,
+        payload: &[u8],
+        seq: u32,
+    ) -> core::result::Result<(), i32> {
+        Ga10xGsp::push(self, function, payload, seq)
+    }
+
+    fn wait_record(
+        &mut self,
+        function: u32,
+        seq: u32,
+        rx: &mut [u8],
+    ) -> core::result::Result<(u32, usize), i32> {
+        Ga10xGsp::wait(self, function, seq, rx, RPC_TIMEOUT_MS)
+    }
+
+    fn mark_stale_record(&mut self, function: u32, seq: u32) {
+        Ga10xGsp::mark_stale(self, function, seq);
+    }
+
+    fn note_early_end(&mut self, function: u32, joined: usize, tx_len: usize) {
+        self.error(
+            b"rpc: large reply ended early (fn, len, tx_len)\0",
+            u64::from(function),
+            joined as u64,
+            tx_len as u64,
+            0,
+        );
+    }
+}
+
+impl Ga10xGsp {
     #[inline(never)]
     fn event(&mut self, m: &fw::RpcReply) -> Result<(), i32> {
         let n = m.payload_len();
@@ -2487,12 +2530,42 @@ impl Ga10xGsp {
         if self.gmc {
             return self.rpc_gmc(function, buf, tx_len);
         }
+        if tx_len > fw::max_rpc_payload(RPC_ABI) {
+            return self.rpc_large(function, buf, tx_len);
+        }
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         self.push(function, &buf[..tx_len], seq)
             .map_err(|e| (e, false))?;
         self.wait(function, seq, buf, RPC_TIMEOUT_MS)
             .map_err(|e| (e, true))
+    }
+
+    /// A request longer than one element, sent as stock rpc.c `_issueRpcLarge` sends it: the first record
+    /// carries `function`, the rest are `CONTINUATION_RECORD`s, and each record takes its own sequence.
+    #[inline(never)]
+    fn rpc_large(
+        &mut self,
+        function: u32,
+        buf: &mut [u8],
+        tx_len: usize,
+    ) -> Result<(u32, usize), (i32, bool)> {
+        let buf_len = buf.len();
+        fw::rpc_large(self, function, buf, tx_len, RPC_ABI).map_err(|e| match e {
+            fw::LargeRpcErr::TooLarge => (E2BIG, false),
+            fw::LargeRpcErr::Push(e, pushed) => (e, pushed),
+            fw::LargeRpcErr::Wait(e) => (e, true),
+            fw::LargeRpcErr::Overflow(len) => {
+                self.error(
+                    b"rpc: large reply does not fit the buffer (fn, len, buf)\0",
+                    u64::from(function),
+                    len as u64,
+                    buf_len as u64,
+                    0,
+                );
+                (EIO, true)
+            }
+        })
     }
 
     /// 615: one RM RPC over the MCTP/NVDM queues (`_kgspRpcSendMessage` with `NVDM_TYPE_RM_RPC`, then
