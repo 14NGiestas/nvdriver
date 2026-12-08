@@ -363,7 +363,8 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
     }
 }
 
-/// Bytes of a GV100's video memory its BAR1 identity window maps from VRAM 0 (bar1_bringup's first 2 GiB - 2 MiB,
+/// Bytes of a GV100's video memory its BAR1 identity window maps from VRAM 0 (`bar1_bringup`'s
+/// initial window — 252 MiB on 256 MiB BAR1 SKUs, 2 GiB - 2 MiB on >= 2 GiB BAR1 SKUs —
 /// or what `extend_bar1_identity_map` extended it to); 0 without a window.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_identity_bytes(gpu_id: u32) -> u64 {
@@ -376,9 +377,70 @@ pub(crate) fn bar1_identity_bytes(gpu_id: u32) -> u64 {
                 } else if e.bar1_ext_bytes != 0 {
                     e.bar1_ext_bytes
                 } else {
-                    0x7fe0_0000
+                    e.bar1_identity_bytes
                 }
             })
+    }
+}
+
+/// True when `gpu_id` has an active Volta/GSP runtime engine whose BAR1 identity map
+/// failed to establish (`bar1_identity_base == 0` or mapped length `0`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn bar1_identity_unmapped(gpu_id: u32) -> bool {
+    unsafe {
+        (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|e| {
+                matches!(
+                    e.arch_mode,
+                    crate::rmapi_engine::EngineArchMode::VoltaGv100
+                        | crate::rmapi_engine::EngineArchMode::GspRm(_)
+                ) && (e.bar1_identity_base == 0
+                    || (e.bar1_ext_bytes == 0 && e.bar1_identity_bytes == 0))
+            })
+    }
+}
+
+/// Classifies `gpu_id`'s runtime BAR1 identity state for [`modeset_bar1_window`], keeping
+/// a failed or unestablished Volta/GSP identity map distinct from a legacy pre-Volta aperture.
+#[cfg(not(nv_rs_edu_guest))]
+fn runtime_bar1_window(
+    gpu_id: u32,
+    boot0: u32,
+) -> nv_rs_core::mmu::bar1_setup::RuntimeBar1Window {
+    use nv_rs_core::mmu::bar1_setup::RuntimeBar1Window;
+    if let Some(e) = unsafe { (*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id) } {
+        return match e.arch_mode {
+            crate::rmapi_engine::EngineArchMode::VoltaGv100
+            | crate::rmapi_engine::EngineArchMode::GspRm(_) => {
+                let bytes = if e.bar1_identity_base == 0 {
+                    0
+                } else if e.bar1_ext_bytes != 0 {
+                    e.bar1_ext_bytes
+                } else {
+                    e.bar1_identity_bytes
+                };
+                if e.bar1_identity_base != 0 && bytes != 0 {
+                    RuntimeBar1Window::Mapped {
+                        base: e.bar1_identity_base,
+                        bytes,
+                    }
+                } else {
+                    RuntimeBar1Window::Unmapped
+                }
+            }
+            crate::rmapi_engine::EngineArchMode::Maxwell(_)
+            | crate::rmapi_engine::EngineArchMode::Pascal(_) => RuntimeBar1Window::LegacyAperture,
+        };
+    }
+    // Volta (0x140) and Turing+ (>= 0x160) require a runtime-established BAR1 identity
+    // window (`bar1_bringup` or `ga10x`); do not fall back to the raw PCI BAR1 aperture
+    // before a window is verified.
+    let arch = (boot0 >> 20) & 0x1ff;
+    if arch == 0x140 || arch >= 0x160 {
+        RuntimeBar1Window::Unmapped
+    } else {
+        RuntimeBar1Window::LegacyAperture
     }
 }
 
@@ -1830,6 +1892,7 @@ pub(crate) unsafe fn activate_runtime(
     pci: *mut core::ffi::c_void,
     main_ctx_size: u64,
     bar1_base: u64,
+    bar1_bytes: u64,
     vram_usable: u64,
     nvlink_ready: bool,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
@@ -1865,6 +1928,7 @@ pub(crate) unsafe fn activate_runtime(
             pci,
             main_ctx_size,
             bar1_base,
+            bar1_bytes,
             clamped_vram,
             golden,
             &node.classes.channels,
@@ -3373,11 +3437,10 @@ unsafe fn modeset_bar1_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64)
     }
     let facts = node.gpus.facts_mut(gpu_id)?;
     let (bar1, bar1_size) = facts.bars.map_or((0, 0), |b| (b.bar1, b.bar1_size));
-    let id_bytes = bar1_identity_bytes(gpu_id);
-    if id_bytes != 0 && bar1 != 0 {
-        return Some((bar1.saturating_add(bar1_identity_base(gpu_id)), id_bytes));
-    }
-    Some((bar1, bar1_size))
+    let runtime = runtime_bar1_window(gpu_id, facts.boot0);
+    Some(nv_rs_core::mmu::bar1_setup::resolve_modeset_bar1_window(
+        bar1, bar1_size, runtime,
+    ))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
