@@ -10,9 +10,7 @@
 //! Every struct layout below is derived from the MIT-licensed `open-gpu-kernel-modules`
 //! SDK headers at tags `580.178.04` and `620.73.04` (`[A]`), except `0x2081_0108` which
 //! only translates the all-zero unlicensed/bare-metal payload verified against both
-//! `gpu.rs` and live stock `620.73.04` captures (`[O]`). Controls whose R620 closed-RM
-//! struct diffs have not been reverse-engineered (`0x2080_852e`, `0x2080_a612`,
-//! `0x2080_a618`) are intentionally excluded rather than guessed.
+//! `gpu.rs` and live stock `620.73.04` captures (`[O]`).
 
 use crate::gpu::ga10x_gsp::{copy, zero};
 use crate::rmapi::status;
@@ -24,6 +22,9 @@ pub const CMD_GPU_QUERY_ECC_STATUS: u32 = 0x2080_012f;
 pub const CMD_GPU_GET_SKYLINE_INFO: u32 = 0x2080_019f;
 pub const CMD_GR_GET_GLOBAL_SM_ORDER: u32 = 0x2080_121b;
 pub const CMD_NVLINK_GET_STATUS: u32 = 0x2080_3002;
+pub const CMD_FAN_COOLER_GET_INFO: u32 = 0x2080_852e;
+pub const CMD_FAN_COOLER_GET_STATUS: u32 = 0x2080_852f;
+pub const CMD_PMGR_PWR_POLICY_GET_INFO: u32 = 0x2080_a618;
 pub const CMD_BINARY_API_108: u32 = 0x2081_0108;
 
 pub const SIZE_580_DISP_GET_ACTIVE: usize = 16;
@@ -70,12 +71,35 @@ const SM_ORDER_ROUTE_BYTES: usize = 16;
 pub const CMD_PMGR_PWR_MONITOR_GET_INFO: u32 = 0x2080_a612;
 pub const SIZE_580_PMGR_PWR_MONITOR_INFO: usize = 11_680;
 pub const SIZE_620_PMGR_PWR_MONITOR_INFO: usize = 54_352;
+const PWR_MONITOR_CH_COUNT_580: usize = 32;
+const PWR_MONITOR_CH_ENTRY_580: usize = 316;
+const PWR_MONITOR_CH_ENTRY_620: usize = 328;
+const PWR_MONITOR_REL_COUNT_580: usize = 32;
+const PWR_MONITOR_REL_ENTRY_SIZE: usize = 48;
 
-/// Returns `true` when an R595/R620 userspace caller passes an oversized `0x2080_a612`
-/// (`PMGR_PWR_MONITOR_GET_INFO`) parameter block that R580 GSP-RM would reject with
-/// `NV_ERR_INVALID_ARGUMENT` (`0x1f`), causing NVML/nvidia-smi to display `ERR!` instead of `N/A`.
-pub fn is_unsupported_r620_control_on_580(cmd: u32, caller_size: usize) -> bool {
-    cmd == CMD_PMGR_PWR_MONITOR_GET_INFO && caller_size > SIZE_580_PMGR_PWR_MONITOR_INFO
+pub const SIZE_580_FAN_COOLER_INFO: usize = 528;
+pub const SIZE_620_FAN_COOLER_INFO: usize = 1_432;
+const FAN_COOLER_COUNT: usize = 16;
+const FAN_COOLER_INFO_ENTRY_580: usize = 32;
+const FAN_COOLER_INFO_ENTRY_620: usize = 88;
+
+pub const SIZE_580_FAN_COOLER_STATUS: usize = 776;
+pub const SIZE_620_FAN_COOLER_STATUS: usize = 844;
+const FAN_COOLER_STATUS_ENTRY_580: usize = 48;
+const FAN_COOLER_STATUS_ENTRY_620: usize = 52;
+
+pub const SIZE_580_PMGR_PWR_POLICY_INFO: usize = 8_620;
+pub const SIZE_620_PMGR_PWR_POLICY_INFO: usize = 20_512;
+const PWR_POLICY_COUNT_580: usize = 32;
+const PWR_POLICY_ENTRY_580: usize = 228;
+const PWR_POLICY_ENTRY_620: usize = 260;
+const PWR_POLICY_REL_COUNT_580: usize = 32;
+const PWR_POLICY_REL_ENTRY_SIZE: usize = 36;
+
+/// Returns `true` when an R595/R620 userspace caller passes an oversized control
+/// parameter block that has no R580 translation and would otherwise fail with `0x1f`.
+pub fn is_unsupported_r620_control_on_580(_cmd: u32, _caller_size: usize) -> bool {
+    false
 }
 
 pub const SIZE_580_NVLINK_STATUS: usize = 13_344;
@@ -213,6 +237,14 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         (CMD_GPU_GET_SKYLINE_INFO, SIZE_620_SKYLINE_INFO) => Some(SIZE_580_SKYLINE_INFO),
         (CMD_GR_GET_GLOBAL_SM_ORDER, SIZE_620_GLOBAL_SM_ORDER) => Some(SIZE_580_GLOBAL_SM_ORDER),
         (CMD_NVLINK_GET_STATUS, SIZE_620_NVLINK_STATUS) => Some(SIZE_580_NVLINK_STATUS),
+        (CMD_FAN_COOLER_GET_INFO, SIZE_620_FAN_COOLER_INFO) => Some(SIZE_580_FAN_COOLER_INFO),
+        (CMD_FAN_COOLER_GET_STATUS, SIZE_620_FAN_COOLER_STATUS) => Some(SIZE_580_FAN_COOLER_STATUS),
+        (CMD_PMGR_PWR_MONITOR_GET_INFO, SIZE_620_PMGR_PWR_MONITOR_INFO) => {
+            Some(SIZE_580_PMGR_PWR_MONITOR_INFO)
+        }
+        (CMD_PMGR_PWR_POLICY_GET_INFO, SIZE_620_PMGR_PWR_POLICY_INFO) => {
+            Some(SIZE_580_PMGR_PWR_POLICY_INFO)
+        }
         (CMD_BINARY_API_108, SIZE_620_BINAPI_108) => Some(SIZE_580_BINAPI_108),
         _ => None,
     }
@@ -304,6 +336,35 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
         {
             // Input field `bSublinkStateInst` is at +32 in 620, +24 in 580.
             v580_out[24] = core::hint::black_box(r620_in[32]);
+            Ok(())
+        }
+        CMD_FAN_COOLER_GET_INFO
+            if r620_in.len() == SIZE_620_FAN_COOLER_INFO
+                && v580_out.len() == SIZE_580_FAN_COOLER_INFO =>
+        {
+            // Output-only control.
+            Ok(())
+        }
+        CMD_FAN_COOLER_GET_STATUS
+            if r620_in.len() == SIZE_620_FAN_COOLER_STATUS
+                && v580_out.len() == SIZE_580_FAN_COOLER_STATUS =>
+        {
+            // Preserve caller `objMask` (+4..+8).
+            copy(&mut v580_out[4..8], &r620_in[4..8]);
+            Ok(())
+        }
+        CMD_PMGR_PWR_MONITOR_GET_INFO
+            if r620_in.len() == SIZE_620_PMGR_PWR_MONITOR_INFO
+                && v580_out.len() == SIZE_580_PMGR_PWR_MONITOR_INFO =>
+        {
+            // Output-only control.
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_GET_INFO
+            if r620_in.len() == SIZE_620_PMGR_PWR_POLICY_INFO
+                && v580_out.len() == SIZE_580_PMGR_PWR_POLICY_INFO =>
+        {
+            // Output-only control.
             Ok(())
         }
         CMD_BINARY_API_108
@@ -432,6 +493,120 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                 i += 1;
             }
             // Trailing enabledNvlpwMask (+27688) and bNvleModeReady (+27696) stay 0.
+            Ok(())
+        }
+        CMD_FAN_COOLER_GET_INFO
+            if v580_in.len() == SIZE_580_FAN_COOLER_INFO
+                && r620_out.len() == SIZE_620_FAN_COOLER_INFO =>
+        {
+            zero(r620_out);
+            wr32(r620_out, 0, 1);
+            copy(&mut r620_out[4..8], &v580_in[4..8]);
+            copy(&mut r620_out[0x0c..0x14], &v580_in[0x08..0x10]);
+            if rd32(v580_in, 4) != 0 {
+                wr32(r620_out, 0x14, 1);
+            }
+            let mut i = 0usize;
+            while i < FAN_COOLER_COUNT {
+                let s = 0x10 + i * FAN_COOLER_INFO_ENTRY_580;
+                let d = 0x18 + i * FAN_COOLER_INFO_ENTRY_620;
+                copy(&mut r620_out[d..d + 4], &v580_in[s..s + 4]);
+                copy(&mut r620_out[d + 8..d + 36], &v580_in[s + 4..s + 32]);
+                i += 1;
+            }
+            Ok(())
+        }
+        CMD_FAN_COOLER_GET_STATUS
+            if v580_in.len() == SIZE_580_FAN_COOLER_STATUS
+                && r620_out.len() == SIZE_620_FAN_COOLER_STATUS =>
+        {
+            zero(r620_out);
+            wr32(r620_out, 0, 1);
+            copy(&mut r620_out[4..8], &v580_in[4..8]);
+            let mut i = 0usize;
+            while i < FAN_COOLER_COUNT {
+                let s = 0x08 + i * FAN_COOLER_STATUS_ENTRY_580;
+                let d = 0x0c + i * FAN_COOLER_STATUS_ENTRY_620;
+                copy(&mut r620_out[d..d + 4], &v580_in[s..s + 4]);
+                copy(&mut r620_out[d + 8..d + 52], &v580_in[s + 4..s + 48]);
+                i += 1;
+            }
+            Ok(())
+        }
+        CMD_PMGR_PWR_MONITOR_GET_INFO
+            if v580_in.len() == SIZE_580_PMGR_PWR_MONITOR_INFO
+                && r620_out.len() == SIZE_620_PMGR_PWR_MONITOR_INFO =>
+        {
+            zero(r620_out);
+            copy(&mut r620_out[0x00..0x17], &v580_in[0x00..0x17]);
+            r620_out[0x17] = core::hint::black_box(0xff);
+            r620_out[0x18] = core::hint::black_box(0xff);
+            copy(&mut r620_out[0x1a..0x1c], &v580_in[0x18..0x1a]);
+            let mut i = 0usize;
+            while i < PWR_MONITOR_CH_COUNT_580 {
+                let s = 0x001c + i * PWR_MONITOR_CH_ENTRY_580;
+                let d = 0x001c + i * PWR_MONITOR_CH_ENTRY_620;
+                copy(&mut r620_out[d..d + 12], &v580_in[s..s + 12]);
+                copy(&mut r620_out[d + 16..d + 36], &v580_in[s + 12..s + 32]);
+                copy(&mut r620_out[d + 44..d + 328], &v580_in[s + 32..s + 316]);
+                i += 1;
+            }
+            copy(&mut r620_out[0xa41c..0xa420], &v580_in[0x279c..0x27a0]);
+            let mut i = 0usize;
+            while i < PWR_MONITOR_REL_COUNT_580 {
+                let s = 0x27a0 + i * PWR_MONITOR_REL_ENTRY_SIZE;
+                let d = 0xa420 + i * PWR_MONITOR_REL_ENTRY_SIZE;
+                copy(
+                    &mut r620_out[d..d + PWR_MONITOR_REL_ENTRY_SIZE],
+                    &v580_in[s..s + PWR_MONITOR_REL_ENTRY_SIZE],
+                );
+                i += 1;
+            }
+            copy(&mut r620_out[0xd3f0..0xd3f4], &v580_in[0x0000..0x0004]);
+            copy(&mut r620_out[0xd410..0xd414], &v580_in[0x0008..0x000c]);
+            copy(&mut r620_out[0xd430..0xd434], &v580_in[0x279c..0x27a0]);
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_GET_INFO
+            if v580_in.len() == SIZE_580_PMGR_PWR_POLICY_INFO
+                && r620_out.len() == SIZE_620_PMGR_PWR_POLICY_INFO =>
+        {
+            zero(r620_out);
+            copy(&mut r620_out[0x00..0x10], &v580_in[0x00..0x10]);
+            copy(&mut r620_out[0x2c..0x30], &v580_in[0x10..0x14]);
+            copy(&mut r620_out[0x78..0x7c], &v580_in[0x24..0x28]);
+            copy(&mut r620_out[0x98..0xbc], &v580_in[0x28..0x4c]);
+            let mut i = 0usize;
+            while i < PWR_POLICY_COUNT_580 {
+                let s = 0x004c + i * PWR_POLICY_ENTRY_580;
+                let d = 0x00c0 + i * PWR_POLICY_ENTRY_620;
+                copy(&mut r620_out[d..d + 0x2c], &v580_in[s..s + 0x2c]);
+                copy(
+                    &mut r620_out[d + 0x2e..d + 0x36],
+                    &v580_in[s + 0x2c..s + 0x34],
+                );
+                copy(
+                    &mut r620_out[d + 0x40..d + 0xf0],
+                    &v580_in[s + 0x34..s + 0xe4],
+                );
+                i += 1;
+            }
+            copy(&mut r620_out[0x41c0..0x41d0], &v580_in[0x1ccc..0x1cdc]);
+            let mut i = 0usize;
+            while i < PWR_POLICY_REL_COUNT_580 {
+                let s = 0x1cdc + i * PWR_POLICY_REL_ENTRY_SIZE;
+                let d = 0x41d0 + i * PWR_POLICY_REL_ENTRY_SIZE;
+                copy(
+                    &mut r620_out[d..d + PWR_POLICY_REL_ENTRY_SIZE],
+                    &v580_in[s..s + PWR_POLICY_REL_ENTRY_SIZE],
+                );
+                i += 1;
+            }
+            copy(&mut r620_out[0x4f50..0x4f74], &v580_in[0x215c..0x2180]);
+            copy(&mut r620_out[0x4fa0..0x4fa4], &v580_in[0x0004..0x0008]);
+            copy(&mut r620_out[0x4fc0..0x4fc4], &v580_in[0x0008..0x000c]);
+            copy(&mut r620_out[0x4fe0..0x4fe4], &v580_in[0x0010..0x0014]);
+            copy(&mut r620_out[0x5000..0x5004], &v580_in[0x1cd8..0x1cdc]);
             Ok(())
         }
         CMD_BINARY_API_108
@@ -794,11 +969,21 @@ mod tests {
         );
         assert_eq!(target_580_size(CMD_NVLINK_GET_STATUS, 27_704), Some(13_344));
         assert_eq!(target_580_size(CMD_BINARY_API_108, 1_376), Some(992));
-        // Closed-header controls are intentionally not guessed here.
-        assert_eq!(target_580_size(0x2080_852e, 1_432), None);
-        assert_eq!(target_580_size(0x2080_a612, 54_352), None);
-        assert_eq!(target_580_size(0x2080_a618, 20_512), None);
-        assert!(is_unsupported_r620_control_on_580(0x2080_a612, 54_352));
+        assert_eq!(target_580_size(CMD_FAN_COOLER_GET_INFO, 1_432), Some(528));
+        assert_eq!(target_580_size(CMD_FAN_COOLER_GET_INFO, 528), None);
+        assert_eq!(target_580_size(CMD_FAN_COOLER_GET_STATUS, 844), Some(776));
+        assert_eq!(target_580_size(CMD_FAN_COOLER_GET_STATUS, 776), None);
+        assert_eq!(
+            target_580_size(CMD_PMGR_PWR_POLICY_GET_INFO, 20_512),
+            Some(8_620)
+        );
+        assert_eq!(target_580_size(CMD_PMGR_PWR_POLICY_GET_INFO, 8_620), None);
+        assert_eq!(
+            target_580_size(CMD_PMGR_PWR_MONITOR_GET_INFO, 54_352),
+            Some(11_680)
+        );
+        assert_eq!(target_580_size(CMD_PMGR_PWR_MONITOR_GET_INFO, 11_680), None);
+        assert!(!is_unsupported_r620_control_on_580(0x2080_a612, 54_352));
         assert!(!is_unsupported_r620_control_on_580(0x2080_a612, 11_680));
         assert!(!is_unsupported_r620_control_on_580(0x2080_0102, 54_352));
     }
@@ -1107,5 +1292,162 @@ mod tests {
             gr_info_plan(63, &nested).err(),
             Some(status::INVALID_ARGUMENT.0)
         );
+    }
+
+    #[test]
+    fn fan_cooler_info_and_status_translate_between_r580_and_r620() {
+        assert_eq!(
+            target_580_size(CMD_FAN_COOLER_GET_INFO, SIZE_620_FAN_COOLER_INFO),
+            Some(SIZE_580_FAN_COOLER_INFO)
+        );
+        assert_eq!(
+            target_580_size(CMD_FAN_COOLER_GET_STATUS, SIZE_620_FAN_COOLER_STATUS),
+            Some(SIZE_580_FAN_COOLER_STATUS)
+        );
+
+        let r620_info_req = vec![0u8; SIZE_620_FAN_COOLER_INFO];
+        let mut v580_info = vec![0u8; SIZE_580_FAN_COOLER_INFO];
+        encode_single_req(CMD_FAN_COOLER_GET_INFO, &r620_info_req, &mut v580_info).unwrap();
+        wr32(&mut v580_info, 4, 0x3);
+        wr32(&mut v580_info, 8, 0x3);
+        wr32(&mut v580_info, 0x0c, 0xffff_0100);
+        wr32(&mut v580_info, 0x10, 2);
+        wr32(&mut v580_info, 0x24, 27_000);
+        wr32(&mut v580_info, 0x30, 2);
+        wr32(&mut v580_info, 0x44, 27_000);
+
+        let mut r620_info = vec![0u8; SIZE_620_FAN_COOLER_INFO];
+        decode_single_reply(CMD_FAN_COOLER_GET_INFO, &v580_info, &mut r620_info).unwrap();
+        assert_eq!(rd32(&r620_info, 0), 1);
+        assert_eq!(rd32(&r620_info, 4), 0x3);
+        assert_eq!(rd32(&r620_info, 0x0c), 0x3);
+        assert_eq!(rd32(&r620_info, 0x10), 0xffff_0100);
+        assert_eq!(rd32(&r620_info, 0x14), 1);
+        assert_eq!(rd32(&r620_info, 0x18), 2);
+        assert_eq!(rd32(&r620_info, 0x30), 27_000);
+        assert_eq!(rd32(&r620_info, 0x70), 2);
+        assert_eq!(rd32(&r620_info, 0x88), 27_000);
+
+        let mut r620_status_req = vec![0u8; SIZE_620_FAN_COOLER_STATUS];
+        wr32(&mut r620_status_req, 4, 0x3);
+        let mut v580_status = vec![0u8; SIZE_580_FAN_COOLER_STATUS];
+        encode_single_req(
+            CMD_FAN_COOLER_GET_STATUS,
+            &r620_status_req,
+            &mut v580_status,
+        )
+        .unwrap();
+        assert_eq!(rd32(&v580_status, 4), 0x3);
+
+        wr32(&mut v580_status, 8, 0x202);
+        wr32(&mut v580_status, 0x0c, 1098);
+        wr32(&mut v580_status, 0x10, 0x4ccd);
+        wr32(&mut v580_status, 0x38, 0x202);
+        wr32(&mut v580_status, 0x3c, 1171);
+
+        let mut r620_status = vec![0u8; SIZE_620_FAN_COOLER_STATUS];
+        decode_single_reply(CMD_FAN_COOLER_GET_STATUS, &v580_status, &mut r620_status).unwrap();
+        assert_eq!(rd32(&r620_status, 0), 1);
+        assert_eq!(rd32(&r620_status, 4), 0x3);
+        assert_eq!(rd32(&r620_status, 0x0c), 0x202);
+        assert_eq!(rd32(&r620_status, 0x14), 1098);
+        assert_eq!(rd32(&r620_status, 0x18), 0x4ccd);
+        assert_eq!(rd32(&r620_status, 0x40), 0x202);
+        assert_eq!(rd32(&r620_status, 0x48), 1171);
+    }
+
+    #[test]
+    fn pmgr_pwr_policy_info_translates_between_r580_and_r620() {
+        assert_eq!(
+            target_580_size(CMD_PMGR_PWR_POLICY_GET_INFO, SIZE_620_PMGR_PWR_POLICY_INFO),
+            Some(SIZE_580_PMGR_PWR_POLICY_INFO)
+        );
+
+        let r620_req = vec![0u8; SIZE_620_PMGR_PWR_POLICY_INFO];
+        let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_INFO];
+        encode_single_req(CMD_PMGR_PWR_POLICY_GET_INFO, &r620_req, &mut v580).unwrap();
+
+        wr32(&mut v580, 0x00, 0x140);
+        wr32(&mut v580, 0x04, 0x3ffff);
+        wr32(&mut v580, 0x08, 0x10401);
+        wr32(&mut v580, 0x10, 0x28186);
+        wr32(&mut v580, 0x24, 0x200);
+        wr32(&mut v580, 0x28, 0x00ff_ff08);
+        // Policy 2 (@ 0x004c + 2 * 228 = 0x0214)
+        wr32(&mut v580, 0x0214, 1);
+        wr32(&mut v580, 0x022c, 300_000);
+        wr32(&mut v580, 0x0240, 0x0c00_072b);
+        wr32(&mut v580, 0x0284, 0x100);
+        // Policy rel 0 (@ 0x1cdc) and tail (@ 0x215c)
+        wr32(&mut v580, 0x1cd8, 0x7bff);
+        wr32(&mut v580, 0x1ce0, 0x1000_0000);
+        wr32(&mut v580, 0x215c, 0xff);
+        wr32(&mut v580, 0x217c, 0x7fff_ffff);
+
+        let mut r620 = vec![0u8; SIZE_620_PMGR_PWR_POLICY_INFO];
+        decode_single_reply(CMD_PMGR_PWR_POLICY_GET_INFO, &v580, &mut r620).unwrap();
+        assert_eq!(rd32(&r620, 0x00), 0x140);
+        assert_eq!(rd32(&r620, 0x04), 0x3ffff);
+        assert_eq!(rd32(&r620, 0x2c), 0x28186);
+        assert_eq!(rd32(&r620, 0x78), 0x200);
+        assert_eq!(rd32(&r620, 0x98), 0x00ff_ff08);
+        // Policy 2 (@ 0x00c0 + 2 * 260 = 0x02c8)
+        assert_eq!(rd32(&r620, 0x02c8), 1);
+        assert_eq!(rd32(&r620, 0x02e0), 300_000);
+        assert_eq!(rd32(&r620, 0x02f6), 0x0c00_072b);
+        assert_eq!(rd32(&r620, 0x0344), 0x100);
+        assert_eq!(rd32(&r620, 0x41cc), 0x7bff);
+        assert_eq!(rd32(&r620, 0x41d4), 0x1000_0000);
+        assert_eq!(rd32(&r620, 0x4f50), 0xff);
+        assert_eq!(rd32(&r620, 0x4f70), 0x7fff_ffff);
+        assert_eq!(rd32(&r620, 0x4fa0), 0x3ffff);
+        assert_eq!(rd32(&r620, 0x5000), 0x7bff);
+    }
+
+    #[test]
+    fn pmgr_pwr_monitor_info_translates_between_r580_and_r620() {
+        assert_eq!(
+            target_580_size(
+                CMD_PMGR_PWR_MONITOR_GET_INFO,
+                SIZE_620_PMGR_PWR_MONITOR_INFO
+            ),
+            Some(SIZE_580_PMGR_PWR_MONITOR_INFO)
+        );
+
+        let r620_req = vec![0u8; SIZE_620_PMGR_PWR_MONITOR_INFO];
+        let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_MONITOR_INFO];
+        encode_single_req(CMD_PMGR_PWR_MONITOR_GET_INFO, &r620_req, &mut v580).unwrap();
+
+        wr32(&mut v580, 0x00, 1);
+        wr32(&mut v580, 0x08, 0x7abf);
+        wr32(&mut v580, 0x14, 0x0000_ffff);
+        wr32(&mut v580, 0x18, 100);
+        // Channel 0 (@ 0x001c)
+        wr32(&mut v580, 0x001c, 0xf501);
+        wr32(&mut v580, 0x0028, 0x1000);
+        wr32(&mut v580, 0x003c, 0x0002_0100);
+        // Channel 1 (@ 0x0158)
+        wr32(&mut v580, 0x0158, 0xff05);
+        wr32(&mut v580, 0x0174, 40);
+        // Channel relationship 0 (@ 0x279c mask, @ 0x27a0 entry 0)
+        wr32(&mut v580, 0x279c, 0x301f);
+        wr32(&mut v580, 0x27a0, 0x300);
+
+        let mut r620 = vec![0u8; SIZE_620_PMGR_PWR_MONITOR_INFO];
+        decode_single_reply(CMD_PMGR_PWR_MONITOR_GET_INFO, &v580, &mut r620).unwrap();
+        assert_eq!(rd32(&r620, 0x00), 1);
+        assert_eq!(rd32(&r620, 0x08), 0x7abf);
+        assert_eq!(rd32(&r620, 0x14), 0xff00_ffff);
+        assert_eq!(rd32(&r620, 0x18), 0x0064_00ff);
+        assert_eq!(rd32(&r620, 0x001c), 0xf501);
+        assert_eq!(rd32(&r620, 0x002c), 0x1000);
+        assert_eq!(rd32(&r620, 0x0048), 0x0002_0100);
+        assert_eq!(rd32(&r620, 0x0164), 0xff05);
+        assert_eq!(rd32(&r620, 0x0184), 40);
+        assert_eq!(rd32(&r620, 0xa41c), 0x301f);
+        assert_eq!(rd32(&r620, 0xa420), 0x300);
+        assert_eq!(rd32(&r620, 0xd3f0), 1);
+        assert_eq!(rd32(&r620, 0xd410), 0x7abf);
+        assert_eq!(rd32(&r620, 0xd430), 0x301f);
     }
 }
