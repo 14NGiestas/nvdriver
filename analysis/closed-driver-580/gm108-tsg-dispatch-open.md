@@ -251,12 +251,12 @@ encoding. `NV_PFIFO_ENG_RUNLIST(0)` `LENGTH` reading 17 after two 9-entry submit
 other open observation worth checking (a possible resubmission with fewer entries).
 
 A per-submit trace (`0x524c4000 + slot` = runlist << 16 | entry count) was added, and
-since the 2026-12-08 system rebuild no CUDA run has reached `runlist_submit` at all
-(`cuCtxCreate_v2` returns `999` immediately, `INTR_0` clean, eight channels bound at
-teardown). Before the rebuild the runs submitted runlists and hung in the userspace
-USERD wait. So the current failure mode depends on system state outside the driver -
-compare a post-rebuild run against a pre-rebuild one before drawing further conclusions
-from the submit path.
+recent runs have not reached `runlist_submit` at all (`cuCtxCreate_v2` returns `999`
+immediately with no nonzero RM/UVM status logged, `INTR_0` clean, eight channels bound at
+teardown), while earlier runs submitted runlists and hung in the userspace USERD wait.
+Both outcomes are consistent with a channel that never runs (libcuda's wait path either
+spins or times out), so treat the submit-path observations as intermittent rather than
+attributing them to the 2026-12-08 system rebuild - the root cause is unchanged.
 
 ## Tooling
 
