@@ -71,9 +71,11 @@ for tok in \$(cat /proc/cmdline); do
     esac
 done
 
-if [ -z "\$STAGE" ]; then
-    exit 0
-fi
+case "\$STAGE" in
+    "") exit 0 ;;
+    stage1|stage2) ;;
+    *) echo "nvidia-rs-boot: unknown stage '\$STAGE'" >&2; exit 1 ;;
+esac
 
 KVER="\$(uname -r)"
 MOD_DIR="/lib/modules/\${KVER}/updates/nvidia-rs"

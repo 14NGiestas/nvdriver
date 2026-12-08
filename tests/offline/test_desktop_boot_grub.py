@@ -67,10 +67,40 @@ class DesktopBootGrubTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.boot_loader = (work / "sbin/nvidia-rs-boot.sh").read_text()
             entries = (work / "etc/grub.d/42_nvidia_rs").read_text()
             linux_lines = [line for line in entries.splitlines() if line.startswith("\tlinux\t")]
             self.assertEqual(len(linux_lines), 2, entries)
             return linux_lines
+
+    def test_unknown_boot_stage_is_rejected_before_driver_setup(self):
+        self.install("")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "cmdline").write_text("root=/dev/mock nv_rs_desktop=stgae2\n")
+            (work / "boot.sh").write_text(self.boot_loader)
+            (work / "hooks.sh").write_text(
+                "modprobe() { echo modprobe >> /work/operations; }\n"
+                "insmod() { echo insmod >> /work/operations; }\n"
+                "modinfo() { echo fixture; }\n"
+            )
+            (work / "run").mkdir()
+            result = subprocess.run(
+                [shutil.which("bwrap"), "--unshare-all", "--uid", "0", "--gid", "0",
+                 "--die-with-parent", "--cap-drop", "ALL",
+                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                 "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                 "--dev", "/dev", "--dir", "/sys", "--dir", "/proc",
+                 "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
+                 "--bind", tmp, "/work", "--bind", str(work / "run"), "/run",
+                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+                 "--setenv", "BASH_ENV", "/work/hooks.sh", "/bin/bash", "/work/boot.sh"],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((work / "operations").exists(), result.stderr)
+            self.assertFalse((work / "run/modprobe.d/nvidia-rs-mask.conf").exists())
+            self.assertIn("unknown stage 'stgae2'", result.stderr)
 
     def test_optional_kernel_command_lines(self):
         for defaults, expected in (
