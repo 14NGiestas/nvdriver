@@ -281,7 +281,7 @@ pub fn parse_dtd(
     }
 }
 
-/// Synthesizes CVT-reduced-blanking-style VESA timings for EDID Standard Timing entries.
+/// Resolves assigned DMT rasters and synthesizes timings for the remaining standard codes.
 fn synthesize_standard_timing(
     hdisplay: u32,
     vdisplay: u32,
@@ -292,13 +292,80 @@ fn synthesize_standard_timing(
     if hdisplay < 320 || vdisplay < 200 || !(24..=240).contains(&refresh_hz) {
         return None;
     }
-    let hsync_start = hdisplay + 48;
-    let hsync_end = hsync_start + 32;
-    let htotal = hdisplay + 160;
-    let vsync_start = vdisplay + 3;
-    let vsync_end = vsync_start + 6;
-    let vtotal = vdisplay + 32;
-    let pclk_khz = (((htotal as u64) * (vtotal as u64) * (refresh_hz as u64)) / 1000) as u32;
+    // VESA DMT 1.0 rev. 13. Only modes assigned a two-byte Standard Timing ID
+    // use these fixed timings. Each row gives the pixel clock (kHz), horizontal
+    // sync start/end/total, vertical sync start/end/total and sync polarities.
+    const PP: u32 = MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC;
+    const NN: u32 = MODE_FLAG_NHSYNC | MODE_FLAG_NVSYNC;
+    const NP: u32 = MODE_FLAG_NHSYNC | MODE_FLAG_PVSYNC;
+    let (pclk_khz, hsync_start, hsync_end, htotal, vsync_start, vsync_end, vtotal, flags) =
+        match (hdisplay, vdisplay, refresh_hz) {
+            (640, 400, 85) => (31_500, 672, 736, 832, 401, 404, 445, NP),
+            // NVKMS's DMT lookup differs from its established VGA timing.
+            (640, 480, 60) => (25_180, 648, 744, 800, 482, 484, 525, NN),
+            (640, 480, 72) => (31_500, 664, 704, 832, 489, 492, 520, NN),
+            (640, 480, 75) => (31_500, 656, 720, 840, 481, 484, 500, NN),
+            (640, 480, 85) => (36_000, 696, 752, 832, 481, 484, 509, NN),
+            (800, 600, 60) => (40_000, 840, 968, 1056, 601, 605, 628, PP),
+            (800, 600, 72) => (50_000, 856, 976, 1040, 637, 643, 666, PP),
+            (800, 600, 75) => (49_500, 816, 896, 1056, 601, 604, 625, PP),
+            (800, 600, 85) => (56_250, 832, 896, 1048, 601, 604, 631, PP),
+            (1024, 768, 60) => (65_000, 1048, 1184, 1344, 771, 777, 806, NN),
+            (1024, 768, 70) => (75_000, 1048, 1184, 1328, 771, 777, 806, NN),
+            (1024, 768, 75) => (78_750, 1040, 1136, 1312, 769, 772, 800, PP),
+            (1024, 768, 85) => (94_500, 1072, 1168, 1376, 769, 772, 808, PP),
+            (1152, 864, 75) => (108_000, 1216, 1344, 1600, 865, 868, 900, PP),
+            (1280, 720, 60) => (74_250, 1390, 1430, 1650, 725, 730, 750, PP),
+            (1280, 800, 60) => (83_500, 1352, 1480, 1680, 803, 809, 831, NP),
+            (1280, 800, 75) => (106_500, 1360, 1488, 1696, 803, 809, 838, NP),
+            (1280, 800, 85) => (122_500, 1360, 1496, 1712, 803, 809, 843, NP),
+            (1280, 960, 60) => (108_000, 1376, 1488, 1800, 961, 964, 1000, PP),
+            (1280, 960, 85) => (148_500, 1344, 1504, 1728, 961, 964, 1011, PP),
+            (1280, 1024, 60) => (108_000, 1328, 1440, 1688, 1025, 1028, 1066, PP),
+            (1280, 1024, 75) => (135_000, 1296, 1440, 1688, 1025, 1028, 1066, PP),
+            (1280, 1024, 85) => (157_500, 1344, 1504, 1728, 1025, 1028, 1072, PP),
+            (1400, 1050, 60) => (121_750, 1488, 1632, 1864, 1053, 1057, 1089, NP),
+            (1400, 1050, 75) => (156_000, 1504, 1648, 1896, 1053, 1057, 1099, NP),
+            (1400, 1050, 85) => (179_500, 1504, 1656, 1912, 1053, 1057, 1105, NP),
+            (1440, 900, 60) => (106_500, 1520, 1672, 1904, 903, 909, 934, NP),
+            (1440, 900, 75) => (136_750, 1536, 1688, 1936, 903, 909, 942, NP),
+            (1440, 900, 85) => (157_000, 1544, 1696, 1952, 903, 909, 948, NP),
+            (1600, 900, 60) => (108_000, 1624, 1704, 1800, 901, 904, 1000, PP),
+            (1600, 1200, 60) => (162_000, 1664, 1856, 2160, 1201, 1204, 1250, PP),
+            (1600, 1200, 65) => (175_500, 1664, 1856, 2160, 1201, 1204, 1250, PP),
+            (1600, 1200, 70) => (189_000, 1664, 1856, 2160, 1201, 1204, 1250, PP),
+            (1600, 1200, 75) => (202_500, 1664, 1856, 2160, 1201, 1204, 1250, PP),
+            (1600, 1200, 85) => (229_500, 1664, 1856, 2160, 1201, 1204, 1250, PP),
+            (1680, 1050, 60) => (146_250, 1784, 1960, 2240, 1053, 1059, 1089, NP),
+            (1680, 1050, 75) => (187_000, 1800, 1976, 2272, 1053, 1059, 1099, NP),
+            (1680, 1050, 85) => (214_750, 1808, 1984, 2288, 1053, 1059, 1105, NP),
+            (1792, 1344, 60) => (204_750, 1920, 2120, 2448, 1345, 1348, 1394, NP),
+            (1792, 1344, 75) => (261_000, 1888, 2104, 2456, 1345, 1348, 1417, NP),
+            (1856, 1392, 60) => (218_250, 1952, 2176, 2528, 1393, 1396, 1439, NP),
+            (1856, 1392, 75) => (288_000, 1984, 2208, 2560, 1393, 1396, 1500, NP),
+            (1920, 1080, 60) => (148_500, 2008, 2052, 2200, 1084, 1089, 1125, PP),
+            (1920, 1200, 60) => (193_250, 2056, 2256, 2592, 1203, 1209, 1245, NP),
+            (1920, 1200, 75) => (245_250, 2056, 2264, 2608, 1203, 1209, 1255, NP),
+            (1920, 1200, 85) => (281_250, 2064, 2272, 2624, 1203, 1209, 1262, NP),
+            (1920, 1440, 60) => (234_000, 2048, 2256, 2600, 1441, 1444, 1500, NP),
+            (1920, 1440, 75) => (297_000, 2064, 2288, 2640, 1441, 1444, 1500, NP),
+            (2048, 1152, 60) => (162_000, 2074, 2154, 2250, 1153, 1156, 1200, PP),
+            _ => {
+                let ht = hdisplay + 160;
+                let vt = vdisplay + 32;
+                let clock = (u64::from(ht) * u64::from(vt) * u64::from(refresh_hz) / 1000) as u32;
+                (
+                    clock,
+                    hdisplay + 48,
+                    hdisplay + 80,
+                    ht,
+                    vdisplay + 3,
+                    vdisplay + 9,
+                    vt,
+                    MODE_FLAG_PHSYNC | MODE_FLAG_NVSYNC,
+                )
+            }
+        };
     let timing = NvkmsModeTiming {
         pixel_clock_khz: pclk_khz,
         hdisplay,
@@ -309,7 +376,7 @@ fn synthesize_standard_timing(
         vsync_start,
         vsync_end,
         vtotal,
-        flags: MODE_FLAG_PHSYNC | MODE_FLAG_NVSYNC,
+        flags,
         width_mm: w_mm,
         height_mm: h_mm,
         refresh_mhz: compute_refresh_mhz(pclk_khz, htotal, vtotal),
@@ -1297,5 +1364,68 @@ mod tests {
             assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
             assert_eq!((mode.hdisplay, mode.vdisplay), (1280, height));
         }
+    }
+
+    #[test]
+    fn standard_and_established_vga_keep_their_distinct_rasters() {
+        let mut edid = [0u8; 128];
+        edid[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        edid[18..20].copy_from_slice(&[1, 4]);
+        edid[35] = 0x20; // Established 640x480 at 60 Hz
+        edid[38..54].fill(0x01);
+        edid[38..40].copy_from_slice(&[0x31, 0x40]); // Standard 640x480 at 60 Hz
+        edid[127] = edid[..127].iter().fold(0u8, |sum, &b| sum.wrapping_sub(b));
+
+        let mut mode = NvkmsModeTiming::default();
+        for (index, clock, hstart, hend, vstart, vend, refresh) in [
+            (0, 25_180, 648, 744, 482, 484, 59_952),
+            (1, 25_175, 656, 752, 490, 492, 59_940),
+        ] {
+            assert_eq!(validate_mode_index_from_edid(&edid, index, &mut mode), 0);
+            assert_eq!((mode.hdisplay, mode.vdisplay), (640, 480));
+            assert_eq!((mode.htotal, mode.vtotal), (800, 525));
+            assert_eq!(mode.flags, MODE_FLAG_NHSYNC | MODE_FLAG_NVSYNC);
+            assert_eq!(
+                (
+                    mode.pixel_clock_khz,
+                    mode.hsync_start,
+                    mode.hsync_end,
+                    mode.vsync_start,
+                    mode.vsync_end,
+                    mode.refresh_mhz
+                ),
+                (clock, hstart, hend, vstart, vend, refresh)
+            );
+        }
+        assert_eq!(validate_mode_index_from_edid(&edid, 2, &mut mode), 1);
+    }
+
+    #[test]
+    fn standard_timing_uses_the_assigned_dmt_raster() {
+        let mut edid = virtual_edid();
+        edid[35..126].fill(0);
+        edid[38..40].copy_from_slice(&[0x81, 0x8f]); // DMT 0x24
+        edid[127] = edid[..127].iter().fold(0u8, |sum, &b| sum.wrapping_sub(b));
+        let mut mode = NvkmsModeTiming::default();
+        assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+        assert_eq!(mode.pixel_clock_khz, 135_000);
+        assert_eq!(
+            [mode.hdisplay, mode.hsync_start, mode.hsync_end, mode.htotal],
+            [1280, 1296, 1440, 1688]
+        );
+        assert_eq!(
+            [mode.vdisplay, mode.vsync_start, mode.vsync_end, mode.vtotal],
+            [1024, 1025, 1028, 1066]
+        );
+        assert_eq!(mode.flags, MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC);
+        assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
+
+        // The DMT 0x10 standard code and established bit describe one identical mode.
+        edid[38..40].copy_from_slice(&[0x61, 0x40]);
+        edid[36] = 0x08;
+        edid[127] = edid[..127].iter().fold(0u8, |sum, &b| sum.wrapping_sub(b));
+        assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+        assert_eq!(mode.pixel_clock_khz, 65_000);
+        assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
     }
 }
