@@ -316,6 +316,7 @@ MODULE_PARM_DESC(max_alloc_mb,
 #define NV0073_CMD_SYSTEM_GET_NUM_HEADS       0x00730102U
 #define NV0073_CMD_SYSTEM_GET_SUPPORTED       0x00730107U
 #define NV0073_CMD_SYSTEM_GET_CONNECT_STATE   0x00730108U
+#define NV0073_CMD_SYSTEM_GET_BOOT_DISPLAYS   0x0073011eU
 #define NV0073_CMD_SPECIFIC_GET_TYPE          0x00730240U
 #define NV0073_CMD_SPECIFIC_GET_EDID_V2       0x00730245U
 #define NV0073_CMD_SPECIFIC_GET_CONNECTOR     0x00730250U
@@ -665,6 +666,7 @@ struct nv_rs_kms_device {
 	bool win_ready[NV_RS_KMS_MAX_HEADS];
 	bool cursor_ready[NV_RS_KMS_MAX_HEADS];
 	u32 num_heads;
+	u32 boot_display_mask;
 	int hotplug_irq_slot;
 	struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 	struct list_head mem_list;
@@ -1021,6 +1023,19 @@ static u32 kms_find_device_instance(u32 gpu_id)
 	return inst;
 }
 
+static u32 kms_get_boot_displays(u32 h_client)
+{
+	struct {
+		u32 sub_device_instance;
+		u32 boot_display_mask;
+	} params = { 0 };
+
+	if (kms_rm_control(h_client, NV_KMS_H_DISP_COMMON,
+			   NV0073_CMD_SYSTEM_GET_BOOT_DISPLAYS, &params, sizeof(params)) != 0)
+		return 0;
+	return params.boot_display_mask;
+}
+
 static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 {
 	u32 h_client = 0;
@@ -1074,6 +1089,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 			    &heads_p, sizeof(heads_p));
 	if (st == 0 && heads_p.num_heads > 0 && heads_p.num_heads <= NV_RS_KMS_MAX_HEADS)
 		dev->num_heads = heads_p.num_heads;
+	dev->boot_display_mask = kms_get_boot_displays(h_client);
 
 	head_count = dev->num_heads ? dev->num_heads : dev->caps.max_heads;
 	if (head_count == 0 || head_count > NV_RS_KMS_MAX_HEADS)
@@ -4409,6 +4425,7 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 	if (kms_dev) {
 		int qrc = kms_query_connectors(kms_dev, conns, NV_RS_KMS_MAX_CONNECTORS, &num_conns);
 
+		boot_dpys = kms_dev->boot_display_mask;
 		kms_close_device(kms_dev);
 		kms_dev = NULL;
 		mutex_lock(&f->lock);
@@ -4442,8 +4459,6 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 		u32 conn_h = i + 1u;
 
 		valid_dpys |= conns[i].dpy_id;
-		if (conns[i].connected && boot_dpys == 0)
-			boot_dpys = conns[i].dpy_id;
 		memcpy(reply + 0x14u + i * 4u, &conn_h, sizeof(conn_h));
 	}
 	kfree(conns);
