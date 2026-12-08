@@ -16,6 +16,7 @@ import atexit
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import shlex
@@ -1802,6 +1803,11 @@ def parse_vkpeak_metrics(section_text: str) -> dict[str, object]:
                 bandwidth_gbps[metric] = val
     return {
         "device": selected_device or listed_device,
+        "measured": any(
+            math.isfinite(value) and value > 0
+            for metrics in (gflops, giops, bandwidth_gbps)
+            for value in metrics.values()
+        ),
         "gflops": gflops,
         "giops": giops,
         "bandwidth_gbps": bandwidth_gbps,
@@ -2930,6 +2936,7 @@ def main() -> int:
             and smi_rc == 0
             and vkinfo_rc == 0
             and vkpeak_rc == 0
+            and vkpeak_parsed["measured"]
             and vulkan_nvidia_ok
             and gl_ok
             and vkmark_ok

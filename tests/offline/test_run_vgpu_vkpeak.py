@@ -207,6 +207,55 @@ VKMARK_RC=0
         self.assertIn("dlopen|cannot open shared object|undefined symbol|failed to load", gpu_script)
         self.assertIn("VKMARK_HAD_EXEC_ERROR=1", gpu_script)
 
+    def test_gpu_verdict_requires_a_measured_vkpeak_workload(self) -> None:
+        serial = """VGPU_VKPEAK_BOOT_OK
+NVIDIA_ICD_JSON=/usr/share/vulkan/icd.d/nvidia_icd.json
+MODPROBE_NVIDIA_RC=0
+NVIDIA_SMI_RC=0
+=== SECTION:VULKANINFO ===
+deviceName = NVIDIA GeForce RTX 3060
+VULKANINFO_RC=0
+=== SECTION:VKPEAK ===
+device = NVIDIA GeForce RTX 3060
+{}
+VKPEAK_RC=0
+RMMOD_NVIDIA_RC=0
+VGPU_VKPEAK_GPU_DONE
+"""
+        cases = [
+            ("", False),
+            ("fp8-matrix = 0.00 GFLOPS", False),
+            ("fp8-matrix = 0.00 GFLOPS\nfp32-scalar = 833.12 GFLOPS", True),
+            ("int32-scalar = 225.65 GIOPS", True),
+            ("copy-d2d = 12.34 GBPS", True),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            report = root / "report.json"
+            with (
+                mock.patch.object(harness, "OUT_BASE", root),
+                mock.patch.object(harness, "ensure_vkpeak", return_value=root / "vkpeak"),
+                mock.patch.object(harness, "require_guest_python3"),
+                mock.patch.object(harness, "find_kernel", return_value=(root / "kernel", "test")),
+                mock.patch.object(harness, "collect_9p_kmods", return_value=[]),
+                mock.patch.object(harness, "build_initramfs", return_value=root / "initramfs"),
+                mock.patch.object(harness, "resolve_vfio_group", return_value=7),
+                mock.patch.object(harness, "acquire_vfio_group_lock"),
+                mock.patch.object(harness, "ensure_vfio_bound"),
+                mock.patch.object(harness, "ensure_qemu_exited"),
+                mock.patch.object(harness.os, "access", return_value=True),
+                mock.patch.object(harness.subprocess, "Popen") as popen,
+                mock.patch.object(sys, "argv", ["harness", "--vfio-bdf", "0000:01:00.0", "--json-out", str(report)]),
+                redirect_stdout(io.StringIO()),
+            ):
+                proc = popen.return_value
+                proc.returncode = 0
+                for metrics, passed in cases:
+                    with self.subTest(metrics=metrics):
+                        proc.communicate.return_value = (serial.format(metrics), "")
+                        self.assertEqual(harness.main(), 0 if passed else 1)
+                        self.assertEqual(json.loads(report.read_text())["passed"], passed)
+
     def test_default_qemu_timeout_covers_full_suite_and_fallbacks(self) -> None:
         full_budget = harness.compute_default_qemu_timeout(
             mode="vfio",
