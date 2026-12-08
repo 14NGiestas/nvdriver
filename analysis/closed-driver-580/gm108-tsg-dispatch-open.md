@@ -315,6 +315,27 @@ nvidia_rs did not change the immediate `cuCtxCreate_v2 = 999`, so that failure i
 "first load after boot" trap described on #856. This also gives a way to capture stock
 baseline traces on real GM108 hardware for parity work.
 
+## ROOT-CAUSE LEAD: context buffer size reply (0x20801218)
+
+With the stock 580 driver now running on this GM108, the full RM control sequences
+of a WORKING context creation and ours were captured with a gdb syscall tracer and
+aligned (deduped entry stops; the traces agree for 54 controls after one extra early
+control on our side, `0x503c0102`). The first meaningful divergence is the reply to
+`0x20801218` (context buffer sizes):
+
+- stock: object `...19` -> word2 = `0x2fc000` (3 MiB)
+- ours:  object `...1a` -> word2 = `0x17000` (94 KiB)
+
+libcuda then abandons: ours' next and final control is `0x20800146`
+(`RELEASE_COMPUTE_MODE_RESERVATION`, the abort path), while stock proceeds to
+`0xa06c0101` (TSG schedule) and four `0xa06f0103` channel schedules.
+
+Cause: the FECS size discovery in `adapter_start.rs` (~line 2250) queries only method
+`0x10` (main) and the engine hardcodes a second `0x1000` buffer, whereas `_nv033633rm`
+queries four methods (`0x10`, `0x16`, `0x25`, `0x1a`). Ours reported MAIN = `0x16000`,
+which is implausibly small. Next: REA `_nv033633rm` for the four size queries, mailbox
+registers and units, then build the full context buffer list.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
