@@ -6541,9 +6541,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             device,
         };
         let (client, handle) = (object.client, object.handle);
+        if cmd == channel::CMD_SCHEDULE {
+            let kind_code = match entry.kind {
+                Kind::ChannelGroup => 1u32,
+                Kind::Channel => 2,
+                Kind::Device => 3,
+                Kind::Subdevice => 4,
+                _ => 9,
+            };
+            self.engine.note_schedule(entry.gpu_id, kind_code, 4);
+        }
         let st =
             match (entry.kind, cmd) {
                 (Kind::ChannelGroup, channel::CMD_SCHEDULE) => {
+                    self.engine.note_schedule(entry.gpu_id, 0xffff, 3);
                     classes
                         .channels
                         .schedule(&mut *self.engine, &view, client, handle, params)
