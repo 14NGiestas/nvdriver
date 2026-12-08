@@ -60,6 +60,17 @@ def _require(condition, message):
         raise AssertionError(message)
 
 
+def _check_gemm(label, output, expected_at, tolerance=1e-2):
+    largest_error = 0.0
+    for i, actual in enumerate(output):
+        expected = expected_at(i)
+        error = abs(actual - expected)
+        if not error < tolerance:
+            raise AssertionError(f"{label} C[{i}]={actual}, expected {expected}")
+        largest_error = max(largest_error, error)
+    return largest_error
+
+
 class CUipcMemHandle(ctypes.Structure):
     _fields_ = [("reserved", ctypes.c_uint8 * 64)]
 
@@ -89,37 +100,39 @@ class CUmemAccessDesc(ctypes.Structure):
     _fields_ = [("location", CUmemLocation), ("flags", ctypes.c_int)]
 
 
+def _acquire(stack, create, destroy, *args):
+    handle = ctypes.c_void_p()
+    _checked_call(create, ctypes.byref(handle), *args)
+    stack.callback(destroy, handle)
+    return handle
+
+
 def _mp_worker(idx, q):
     try:
         rt = _find_lib(("libcudart.so.12", "libcudart.so"))
         blas = _find_lib(("libcublas.so.12", "libcublas.so"))
         _checked_call(rt.cudaSetDevice, 0)
-        h = ctypes.c_void_p()
-        _checked_call(blas.cublasCreate_v2, ctypes.byref(h))
-        n = 128
-        sz = n * n * 4
-        d_a, d_b, d_c = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
-        _checked_call(rt.cudaMalloc, ctypes.byref(d_a), sz)
-        _checked_call(rt.cudaMalloc, ctypes.byref(d_b), sz)
-        _checked_call(rt.cudaMalloc, ctypes.byref(d_c), sz)
-        val = float(idx + 2)
-        h_a = (ctypes.c_float * (n * n))(*[val] * (n * n))
-        h_b = (ctypes.c_float * (n * n))(*[1.0] * (n * n))
-        h_c = (ctypes.c_float * (n * n))()
-        _checked_call(rt.cudaMemcpy, d_a, h_a, sz, 1)
-        _checked_call(rt.cudaMemcpy, d_b, h_b, sz, 1)
-        alpha, beta = ctypes.c_float(1.0), ctypes.c_float(0.0)
-        _checked_call(
-            blas.cublasSgemm_v2,
-            h, 0, 0, n, n, n, ctypes.byref(alpha), d_a, n, d_b, n, ctypes.byref(beta), d_c, n
-        )
-        _checked_call(rt.cudaDeviceSynchronize)
-        _checked_call(rt.cudaMemcpy, h_c, d_c, sz, 2)
-        _require(abs(h_c[0] - val * n) < 1e-2, f"worker {idx}: C0={h_c[0]}")
-        rt.cudaFree(d_a)
-        rt.cudaFree(d_b)
-        rt.cudaFree(d_c)
-        blas.cublasDestroy_v2(h)
+        with ExitStack() as resources:
+            h = _acquire(resources, blas.cublasCreate_v2, blas.cublasDestroy_v2)
+            n = 128
+            sz = n * n * 4
+            d_a = _acquire(resources, rt.cudaMalloc, rt.cudaFree, sz)
+            d_b = _acquire(resources, rt.cudaMalloc, rt.cudaFree, sz)
+            d_c = _acquire(resources, rt.cudaMalloc, rt.cudaFree, sz)
+            val = float(idx + 2)
+            h_a = (ctypes.c_float * (n * n))(*[val] * (n * n))
+            h_b = (ctypes.c_float * (n * n))(*[1.0] * (n * n))
+            h_c = (ctypes.c_float * (n * n))()
+            _checked_call(rt.cudaMemcpy, d_a, h_a, sz, 1)
+            _checked_call(rt.cudaMemcpy, d_b, h_b, sz, 1)
+            alpha, beta = ctypes.c_float(1.0), ctypes.c_float(0.0)
+            _checked_call(
+                blas.cublasSgemm_v2,
+                h, 0, 0, n, n, n, ctypes.byref(alpha), d_a, n, d_b, n, ctypes.byref(beta), d_c, n
+            )
+            _checked_call(rt.cudaDeviceSynchronize)
+            _checked_call(rt.cudaMemcpy, h_c, d_c, sz, 2)
+            _check_gemm(f"worker {idx}", h_c, lambda _: val * n)
         q.put((idx, "OK", h_c[0]))
     except Exception as exc:
         q.put((idx, f"ERR:{exc}", 0.0))
@@ -185,50 +198,44 @@ def main():
             failures.append((name, str(exc)))
 
     def test_cublas_gemms():
-        h = ctypes.c_void_p()
-        _checked_call(blas.cublasCreate_v2, ctypes.byref(h))
-        n = 128
-        sz32, sz16 = n * n * 4, n * n * 2
-        d_a, d_b, d_c = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
-        d_a16, d_b16 = ctypes.c_void_p(), ctypes.c_void_p()
-        for p, s in ((d_a, sz32), (d_b, sz32), (d_c, sz32), (d_a16, sz16), (d_b16, sz16)):
-            _checked_call(rt.cudaMalloc, ctypes.byref(p), s)
-        h_a = (ctypes.c_float * (n * n))(*[1.0 if (i // n) == (i % n) else 0.0 for i in range(n * n)])
-        h_b = (ctypes.c_float * (n * n))(*[float((i % 17) - 8) for i in range(n * n)])
-        h_c = (ctypes.c_float * (n * n))()
-        _checked_call(rt.cudaMemcpy, d_a, h_a, sz32, 1)
-        _checked_call(rt.cudaMemcpy, d_b, h_b, sz32, 1)
-        a2, b0 = ctypes.c_float(2.0), ctypes.c_float(0.0)
-        _checked_call(blas.cublasSgemm_v2, h, 0, 0, n, n, n, ctypes.byref(a2), d_a, n, d_b, n, ctypes.byref(b0), d_c, n)
-        _checked_call(rt.cudaDeviceSynchronize)
-        _checked_call(rt.cudaMemcpy, h_c, d_c, sz32, 2)
-        err_f32 = max(abs(h_c[i] - 2.0 * h_b[i]) for i in range(n * n))
-        _require(err_f32 < 1e-4, f"FP32 SGEMM max error={err_f32}")
+        with ExitStack() as resources:
+            h = _acquire(resources, blas.cublasCreate_v2, blas.cublasDestroy_v2)
+            n = 128
+            sz32, sz16 = n * n * 4, n * n * 2
+            d_a, d_b, d_c = [_acquire(resources, rt.cudaMalloc, rt.cudaFree, sz32) for _ in range(3)]
+            d_a16, d_b16 = [_acquire(resources, rt.cudaMalloc, rt.cudaFree, sz16) for _ in range(2)]
+            h_a = (ctypes.c_float * (n * n))(*[1.0 if (i // n) == (i % n) else 0.0 for i in range(n * n)])
+            h_b = (ctypes.c_float * (n * n))(*[float((i % 17) - 8) for i in range(n * n)])
+            h_c = (ctypes.c_float * (n * n))()
+            _checked_call(rt.cudaMemcpy, d_a, h_a, sz32, 1)
+            _checked_call(rt.cudaMemcpy, d_b, h_b, sz32, 1)
+            a2, b0 = ctypes.c_float(2.0), ctypes.c_float(0.0)
+            _checked_call(blas.cublasSgemm_v2, h, 0, 0, n, n, n, ctypes.byref(a2), d_a, n, d_b, n, ctypes.byref(b0), d_c, n)
+            _checked_call(rt.cudaDeviceSynchronize)
+            _checked_call(rt.cudaMemcpy, h_c, d_c, sz32, 2)
+            err_f32 = _check_gemm("FP32 SGEMM", h_c, lambda i: 2.0 * h_b[i], 1e-4)
 
-        # FP16 Tensor Core (1.0 * 0.5 * N = 64.0)
-        a1 = ctypes.c_float(1.0)
-        h_a16 = (ctypes.c_uint16 * (n * n))(*[0x3C00] * (n * n))
-        h_b16 = (ctypes.c_uint16 * (n * n))(*[0x3800] * (n * n))
-        _checked_call(rt.cudaMemcpy, d_a16, h_a16, sz16, 1)
-        _checked_call(rt.cudaMemcpy, d_b16, h_b16, sz16, 1)
-        _checked_call(blas.cublasGemmEx, h, 0, 0, n, n, n, ctypes.byref(a1), d_a16, 2, n, d_b16, 2, n, ctypes.byref(b0), d_c, 0, n, 68, -1)
-        _checked_call(rt.cudaDeviceSynchronize)
-        _checked_call(rt.cudaMemcpy, h_c, d_c, sz32, 2)
-        _require(abs(h_c[0] - 0.5 * n) < 1e-2, f"FP16 GEMM C0={h_c[0]}")
+            # FP16 Tensor Core (1.0 * 0.5 * N = 64.0)
+            a1 = ctypes.c_float(1.0)
+            h_a16 = (ctypes.c_uint16 * (n * n))(*[0x3C00] * (n * n))
+            h_b16 = (ctypes.c_uint16 * (n * n))(*[0x3800] * (n * n))
+            _checked_call(rt.cudaMemcpy, d_a16, h_a16, sz16, 1)
+            _checked_call(rt.cudaMemcpy, d_b16, h_b16, sz16, 1)
+            _checked_call(blas.cublasGemmEx, h, 0, 0, n, n, n, ctypes.byref(a1), d_a16, 2, n, d_b16, 2, n, ctypes.byref(b0), d_c, 0, n, 68, -1)
+            _checked_call(rt.cudaDeviceSynchronize)
+            _checked_call(rt.cudaMemcpy, h_c, d_c, sz32, 2)
+            _check_gemm("FP16 GEMM", h_c, lambda _: 0.5 * n)
 
-        # BF16 Tensor Core (1.0 * 2.0 * N = 256.0)
-        h_abf = (ctypes.c_uint16 * (n * n))(*[0x3F80] * (n * n))
-        h_bbf = (ctypes.c_uint16 * (n * n))(*[0x4000] * (n * n))
-        _checked_call(rt.cudaMemcpy, d_a16, h_abf, sz16, 1)
-        _checked_call(rt.cudaMemcpy, d_b16, h_bbf, sz16, 1)
-        _checked_call(blas.cublasGemmEx, h, 0, 0, n, n, n, ctypes.byref(a1), d_a16, 14, n, d_b16, 14, n, ctypes.byref(b0), d_c, 0, n, 68, -1)
-        _checked_call(rt.cudaDeviceSynchronize)
-        _checked_call(rt.cudaMemcpy, h_c, d_c, sz32, 2)
-        _require(abs(h_c[0] - 2.0 * n) < 1e-2, f"BF16 GEMM C0={h_c[0]}")
+            # BF16 Tensor Core (1.0 * 2.0 * N = 256.0)
+            h_abf = (ctypes.c_uint16 * (n * n))(*[0x3F80] * (n * n))
+            h_bbf = (ctypes.c_uint16 * (n * n))(*[0x4000] * (n * n))
+            _checked_call(rt.cudaMemcpy, d_a16, h_abf, sz16, 1)
+            _checked_call(rt.cudaMemcpy, d_b16, h_bbf, sz16, 1)
+            _checked_call(blas.cublasGemmEx, h, 0, 0, n, n, n, ctypes.byref(a1), d_a16, 14, n, d_b16, 14, n, ctypes.byref(b0), d_c, 0, n, 68, -1)
+            _checked_call(rt.cudaDeviceSynchronize)
+            _checked_call(rt.cudaMemcpy, h_c, d_c, sz32, 2)
+            _check_gemm("BF16 GEMM", h_c, lambda _: 2.0 * n)
 
-        for p in (d_a, d_b, d_c, d_a16, d_b16):
-            rt.cudaFree(p)
-        blas.cublasDestroy_v2(h)
         return f"f32_err={err_f32:.1e} fp16_ok bf16_ok"
 
     def test_cublaslt():
@@ -238,41 +245,31 @@ def main():
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
         ]
-        h_lt = ctypes.c_void_p()
-        _checked_call(lt.cublasLtCreate, ctypes.byref(h_lt))
-        n = 128
-        sz = n * n * 4
-        d_a, d_b, d_c = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
-        for p in (d_a, d_b, d_c):
-            _checked_call(rt.cudaMalloc, ctypes.byref(p), sz)
-        h_a = (ctypes.c_float * (n * n))(*[2.0] * (n * n))
-        h_b = (ctypes.c_float * (n * n))(*[0.5] * (n * n))
-        h_c = (ctypes.c_float * (n * n))()
-        _checked_call(rt.cudaMemcpy, d_a, h_a, sz, 1)
-        _checked_call(rt.cudaMemcpy, d_b, h_b, sz, 1)
-        op_desc = ctypes.c_void_p()
-        _checked_call(lt.cublasLtMatmulDescCreate, ctypes.byref(op_desc), 68, 0)
-        a_desc, b_desc, c_desc = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
-        for d in (a_desc, b_desc, c_desc):
+        with ExitStack() as resources:
+            h_lt = _acquire(resources, lt.cublasLtCreate, lt.cublasLtDestroy)
+            n = 128
+            sz = n * n * 4
+            d_a, d_b, d_c = [_acquire(resources, rt.cudaMalloc, rt.cudaFree, sz) for _ in range(3)]
+            h_a = (ctypes.c_float * (n * n))(*[2.0] * (n * n))
+            h_b = (ctypes.c_float * (n * n))(*[0.5] * (n * n))
+            h_c = (ctypes.c_float * (n * n))()
+            _checked_call(rt.cudaMemcpy, d_a, h_a, sz, 1)
+            _checked_call(rt.cudaMemcpy, d_b, h_b, sz, 1)
+            op_desc = _acquire(resources, lt.cublasLtMatmulDescCreate, lt.cublasLtMatmulDescDestroy, 68, 0)
+            a_desc, b_desc, c_desc = [
+                _acquire(resources, lt.cublasLtMatrixLayoutCreate, lt.cublasLtMatrixLayoutDestroy,
+                         0, ctypes.c_uint64(n), ctypes.c_uint64(n), ctypes.c_int64(n))
+                for _ in range(3)
+            ]
+            alpha, beta = ctypes.c_float(1.0), ctypes.c_float(0.0)
             _checked_call(
-                lt.cublasLtMatrixLayoutCreate,
-                ctypes.byref(d), 0, ctypes.c_uint64(n), ctypes.c_uint64(n), ctypes.c_int64(n)
+                lt.cublasLtMatmul,
+                h_lt, op_desc, ctypes.byref(alpha), d_a, a_desc, d_b, b_desc,
+                ctypes.byref(beta), d_c, c_desc, d_c, c_desc, None, None, 0, None
             )
-        alpha, beta = ctypes.c_float(1.0), ctypes.c_float(0.0)
-        _checked_call(
-            lt.cublasLtMatmul,
-            h_lt, op_desc, ctypes.byref(alpha), d_a, a_desc, d_b, b_desc,
-            ctypes.byref(beta), d_c, c_desc, d_c, c_desc, None, None, 0, None
-        )
-        _checked_call(rt.cudaDeviceSynchronize)
-        _checked_call(rt.cudaMemcpy, h_c, d_c, sz, 2)
-        _require(abs(h_c[0] - float(n)) < 1e-2, f"cuBLASLt C0={h_c[0]}")
-        for d in (a_desc, b_desc, c_desc):
-            lt.cublasLtMatrixLayoutDestroy(d)
-        lt.cublasLtMatmulDescDestroy(op_desc)
-        lt.cublasLtDestroy(h_lt)
-        for p in (d_a, d_b, d_c):
-            rt.cudaFree(p)
+            _checked_call(rt.cudaDeviceSynchronize)
+            _checked_call(rt.cudaMemcpy, h_c, d_c, sz, 2)
+            _check_gemm("cuBLASLt", h_c, lambda _: float(n))
         return f"C0={h_c[0]}"
 
     def test_streams_events_pinned():
@@ -346,7 +343,7 @@ def main():
                 _checked_call(rt.cudaGraphLaunch, ge, s)
             _checked_call(rt.cudaStreamSynchronize, s)
             _checked_call(rt.cudaMemcpy, h_c, d_c, sz, 2)
-            _require(abs(h_c[0] - 5.0 * n) < 1e-2, f"graph replay C0={h_c[0]}")
+            _check_gemm("graph replay", h_c, lambda _: 5.0 * n)
             return f"replays=5 C0={h_c[0]}"
         finally:
             if capturing and s.value:
@@ -405,41 +402,34 @@ def main():
         return f"gran={sz}"
 
     def test_managed_memory_attach_and_kernel():
-        h = ctypes.c_void_p()
-        _checked_call(blas.cublasCreate_v2, ctypes.byref(h))
-        s = ctypes.c_void_p()
-        _checked_call(rt.cudaStreamCreate, ctypes.byref(s))
-        _checked_call(blas.cublasSetStream_v2, h, s)
-        n = 64
-        sz = n * n * 4
-        m_a, m_b, m_c = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
-        for p in (m_a, m_b, m_c):
-            _checked_call(rt.cudaMallocManaged, ctypes.byref(p), sz, 1)
-        # Exercise UVM_SET_RANGE_GROUP via cudaStreamAttachMemAsync (Single -> Global -> Host -> Global)
-        _checked_call(rt.cudaStreamAttachMemAsync, s, m_c, 0, 4)
-        _checked_call(rt.cudaStreamAttachMemAsync, s, m_c, 0, 1)
-        _checked_call(rt.cudaStreamAttachMemAsync, None, m_c, 0, 2)
-        _checked_call(rt.cudaStreamAttachMemAsync, None, m_c, 0, 1)
-        _checked_call(rt.cudaMemAdvise, m_a, sz, 3, 0)
-        _checked_call(rt.cudaMemAdvise, m_b, sz, 5, 0)
-        _checked_call(rt.cudaMemAdvise, m_a, sz, 1, 0)
-        a_a = (ctypes.c_float * (n * n)).from_address(m_a.value)
-        a_b = (ctypes.c_float * (n * n)).from_address(m_b.value)
-        a_c = (ctypes.c_float * (n * n)).from_address(m_c.value)
-        for i in range(n * n):
-            a_a[i] = 1.5
-            a_b[i] = 2.0
-            a_c[i] = 0.0
-        _checked_call(rt.cudaMemPrefetchAsync, m_a, sz, 0, s)
-        alpha, beta = ctypes.c_float(1.0), ctypes.c_float(0.0)
-        _checked_call(blas.cublasSgemm_v2, h, 0, 0, n, n, n, ctypes.byref(alpha), m_a, n, m_b, n, ctypes.byref(beta), m_c, n)
-        _checked_call(rt.cudaStreamSynchronize, s)
-        c0 = a_c[0]
-        _require(abs(c0 - 3.0 * n) < 1e-2, f"managed memory SGEMM C0={c0}")
-        for p in (m_a, m_b, m_c):
-            rt.cudaFree(p)
-        rt.cudaStreamDestroy(s)
-        blas.cublasDestroy_v2(h)
+        with ExitStack() as resources:
+            h = _acquire(resources, blas.cublasCreate_v2, blas.cublasDestroy_v2)
+            s = _acquire(resources, rt.cudaStreamCreate, rt.cudaStreamDestroy)
+            _checked_call(blas.cublasSetStream_v2, h, s)
+            n = 64
+            sz = n * n * 4
+            m_a, m_b, m_c = [_acquire(resources, rt.cudaMallocManaged, rt.cudaFree, sz, 1) for _ in range(3)]
+            # Exercise UVM_SET_RANGE_GROUP via cudaStreamAttachMemAsync (Single -> Global -> Host -> Global)
+            _checked_call(rt.cudaStreamAttachMemAsync, s, m_c, 0, 4)
+            _checked_call(rt.cudaStreamAttachMemAsync, s, m_c, 0, 1)
+            _checked_call(rt.cudaStreamAttachMemAsync, None, m_c, 0, 2)
+            _checked_call(rt.cudaStreamAttachMemAsync, None, m_c, 0, 1)
+            _checked_call(rt.cudaMemAdvise, m_a, sz, 3, 0)
+            _checked_call(rt.cudaMemAdvise, m_b, sz, 5, 0)
+            _checked_call(rt.cudaMemAdvise, m_a, sz, 1, 0)
+            a_a = (ctypes.c_float * (n * n)).from_address(m_a.value)
+            a_b = (ctypes.c_float * (n * n)).from_address(m_b.value)
+            a_c = (ctypes.c_float * (n * n)).from_address(m_c.value)
+            for i in range(n * n):
+                a_a[i] = 1.5
+                a_b[i] = 2.0
+                a_c[i] = 0.0
+            _checked_call(rt.cudaMemPrefetchAsync, m_a, sz, 0, s)
+            alpha, beta = ctypes.c_float(1.0), ctypes.c_float(0.0)
+            _checked_call(blas.cublasSgemm_v2, h, 0, 0, n, n, n, ctypes.byref(alpha), m_a, n, m_b, n, ctypes.byref(beta), m_c, n)
+            _checked_call(rt.cudaStreamSynchronize, s)
+            c0 = a_c[0]
+            _check_gemm("managed memory SGEMM", a_c, lambda _: 3.0 * n)
         return f"attach_ok C0={c0}"
 
     def test_memcpy2d_and_host_register():
