@@ -170,7 +170,9 @@ vtable slot is a hooked stub. It calls, in order and all with `(rdi=GPU, rsi=OBJ
 per-chip conditions in the HAL assignment code (each slot has many `.text` targets for
 different chips; e.g. `_nv055132rm` assigns `+0x660 = _nv054454rm` and
 `+0x668 = _nv054844rm` in one device-id range). Running the real HAL functions instead of
-stubs needs the BAR0 fixture wired into `_nv053907rm`/`_nv053912rm`.
+stubs needs the BAR0 fixture wired into `_nv053907rm`/`_nv053912rm` and the global HAL
+registry `_nv029075rm` initialized (the first real HAL function dereferences its `+0x1e0`
+table), i.e. essentially the module init state - the same conclusion as the owner tour.
 
 ## Tooling
 
