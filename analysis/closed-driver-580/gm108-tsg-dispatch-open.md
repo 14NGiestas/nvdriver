@@ -128,8 +128,11 @@ asked to schedule the first timeslice - or at an entry field the scheduler rejec
   that forward to `*(owner+0x18)` vtable slots `+0xa0` (channel) and `+0xb8` (TSG).
 - The same packed region also holds `_nv040062rm`, `_nv040063rm`, `_nv040064rm` and
   `_nv006169rm`; `_nv040063rm` decompiles to channel/engine setup (not a plain entry writer).
-- Next: follow `*(owner+0x18)` (the sub-object initialized by `_nv003389rm`) and identify
-  the real writer among those slots; all decompiled C is in `/tmp/nvrs-work/decomp_*.c`.
+- `_nv003389rm` (the sub-object init at owner+0x10) decompiles to a plain `return 0`, so
+  `*(owner+0x18)` is set elsewhere in `_nv006688rm` or later in the FIFO load.
+- Next: find the writer of owner+0x18 (grep the 39 KB `_nv028064rm`/owner-ctor C for
+  `+ 0x18` stores), then apply the thunk offsets to the real vtable; all decompiled C is in
+  `/tmp/nvrs-work/decomp_*.c`.
 
 ## Tooling
 
