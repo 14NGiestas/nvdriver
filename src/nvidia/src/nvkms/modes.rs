@@ -269,11 +269,9 @@ pub fn parse_dtd(
         flags,
         width_mm: if w_mm != 0 { w_mm } else { fallback_w_mm },
         height_mm: if h_mm != 0 { h_mm } else { fallback_h_mm },
-        refresh_mhz: compute_refresh_mhz(
-            pixel_clock_khz,
-            htotal,
-            if interlaced { vtotal / 2 } else { vtotal },
-        ),
+        // The odd full-frame total includes both half-lines. Count both fields
+        // in the numerator so integer division cannot discard a half-line.
+        refresh_mhz: compute_refresh_mhz(pixel_clock_khz * v_scale, htotal, vtotal),
         preferred: if preferred { 1 } else { 0 },
         source: MODE_SOURCE_EDID,
         pad: [0; 2],
@@ -1307,6 +1305,7 @@ mod tests {
         assert_eq!(m1080i.hdisplay, 1920);
         assert_eq!(m1080i.vdisplay, 1080);
         assert_eq!(m1080i.vtotal, 1125);
+        assert_eq!(m1080i.refresh_mhz, 60_000);
         assert_ne!(m1080i.flags & MODE_FLAG_INTERLACE, 0);
 
         // 3. CTA-861 Video Data Block VIC-only 4K60 (VIC 97) enumerates even when base block has 1080p60.
