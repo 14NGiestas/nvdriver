@@ -139,6 +139,20 @@ asked to schedule the first timeslice - or at an entry field the scheduler rejec
   `+ 0x18` stores), then apply the thunk offsets to the real vtable; all decompiled C is in
   `/tmp/nvrs-work/decomp_*.c`.
 
+## Vtable chain is runtime-populated past the first hop
+
+`_nv004418rm` (target of `0x4da68f0 + 0xa0`) is itself a thunk: it reads `*(rdi-8)` and
+dispatches `+0x1a8`. With rdi = owner+0x18 that reads `*(owner+0x10) = 0x4da68f0` again, and
+`0x4da68f0 + 0x1a8` is **zero** in the static image - the slot is populated at runtime by
+later object initialization (the `_nv006169rm` constructor sets `0x4da4bc0`-family vtables
+on its objects). The emulation harness reproduces exactly this: the owner constructs
+correctly, the first thunk dispatches, and the second hop calls a null slot.
+
+Conclusion: finishing the dispatch trace needs the runtime vtable population sequence, not
+just the constructor - i.e., the full FIFO load with `InitLocked` as the pre-existing
+harness did. The static evidence chain above (thunk offsets, owner layout, arch HAL
+assignment) is complete and independent of that.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
