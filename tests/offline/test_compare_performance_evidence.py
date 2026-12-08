@@ -1,5 +1,10 @@
 import copy
+import hashlib
 import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 import unittest
 
@@ -33,6 +38,33 @@ class EvidenceTest(unittest.TestCase):
         self.assertTrue(out["passes_declared_checks"])
         self.assertTrue(out["observed_median_improvement"])
         self.assertTrue(all(x["median_ratio"] == 1.25 for x in out["metrics"].values()))
+
+    def test_optional_artifact_verification_reads_the_raw_captures(self):
+        manifest = fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for pair in manifest["pairs"]:
+                for role in ("stock", "candidate"):
+                    capture = pair[role]
+                    name = f"{pair['id']}-{role}.log"
+                    raw = f"{role} capture {pair['id']}\n".encode()
+                    (root / name).write_bytes(raw)
+                    capture.update(artifact_path=name, artifact_sha256=hashlib.sha256(raw).hexdigest())
+            path = root / "manifest.json"
+            path.write_text(json.dumps(manifest))
+            cmd = [sys.executable, p.__file__, str(path), "--artifact-dir", str(root)]
+            good = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertEqual(json.loads(good.stdout)["verified_artifact_count"], 10)
+            (root / "2-stock.log").write_bytes(b"changed")
+            bad = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("2-stock.log", bad.stderr)
+            self.assertIn("digest", bad.stderr)
+            (root / "2-stock.log").unlink()
+            missing = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("2-stock.log", missing.stderr)
 
     def test_stutter_not_hidden_by_average(self):
         f = fixture()
