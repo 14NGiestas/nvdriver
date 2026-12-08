@@ -232,6 +232,15 @@ The stock trace shows one combined RMW per pin at `0xd648 + pin*4` followed by t
 `0xd604` write/read, so the exact per-pin combination has to be checked against their
 hardware before it is implemented.
 
+## GPFIFO VA translation probe
+
+At teardown the channel's installed page directory is walked for the GPFIFO VA and for the
+committed GR context VA (RAMFC `0x210`). Both PDEs read zero - but the GR context is
+demonstrably committed (`0xac = 0x30000`), so the installed directory is the channel's
+default RM space, not the client's external VA space where those VAs live. The probe
+needs the external space's page directory (UVM-side) to be meaningful. Notes:
+`0x524c1800..` (GPFIFO) and `0x524c1a00..` (context VA).
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
