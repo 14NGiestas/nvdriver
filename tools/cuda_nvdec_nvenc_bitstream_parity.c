@@ -728,7 +728,7 @@ int main(int argc, char **argv) {
             if (enc_open_rc == 0 && enc) {
                 NV_ENC_PRESET_CONFIG_L pc;
                 memset(&pc, 0, sizeof(pc));
-                pc.version = NVENC_STRUCT_VER(4);
+                pc.version = NVENC_STRUCT_VER(4) | (1u << 31); /* NV_ENC_PRESET_CONFIG_VER */
                 pc.presetCfg.version = NVENC_STRUCT_VER(7) | (1u << 31);
                 NV_GUID chosen_preset = GUID_PRESET_P4;
                 if (p_presetEx) {
