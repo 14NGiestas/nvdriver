@@ -28,10 +28,11 @@ bash() {
 python3() {
     case "$*" in
         tools/vm/run_guest.py) [ "$FAILED_STEP" != guest ] ;;
+        tools/build_compat32_probe.py*) [ "$FAILED_STEP" != compat32_build ] ;;
         *) return 0 ;;
     esac
 }
-sudo() { return 0; }
+sudo() { touch target/fixture-live-invoked; }
 modinfo() { return 0; }
 sha256sum() { return 0; }
 """
@@ -141,6 +142,23 @@ class GuestStepTests(unittest.TestCase):
         result, _ = self.simulate("")
         self.assertEqual(result.returncode, 0)
         self.assertIn("PASS live\n", result.stdout)
+
+    def test_failed_compat32_build_skips_live_control(self):
+        result, root = self.simulate("compat32_build")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("FAIL compat32_build ", result.stdout)
+        self.assertIn("SKIP live (compat32 probe build failed)", result.stdout)
+        self.assertFalse((root / "target/fixture-live-invoked").exists())
+
+    def test_existing_compat32_probe_runs_without_rebuilding(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            probe = root / "target/compat32-rust-driver"
+            probe.parent.mkdir()
+            probe.touch(mode=0o755)
+            result, _ = self.simulate("compat32_build", root=root)
+            self.assertEqual(result.returncode, 0)
+            self.assertTrue((root / "target/fixture-live-invoked").exists())
 
     def test_gp106_oracles_pass(self):
         result, _ = self.simulate("", extra_args=("--offline",))
