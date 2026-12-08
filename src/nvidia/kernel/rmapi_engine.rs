@@ -5281,11 +5281,15 @@ impl LiveEngine {
             self.runlist_flip[rl] = 0;
             self.runlist_pending[rl] = [false; 2];
         }
-        let main_sz = if main_ctx_size != 0 {
+        let mut main_sz = if main_ctx_size != 0 {
             main_ctx_size.div_ceil(0x1000) * 0x1000
         } else {
             0x18_0000
         };
+        // EXPERIMENT (dev branch): the stock GM108 context image totals 0x2fc000
+        // (up to 13 buffers); our FECS-only discovery reports ~0x15000, which may
+        // starve the channel context load. Allocate the stock total for MAIN.
+        main_sz = main_sz.max(0x2f_b000);
         self.gr_ctx_sizes[0] = ContextBuffer {
             size: main_sz,
             alignment: 0x1000,
@@ -6241,6 +6245,19 @@ impl Engine for LiveEngine {
         if let Some((handle, userd, gpfifo, instance, (pdb, pdb_sysmem), space, client)) =
             unsafe { crate::rmapi_node::channel_userd_by_id(self.gpu_id, channel) }
         {
+            // FECS state at teardown: `0x524c2300 + i` CPUCTL (0x409100), BOOTVEC
+            // (0x409104), DMACTL (0x40910c), HWCFG (0x409014), mailbox0 (0x409800),
+            // PC/state (0x409164). A halted falcon would block every context load.
+            for (i, reg) in [0x40_9100u32, 0x40_9104, 0x40_910c, 0x40_9014, 0x40_9800, 0x40_9164]
+                .into_iter()
+                .enumerate()
+            {
+                let value = self.rd32(u64::from(reg));
+                unsafe { nv_rs_bringup_note(self.pci, 0x524c_2300 + i as u32, value) };
+            }
+            let engine_type =
+                unsafe { crate::rmapi_node::channel_engine(client, handle) }.unwrap_or(0xffff_ffff);
+            unsafe { nv_rs_bringup_note(self.pci, 0x524c_2200 + (channel & 0x3f), engine_type) };
             let get = self.pramin_read32(userd + 0x88);
             let put = self.pramin_read32(userd + 0x8c);
             let base = 0x524c_0f00 + (channel & 0x3f);
