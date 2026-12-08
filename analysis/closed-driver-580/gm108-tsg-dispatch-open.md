@@ -118,6 +118,19 @@ A direct-call reachability search (depth 8) over the annotated disassembly shows
 with the idle `SCHED_STATUS` and absent runlist event it points at the hardware never being
 asked to schedule the first timeslice - or at an entry field the scheduler rejects silently.
 
+## Runlist-owner vtable resolved
+
+`_nv006688rm` (owner ctor, 0xdc18 bytes) stores the owner vtable pointer `0x4da68c0`
+(`[D]`, the one `fifo.md` cites). In the Ghidra program the three packed sub-tables start at
+`0x5d23740` (`.rodata` base `0xf7e880` + `0x4da68c0`). Slots:
+
+- `+0x48 = _nv011488rm` (channel entry), `+0x50 = _nv011486rm` (TSG header) - both thunks
+  that forward to `*(owner+0x18)` vtable slots `+0xa0` (channel) and `+0xb8` (TSG).
+- The same packed region also holds `_nv040062rm`, `_nv040063rm`, `_nv040064rm` and
+  `_nv006169rm`; `_nv040063rm` decompiles to channel/engine setup (not a plain entry writer).
+- Next: follow `*(owner+0x18)` (the sub-object initialized by `_nv003389rm`) and identify
+  the real writer among those slots; all decompiled C is in `/tmp/nvrs-work/decomp_*.c`.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
