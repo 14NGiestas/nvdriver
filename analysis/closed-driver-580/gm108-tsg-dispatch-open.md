@@ -356,6 +356,10 @@ computes the count: it counts the nonzero entries among ten engine buffer pointe
 builds only two (MAIN from FECS plus a hardcoded `0x1000`). Each descriptor's size is the
 memory object's size (`_nv041099rm`), so the `0x2fc000` total is the sum over those
 buffers. Implementing the real buffer set is the proper fix for the size reply.
+`_nv041022rm` shows the source: the GR engine object's table at `+0x1e0`, entries of
+`0x60` bytes indexed by the buffer number, each carrying its size at `+0x38` (the field
+`_nv041099rm` copies into the descriptor). Our `ContextBuffer { size, alignment }` array
+is the same model - it just needs the full set of entries and their sizes.
 
 ## Size reply gates reaching the dispatch stall
 
