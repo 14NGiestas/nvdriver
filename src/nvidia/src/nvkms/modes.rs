@@ -516,8 +516,24 @@ fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
         ),
         _ => return None,
     };
+    // A short descriptor selects the fractional field rate for the 24, 30,
+    // 48, 60 and 120 Hz formats. VICs 1 through 3 already have a nominal
+    // clock for 59.94 Hz. Keep integer-only formats such as 50 Hz unchanged.
+    let nominal_mhz = compute_refresh_mhz(pclk, ht, vt);
+    let refresh_mhz = match nominal_mhz {
+        24_000 => 23_976,
+        30_000 => 29_970,
+        48_000 => 47_950,
+        60_000 => 59_940,
+        120_000 => 119_880,
+        _ => nominal_mhz,
+    };
+    // NVKMS rounds a progressive SVD's raster clock to the nearest 10 kHz.
+    // The reply carries the table rate even when the rounded clock differs.
+    let frame_pixels = u64::from(ht) * u64::from(vt);
+    let clock_10khz = (frame_pixels * u64::from(refresh_mhz) + 5_000_000) / 10_000_000;
     Some(NvkmsModeTiming {
-        pixel_clock_khz: pclk,
+        pixel_clock_khz: (clock_10khz * 10) as u32,
         hdisplay: hd,
         hsync_start: hss,
         hsync_end: hse,
@@ -529,7 +545,7 @@ fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
         flags,
         width_mm: w_mm,
         height_mm: h_mm,
-        refresh_mhz: compute_refresh_mhz(pclk, ht, vt),
+        refresh_mhz,
         preferred: 0,
         pad: [0; 3],
     })
@@ -821,6 +837,50 @@ mod tests {
     }
 
     #[test]
+    fn cta_short_video_descriptors_select_the_stock_clock_and_refresh() {
+        let mut edid = [0u8; 256];
+        edid[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        edid[18..20].copy_from_slice(&[1, 4]);
+        edid[38..54].fill(0x01);
+        edid[126] = 1;
+        edid[127] = edid[..127].iter().fold(0u8, |sum, &b| sum.wrapping_sub(b));
+        edid[128..133].copy_from_slice(&[2, 3, 6, 0, 0x41]);
+
+        for (vic, clock_khz, refresh_mhz) in [
+            (63, 296_700, 119_880),
+            (63 | 0x80, 296_700, 119_880),
+            (1, 25_170, 59_940),
+            (2, 27_000, 59_940),
+            (3, 27_000, 59_940),
+            (4, 74_180, 59_940),
+            (16, 148_350, 59_940),
+            (19, 74_250, 50_000),
+            (31, 148_500, 50_000),
+            (32, 74_180, 23_976),
+            (34, 74_180, 29_970),
+            (93, 296_700, 23_976),
+            (95, 296_700, 29_970),
+            (96, 594_000, 50_000),
+            (97, 593_410, 59_940),
+            (117, 1_188_000, 100_000),
+            (118, 1_186_810, 119_880),
+        ] {
+            edid[133] = vic;
+            edid[255] = edid[128..255]
+                .iter()
+                .fold(0u8, |sum, &b| sum.wrapping_sub(b));
+            let mut mode = NvkmsModeTiming::default();
+            assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+            assert_eq!(
+                (mode.pixel_clock_khz, mode.refresh_mhz),
+                (clock_khz, refresh_mhz),
+                "SVD {vic}"
+            );
+            assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
+        }
+    }
+
+    #[test]
     fn fixed_mode_virtual_edid_advertises_range_limits_only() {
         let edid = virtual_edid();
         assert_eq!(edid[24] & 1, 0, "continuous frequencies advertised");
@@ -1015,7 +1075,7 @@ mod tests {
         let mut idx = 0u32;
         let mut mode = NvkmsModeTiming::default();
         while validate_mode_index_from_edid(&edid, idx, &mut mode) == 0 && idx < 32 {
-            if mode.hdisplay == 3840 && mode.vdisplay == 2160 && mode.pixel_clock_khz == 594_000 {
+            if mode.hdisplay == 3840 && mode.vdisplay == 2160 && mode.pixel_clock_khz == 593_410 {
                 found_4k = true;
             }
             idx += 1;
