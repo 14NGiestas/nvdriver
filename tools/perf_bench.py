@@ -71,7 +71,10 @@ def cuda_event_bench(fn, warmup: int = 5, iters: int = 20) -> float:
         fn()
     end.record()
     torch.cuda.synchronize()
-    return max((start.elapsed_time(end) / 1000.0) / iters, 1e-12)
+    elapsed_ms = start.elapsed_time(end)
+    if not math.isfinite(elapsed_ms) or elapsed_ms <= 0:
+        raise ValueError(f"invalid CUDA event interval: {elapsed_ms} ms for {iters} iterations")
+    return elapsed_ms / 1000.0 / iters
 
 
 def bench_pytorch() -> dict:
@@ -232,7 +235,11 @@ def main(argv=None) -> int:
         "torch_version": torch.__version__,
     }
     res.update(bench_pcie_and_d2d(include_queued=args.queued_transfers))
-    res.update(bench_pytorch())
+    try:
+        res.update(bench_pytorch())
+    except ValueError as exc:
+        print(json.dumps({**res, "passed": False, "error": str(exc)}))
+        return 1
     res.update(bench_llama_cpp())
     print(json.dumps(res))
     return 0

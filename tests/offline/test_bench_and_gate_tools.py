@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
+from contextlib import redirect_stdout
 import os
 from pathlib import Path
 import subprocess
@@ -69,6 +71,30 @@ class TestArchGate(unittest.TestCase):
 
 
 class TestLlamaAndPerfBench(unittest.TestCase):
+    def test_perf_bench_rejects_unusable_cuda_event_times(self):
+        torch = mock.MagicMock()
+        torch.__version__ = "fixture"
+        torch.cuda.device_count.return_value = 1
+        torch.cuda.get_device_name.return_value = "fixture"
+        with mock.patch.dict(sys.modules, {"torch": torch}):
+            mod = _load_tool("perf_bench")
+            with (
+                mock.patch.object(mod, "bench_pcie_and_d2d", return_value={}),
+                mock.patch.object(mod, "bench_llama_cpp", return_value={}),
+            ):
+                for elapsed_ms in (0.0, -1.0, float("nan"), float("inf"), 25.0):
+                    with self.subTest(elapsed_ms=elapsed_ms), redirect_stdout(io.StringIO()) as output:
+                        torch.cuda.Event.return_value.elapsed_time.return_value = elapsed_ms
+                        valid = elapsed_ms == 25.0
+                        self.assertEqual(mod.main([]), 0 if valid else 1)
+                        report = json.loads(output.getvalue())
+                        self.assertEqual(report["passed"], valid)
+                        if valid:
+                            self.assertEqual(report["stream_triad_gbps"], 1610.61)
+                        else:
+                            self.assertIn("CUDA event", report["error"])
+                            self.assertNotIn("stream_triad_gbps", report)
+
     def test_perf_bench_skips_missing_llama_cleanly(self):
         mod = _load_tool("perf_bench")
         with tempfile.TemporaryDirectory() as td:
