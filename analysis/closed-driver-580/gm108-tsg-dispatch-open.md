@@ -283,6 +283,18 @@ alarm for the first timeslice, so this was a prime suspect. It is weakened: the 
 shape of `osDelay`/timeout waits), not a TSG scheduler path. The suspect stays open but is
 no longer the leading explanation.
 
+## GM200 working data point (#643, jose-cmd, [H])
+
+A GM200 (Tesla M40) report states CUDA works end to end with this driver line, and lists
+exactly two FIFO requirements: `NV_PCCSR_CHANNEL_ENABLE_SET` must be written (we now use the
+`0x400` trigger) and TSG entries need the 8-byte gk110 layout with the header
+`[0x1020_e007, 0]` for 4 members and TSG 7. That header differs from Nouveau's encoding in
+the middle bits: member count at 26:31, the timeslice field at 13:21 (`0x20e000`), TSG id
+in 11:0 (Nouveau has `128 << 18 | 3 << 14`). The Maxwell encoder now emits the observed
+working value; it cannot be re-tested until the GPU is back in the schedule-reaching
+state. The same report adds that Maxwell CE channels need a real TSG preempt (`0x2634`),
+which matches our preempt_group implementation.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
