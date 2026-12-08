@@ -377,6 +377,16 @@ doorbell writer), and so on through `+0x1a0..`. This is the architecture-conditi
 assignment table executing correctly for Maxwell 1, and it gives the real function for
 each FIFO slot (the earlier FIFO-load protocol used synthetic stubs for these).
 
+## FIFO load with the real Maxwell HAL
+
+`tools/ghidra/fifo_hal_auto.py` merges the recovered Maxwell HAL functions into the FIFO
+load harness (`_nv028025rm`) and converges (450 functions selected, no faults) with the
+GPU fixture's BAR0 base at 0 and direct MMIO writes captured. The captured register
+writes are `0x810090 = 1`, then `0`, then `0` (the usermode doorbell), dispatching HAL
+slots `0x19e50, 0x19e50, 0x1c8, 0x540, 0x5f38`. That is the original's load-time
+doorbell sequence on this architecture, and the harness is now a working source for
+register-level comparison with `fifo_bringup.rs`.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
