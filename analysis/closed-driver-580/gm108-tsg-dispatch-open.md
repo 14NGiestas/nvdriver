@@ -169,10 +169,13 @@ asked to schedule the first timeslice - or at an entry field the scheduler rejec
   python3 tools/check_ramin_oracle.py --check` reports `576 original C RAMIN vectors`.
   The open 580 source tree comes from nixpkgs `nvidiaPackages.dc_580.open.src`
   (GitHub `NVIDIA/open-gpu-kernel-modules` tag `580.178.04`).
-- Next: a FIFO-schedule harness in the same style - construct the runlist owner with the
-  original `_nv006688rm` under Unicorn, drive the add/schedule path, and trace the entry
-  writes and any TSG activation registers. This avoids needing the runtime object graph
-  statically.
+- A first owner-constructor harness works mechanically (transitive callee expansion from
+  `.rela.text`, stubbed open-interface symbols, mock MMIO, fixture heap): it selects 14
+  functions around `_nv006688rm`, but emulation stops at RIP 0 because the constructor
+  dispatches through vtables on sub-objects built by code outside the direct-call closure.
+  Completing it needs the vtable construction traced as well (or a pre-existing FIFO-load
+  harness; `tools/check_gpu_fifo_load_binary.py` is cited in `fifo.md` but is not in this
+  tree).
 
 - `nvk.rel.o`: `ld -r` of `kernel/nvidia/nv-kernel.o_binary` from
   `/nix/store/dk06vdpbxlzr73cjf5rfax5049si6lcc-NVIDIA-Linux-x86_64-580.178.04.run`
