@@ -225,8 +225,16 @@ if [ "${BOOT_MNT}" = "/boot" ]; then
 else
     BOOT_PREFIX="/boot"
 fi
-BASE_CMDLINE="$(sed -nE '/^GRUB_CMDLINE_LINUX_DEFAULT=/{ s/^GRUB_CMDLINE_LINUX_DEFAULT="(.*)"$/\1/; p; q; }' /etc/default/grub)"
-EXTRA_CMDLINE="$(sed -nE '/^GRUB_CMDLINE_LINUX=/{ s/^GRUB_CMDLINE_LINUX="(.*)"$/\1/; p; q; }' /etc/default/grub)"
+# GRUB defaults are shell configuration. Evaluate local overrides in the same
+# order as grub-mkconfig, keeping their assignments inside this subshell.
+KERNEL_CMDLINE="$(
+    set +u
+    . /etc/default/grub >&2
+    for config in /etc/default/grub.d/*.cfg; do
+        if [ -f "$config" ]; then . "$config" >&2; fi
+    done
+    printf '%s %s' "${GRUB_CMDLINE_LINUX_DEFAULT:-}" "${GRUB_CMDLINE_LINUX:-}"
+)"
 
 cat > /etc/grub.d/42_nvidia_rs <<EOF
 #!/bin/sh
@@ -241,7 +249,7 @@ menuentry 'Ubuntu — nvidia_rs Desktop (Stage 1)' --class ubuntu --class gnu-li
 	insmod part_gpt
 	insmod ext2
 	search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
-	linux	${BOOT_PREFIX}/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${BASE_CMDLINE} ${EXTRA_CMDLINE} modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm nv_rs_desktop=stage1
+	linux	${BOOT_PREFIX}/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${KERNEL_CMDLINE} modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm nv_rs_desktop=stage1
 	initrd	${BOOT_PREFIX}/initrd.img-${KVER}
 }
 
@@ -254,7 +262,7 @@ menuentry 'Ubuntu — nvidia_rs Desktop (Stage 2)' --class ubuntu --class gnu-li
 	insmod part_gpt
 	insmod ext2
 	search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
-	linux	${BOOT_PREFIX}/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${BASE_CMDLINE} ${EXTRA_CMDLINE} modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm nv_rs_desktop=stage2
+	linux	${BOOT_PREFIX}/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${KERNEL_CMDLINE} modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm nv_rs_desktop=stage2
 	initrd	${BOOT_PREFIX}/initrd.img-${KVER}
 }
 EOF

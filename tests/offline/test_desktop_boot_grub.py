@@ -34,7 +34,7 @@ findmnt() {
 
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
 class DesktopBootGrubTests(unittest.TestCase):
-    def install(self, defaults):
+    def install(self, defaults, dropin=""):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             for directory in (
@@ -50,6 +50,7 @@ class DesktopBootGrubTests(unittest.TestCase):
                             work / "tools/install_desktop_boot.sh")
             (work / "tools/sign_modules.sh").write_text("exit 0\n")
             (work / "etc/default/grub").write_text(defaults)
+            (work / "etc/default/grub.d/60-local.cfg").write_text(dropin)
             (work / "boot/grub/grub.cfg").write_text("menuentry Ubuntu {}\n")
             (work / "hooks.sh").write_text(HOOKS)
             result = subprocess.run(
@@ -115,6 +116,12 @@ class DesktopBootGrubTests(unittest.TestCase):
                     args = line.split()
                     self.assertEqual(args[4:-2], expected)
                     self.assertEqual(args[-1], f"nv_rs_desktop=stage{stage}")
+
+    def test_shell_assignments_and_dropins_reach_both_entries(self):
+        defaults = "GRUB_CMDLINE_LINUX_DEFAULT='quiet splash'\nGRUB_CMDLINE_LINUX=iommu=pt\n"
+        dropin = 'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX rootdelay=3"\n'
+        for line in self.install(defaults, dropin):
+            self.assertEqual(line.split()[4:-2], ["quiet", "splash", "iommu=pt", "rootdelay=3"])
 
 
 if __name__ == "__main__":
