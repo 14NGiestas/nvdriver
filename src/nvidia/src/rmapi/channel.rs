@@ -1260,9 +1260,9 @@ impl<A: RmAlloc> Table<A> {
             .find(|object| object.client == client && object.handle == handle)
             .copied()
     }
-    /// Handle, USERD address, GPFIFO base, instance address and installed page directory
-    /// of a live channel by ChID, for FIFO state diagnostics.
-    pub fn channel_userd_by_id(&self, gpu: u32, id: u32) -> Option<(u32, u64, u64, u64, u64)> {
+    /// Handle, USERD address, GPFIFO base, instance address, installed page directory,
+    /// owner and address-space handle of a live channel by ChID, for FIFO diagnostics.
+    pub fn channel_userd_by_id(&self, gpu: u32, id: u32) -> Option<(u32, u64, u64, u64, (u64, bool), u32, u32)> {
         self.channels
             .iter()
             .flatten()
@@ -1273,7 +1273,11 @@ impl<A: RmAlloc> Table<A> {
                     channel.userd,
                     channel.gpfifo,
                     channel.instance.address,
-                    channel.installed_directory.map_or(0, |directory| directory.address),
+                    channel
+                        .installed_directory
+                        .map_or((0, false), |directory| (directory.address, directory.sysmem)),
+                    channel.space,
+                    channel.client,
                 )
             })
     }

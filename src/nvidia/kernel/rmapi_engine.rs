@@ -1256,6 +1256,40 @@ impl LiveEngine {
 
     /// Returns the live Maxwell MMU v1 big-page shift (`16` = 64 KiB, `17` = 128 KiB)
     /// from `NV_PFB_PRI_MMU_CTRL` (`0x100c80`), or `None` if not Maxwell or unreadable.
+    /// Notes the PDE and PTE of `va` in `pdb` under note `code`.
+    fn note_va_walk(&self, pdb: u64, sysmem: bool, va: u64, code: u32) {
+        if pdb == 0 {
+            return;
+        }
+        unsafe { nv_rs_bringup_note(self.pci, code + 0x140, u32::from(sysmem)) };
+        let Some(big) = self.maxwell_v1_big_page_shift() else {
+            return;
+        };
+        let Ok(walk) = mmu_v1::walk_va(va, big) else {
+            return;
+        };
+        let pde_addr = pdb + u64::from(walk.pde_index) * 8;
+        let pde_lo = self.pramin_read32(pde_addr);
+        let pde_hi = self.pramin_read32(pde_addr + 4);
+        let raw_pde = u64::from(pde_lo) | (u64::from(pde_hi) << 32);
+        let dec = mmu_v1::decode_pde_multi(raw_pde);
+        let (pte_lo, pte_hi) = if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
+            && dec.addr_small != 0
+        {
+            let pte_addr = dec.addr_small + u64::from(walk.small_pte_index) * 8;
+            (self.pramin_read32(pte_addr), self.pramin_read32(pte_addr + 4))
+        } else {
+            (u32::MAX, u32::MAX)
+        };
+        unsafe {
+            nv_rs_bringup_note(self.pci, code, pde_lo);
+            nv_rs_bringup_note(self.pci, code + 0x40, pde_hi);
+            nv_rs_bringup_note(self.pci, code + 0x80, pte_lo);
+            nv_rs_bringup_note(self.pci, code + 0xc0, pte_hi);
+            nv_rs_bringup_note(self.pci, code + 0x100, dec.aperture_small as u32);
+        }
+    }
+
     pub(crate) fn maxwell_v1_big_page_shift(&self) -> Option<u8> {
         if !self.arch_mode.is_maxwell() {
             return None;
@@ -6203,7 +6237,7 @@ impl Engine for LiveEngine {
         // Diagnostic at teardown: `0x524c0f00 + ch` USERD GP_GET (0x88), `0x524c0f40 + ch`
         // GP_PUT (0x8c), `0x524c0f80 + ch` channel handle. Equal GET/PUT means the kick
         // never reached the FIFO.
-        if let Some((handle, userd, gpfifo, instance, pdb)) =
+        if let Some((handle, userd, gpfifo, instance, (pdb, pdb_sysmem), space, client)) =
             unsafe { crate::rmapi_node::channel_userd_by_id(self.gpu_id, channel) }
         {
             let get = self.pramin_read32(userd + 0x88);
@@ -6216,41 +6250,23 @@ impl Engine for LiveEngine {
                 nv_rs_bringup_note(self.pci, 0x524c_1100, gpfifo as u32);
                 nv_rs_bringup_note(self.pci, 0x524c_1140, (gpfifo >> 32) as u32);
             }
-            // GPFIFO VA translation: `0x524c1800/+40` the PDE, `0x524c1880/+c0` the PTE,
-            // `0x524c1900` the small-PT aperture. A missing mapping would silently stop
-            // the PBDMA from fetching entries. `0x524c1a00..` repeats it for the committed
-            // GR context VA (RAMFC 0x210), which must be mapped, as a control.
+            // GPFIFO/context VA translation in both the channel's installed page
+            // directory and the externally owned space's directory: `0x524c1800..`
+            // (installed, GPFIFO), `0x524c1a00..` (installed, context), `0x524c1c00..`
+            // (external, GPFIFO), `0x524c1e00..` (external, context). Each block notes the
+            // PDE and PTE; a missing mapping would silently stop the PBDMA.
             let ctx_lo = self.pramin_read32(instance + 0x210);
             let ctx_hi = self.pramin_read32(instance + 0x214);
             let ctx_va = (u64::from(ctx_lo) & !0xfff) | (u64::from(ctx_hi & 0xff) << 32);
-            for (va, code) in [(gpfifo, 0x524c_1800u32), (ctx_va, 0x524c_1a00)] {
-            if pdb != 0 {
-                if let Some(big) = self.maxwell_v1_big_page_shift() {
-                    if let Ok(walk) = mmu_v1::walk_va(va, big) {
-                        let pde_addr = pdb + u64::from(walk.pde_index) * 8;
-                        let pde_lo = self.pramin_read32(pde_addr);
-                        let pde_hi = self.pramin_read32(pde_addr + 4);
-                        let raw_pde = u64::from(pde_lo) | (u64::from(pde_hi) << 32);
-                        let dec = mmu_v1::decode_pde_multi(raw_pde);
-                        let (pte_lo, pte_hi) = if dec.aperture_small
-                            == mmu_v1::PdeAperture::VideoMemory
-                            && dec.addr_small != 0
-                        {
-                            let pte_addr = dec.addr_small + u64::from(walk.small_pte_index) * 8;
-                            (self.pramin_read32(pte_addr), self.pramin_read32(pte_addr + 4))
-                        } else {
-                            (u32::MAX, u32::MAX)
-                        };
-                        unsafe {
-                            nv_rs_bringup_note(self.pci, code, pde_lo);
-                            nv_rs_bringup_note(self.pci, code + 0x40, pde_hi);
-                            nv_rs_bringup_note(self.pci, code + 0x80, pte_lo);
-                            nv_rs_bringup_note(self.pci, code + 0xc0, pte_hi);
-                            nv_rs_bringup_note(self.pci, code + 0x100, dec.aperture_small as u32);
-                        }
-                    }
-                }
-            }
+            let external = unsafe { crate::rmapi_node::space_directory(client, space) }
+                .unwrap_or((0, false));
+            for (directory, sysmem, va, code) in [
+                (pdb, pdb_sysmem, gpfifo, 0x524c_1800u32),
+                (pdb, pdb_sysmem, ctx_va, 0x524c_1a00),
+                (external.0, external.1, gpfifo, 0x524c_1c00),
+                (external.0, external.1, ctx_va, 0x524c_1e00),
+            ] {
+                self.note_va_walk(directory, sysmem, va, code);
             }
             // RAMFC words: code `0x524c2000 + (offset / 4) * 64 + ch` carries the word
             // offset and channel id.

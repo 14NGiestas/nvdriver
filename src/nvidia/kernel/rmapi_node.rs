@@ -1636,14 +1636,32 @@ pub(crate) unsafe fn lookup_channel(
     }
 }
 
-/// Handle, USERD address, GPFIFO base, instance address and page directory of a channel.
-pub(crate) unsafe fn channel_userd_by_id(gpu: u32, id: u32) -> Option<(u32, u64, u64, u64, u64)> {
+/// Handle, USERD address, GPFIFO base, instance address, installed page directory, space
+/// handle and owner of a channel.
+pub(crate) unsafe fn channel_userd_by_id(
+    gpu: u32,
+    id: u32,
+) -> Option<(u32, u64, u64, u64, (u64, bool), u32, u32)> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
             return None;
         }
         (*ptr).classes.channels.channel_userd_by_id(gpu, id)
+    }
+}
+
+/// Page directory registered for an externally owned address space, if any.
+pub(crate) unsafe fn space_directory(client: u32, handle: u32) -> Option<(u64, bool)> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        (*ptr)
+            .classes
+            .space_directory(client, handle)
+            .map(|directory| (directory.address, directory.sysmem))
     }
 }
 

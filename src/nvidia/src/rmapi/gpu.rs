@@ -5109,6 +5109,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 Constructed::DeviceDefault => VaSpace::DEVICE_DEFAULT,
             })
     }
+    /// The page directory registered for an externally owned address space.
+    pub fn space_directory(&self, client: u32, handle: u32) -> Option<crate::rmapi::channel::PageDir> {
+        self.spaces
+            .iter()
+            .flatten()
+            .find(|entry| entry.client == client && entry.handle == handle)
+            .and_then(|entry| entry.directory)
+    }
+
     /// Whether the entries slab can accept another object entry.
     pub fn has_entry_room(&self) -> bool {
         self.entries.has_room()

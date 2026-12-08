@@ -234,12 +234,12 @@ hardware before it is implemented.
 
 ## GPFIFO VA translation probe
 
-At teardown the channel's installed page directory is walked for the GPFIFO VA and for the
-committed GR context VA (RAMFC `0x210`). Both PDEs read zero - but the GR context is
-demonstrably committed (`0xac = 0x30000`), so the installed directory is the channel's
-default RM space, not the client's external VA space where those VAs live. The probe
-needs the external space's page directory (UVM-side) to be meaningful. Notes:
-`0x524c1800..` (GPFIFO) and `0x524c1a00..` (context VA).
+At teardown the channel's installed page directory and the external space's directory
+are walked for the GPFIFO VA and for the committed GR context VA (RAMFC `0x210`). Both
+directories report `sysmem = true` (`0x524c1940`/`0x524c1b40`/`0x524c1d40` read 1), so
+their page tables live in system memory and the PRAMIN (VRAM window) reads of the PDE
+return zeros - the walk is an artifact until a system-memory read path is wired. The GR
+context commit is independently verified (`0xac = 0x30000`).
 
 ## Tooling
 
