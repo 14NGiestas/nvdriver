@@ -1605,7 +1605,7 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		c = &out_conns[count];
 		memset(c, 0, sizeof(*c));
 		c->dpy_id = dpy_id;
-		c->physical_index = count;
+		c->physical_index = U32_MAX; /* GET_CONNECTOR may not supply an index. */
 		c->sor_index = count % (dev->caps.max_sors ? dev->caps.max_sors : 4);
 		c->possible_heads = head_mask;
 		c->connected = (connected_mask & dpy_id) ? 1 : 0;
@@ -5785,6 +5785,65 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 	return 0;
 }
 
+struct nv_rs_connector_class {
+	u32 type;
+	u32 signal;
+	const char *name;
+};
+
+static struct nv_rs_connector_class nv_rs_connector_class(u32 type)
+{
+	/* NvKmsConnectorType and NvKmsConnectorSignalFormat from nvkms-api-types.h. */
+	switch (type) {
+	case NV_RS_KMS_CONN_DP:
+	case NV_RS_KMS_CONN_EDP:
+		return (struct nv_rs_connector_class){ 0, 3, "DP" };
+	case NV_RS_KMS_CONN_VGA:
+		return (struct nv_rs_connector_class){ 1, 0, "VGA" };
+	case NV_RS_KMS_CONN_DVI:
+		return (struct nv_rs_connector_class){ 3, 2, "DVI-D" };
+	case NV_RS_KMS_CONN_HDMI:
+		return (struct nv_rs_connector_class){ 6, 2, "HDMI" };
+	default:
+		return (struct nv_rs_connector_class){ 10, 5, "Unknown" };
+	}
+}
+
+static u32 nv_rs_connector_group(u32 type, bool legacy)
+{
+	u32 connector_type = nv_rs_connector_class(type).type;
+
+	/* The legacy namespace numbers CRT and DFP connectors independently. */
+	return legacy ? (connector_type == 1) : connector_type;
+}
+
+static u32 nv_rs_connector_index(const struct nv_rs_kms_device_slot *dev, u32 index, bool legacy)
+{
+	const struct nv_rs_kms_connector_info *target = &dev->conns[index];
+	u32 group = nv_rs_connector_group(target->type, legacy);
+	u32 i, j, ordinal = 0;
+
+	for (i = 0; i < index; i++) {
+		const struct nv_rs_kms_connector_info *ci = &dev->conns[i];
+
+		if (nv_rs_connector_group(ci->type, legacy) != group)
+			continue;
+		if (ci->physical_index != U32_MAX) {
+			if (ci->physical_index == target->physical_index)
+				break;
+			/* Count only the first display ID on this port within the group. */
+			for (j = 0; j < i; j++)
+				if (dev->conns[j].physical_index == ci->physical_index &&
+				    nv_rs_connector_group(dev->conns[j].type, legacy) == group)
+					break;
+			if (j != i)
+				continue;
+		}
+		ordinal++;
+	}
+	return ordinal;
+}
+
 static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file *f,
 						      const struct nv_rs_kms_ioctl_params *p)
 {
@@ -5793,8 +5852,8 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 	struct nv_rs_kms_connector_info ci;
 	bool found = false;
 	u8 reply[32];
-	u32 signal_fmt = 3u; /* DP */
-	u32 conn_type = 3u;  /* NVKMS_CONNECTOR_TYPE_DP */
+	struct nv_rs_connector_class cls;
+	u32 type_index = 0, legacy_index = 0;
 	int rc;
 
 	if (!p->address || p->size != 44u)
@@ -5811,35 +5870,17 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 	if (dev && req[1] >= 1u && req[1] <= dev->num_disps &&
 	    req[2] >= 1u && req[2] <= dev->num_conns) {
 		ci = dev->conns[req[2] - 1u];
+		type_index = nv_rs_connector_index(dev, req[2] - 1u, false);
+		legacy_index = nv_rs_connector_index(dev, req[2] - 1u, true);
+		if (ci.physical_index == U32_MAX)
+			ci.physical_index = req[2] - 1u; /* Public fallback for this handle. */
 		found = true;
 	}
 	mutex_unlock(&f->lock);
 	if (!found)
 		return -EINVAL;
 
-	/* Exact 580 nvkms-api-types.h enums:
-	 * NvKmsConnectorType: DP=0, VGA=1, DVI_I=2, DVI_D=3, LVDS=5, HDMI=6, UNKNOWN=10.
-	 * NvKmsConnectorSignalFormat: VGA=0, LVDS=1, TMDS=2, DP=3, DSI=4, UNKNOWN=5. */
-	switch (ci.type) {
-	case NV_RS_KMS_CONN_HDMI:
-		conn_type = 6u;  /* NVKMS_CONNECTOR_TYPE_HDMI */
-		signal_fmt = 2u; /* NVKMS_CONNECTOR_SIGNAL_FORMAT_TMDS */
-		break;
-	case NV_RS_KMS_CONN_DVI:
-		conn_type = 3u;  /* NVKMS_CONNECTOR_TYPE_DVI_D */
-		signal_fmt = 2u; /* NVKMS_CONNECTOR_SIGNAL_FORMAT_TMDS */
-		break;
-	case NV_RS_KMS_CONN_VGA:
-		conn_type = 1u;  /* NVKMS_CONNECTOR_TYPE_VGA */
-		signal_fmt = 0u; /* NVKMS_CONNECTOR_SIGNAL_FORMAT_VGA */
-		break;
-	case NV_RS_KMS_CONN_EDP:
-	case NV_RS_KMS_CONN_DP:
-	default:
-		conn_type = 0u;  /* NVKMS_CONNECTOR_TYPE_DP */
-		signal_fmt = 3u; /* NVKMS_CONNECTOR_SIGNAL_FORMAT_DP */
-		break;
-	}
+	cls = nv_rs_connector_class(ci.type);
 
 	/* Exact 580 NvKmsQueryConnectorStaticDataReply at +0x0c (32 bytes):
 	 * dpyId(+0), isDP(+4), isLvds(+5), locationOnChip(+6), legacyTypeIndex(+8),
@@ -5850,10 +5891,10 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 	reply[4] = (ci.type == NV_RS_KMS_CONN_DP || ci.type == NV_RS_KMS_CONN_EDP) ? 1u : 0u;
 	reply[5] = 0u; /* isLvds: false for DP/eDP/HDMI/DVI/VGA */
 	reply[6] = 1u; /* locationOnChip */
-	memcpy(reply + 8u, &ci.physical_index, 4);  /* legacyTypeIndex */
-	memcpy(reply + 12u, &conn_type, 4);         /* type */
-	memcpy(reply + 16u, &ci.physical_index, 4); /* typeIndex */
-	memcpy(reply + 20u, &signal_fmt, 4);        /* signalFormat */
+	memcpy(reply + 8u, &legacy_index, 4);        /* legacyTypeIndex */
+	memcpy(reply + 12u, &cls.type, 4);         /* type */
+	memcpy(reply + 16u, &type_index, 4);         /* typeIndex */
+	memcpy(reply + 20u, &cls.signal, 4);        /* signalFormat */
 	memcpy(reply + 24u, &ci.physical_index, 4); /* physicalIndex */
 	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 12u, reply, sizeof(reply)))
 		return -EFAULT;
@@ -5949,6 +5990,9 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 	u32 edid_len = 0;
 	u32 max_pclk_khz = 1620000u; /* 1.62 GHz display max pixel clock */
 	u8 connected;
+	u8 monitor_name[14] = { 0 }; /* E-EDID monitor name is at most 13 bytes. */
+	u32 type_index = 0;
+	struct nv_rs_connector_class cls;
 	u32 i;
 	int rc;
 
@@ -5979,6 +6023,7 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 		for (i = 0; i < dev->num_conns; i++) {
 			if (dev->conns[i].dpy_id == dpy_id) {
 				ci = dev->conns[i];
+				type_index = nv_rs_connector_index(dev, i, false);
 				found = true;
 				break;
 			}
@@ -6049,21 +6094,21 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 			csum += edid_buf[b];
 		if (base_valid && csum == 0u) {
 			u16 bsz = (u16)edid_len;
-			u32 nlen = nv_rs_nvkms_edid_name(edid_buf, edid_len, reply, 127u);
 
-			if (nlen == 0)
-				strscpy((char *)reply, "NVDRIVER DP", 128);
+			(void)nv_rs_nvkms_edid_name(edid_buf, edid_len, monitor_name,
+						    sizeof(monitor_name));
 			reply[0x086u] = edid_buf[22]; /* heightInCM */
 			reply[0x087u] = edid_buf[21]; /* widthInCM */
 			memcpy(reply + 0x0ceu, &bsz, sizeof(bsz));
 			reply[0x0d0u] = 1u; /* edid.valid */
 			memcpy(reply + 0x0d1u, edid_buf, edid_len);
-		} else {
-			strscpy((char *)reply, "NVDRIVER DP", 128);
 		}
-	} else {
-		strscpy((char *)reply, "NVDRIVER DP", 128);
 	}
+	cls = nv_rs_connector_class(ci.type);
+	if (monitor_name[0])
+		snprintf((char *)reply, 128, "%s (%s-%u)", monitor_name, cls.name, type_index);
+	else
+		snprintf((char *)reply, 128, "%s-%u", cls.name, type_index);
 	memcpy(reply + 0x080u, &max_pclk_khz, sizeof(max_pclk_khz));
 	reply[0x084u] = connected;
 
