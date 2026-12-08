@@ -9,6 +9,7 @@ nvidia_rs.ko comparison.
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
@@ -35,12 +36,7 @@ def _payload_digest(raw: bytes) -> str:
 
 def tensor_digest(t: torch.Tensor) -> str:
     arr = t.detach().to("cpu", non_blocking=False).contiguous()
-    if arr.dtype == torch.float16:
-        raw = arr.view(torch.uint16).numpy().tobytes()
-    elif arr.dtype == torch.float32:
-        raw = arr.view(torch.int32).numpy().tobytes()
-    else:
-        raw = arr.numpy().tobytes()
+    raw = ctypes.string_at(arr.data_ptr(), arr.numel() * arr.element_size())
     return _payload_digest(raw)
 
 

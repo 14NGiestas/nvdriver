@@ -132,6 +132,20 @@ class TorchMath(unittest.TestCase):
         for actual, expected in zip(model.parameters(), reference.parameters()):
             torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
 
+    def test_tensor_digest_without_numpy_matches_raw_tensor_bytes(self):
+        import hashlib
+        import struct
+        import torch
+        from pytorch_nccl_cudnn_parity import tensor_digest
+
+        with patch.object(torch.Tensor, "numpy", side_effect=RuntimeError("Numpy is not available")):
+            for dtype, fmt in ((torch.float16, "e"), (torch.float32, "f"), (torch.int32, "i")):
+                values = torch.tensor([1, 2, 3, 4], dtype=dtype)
+                for tensor, expected in ((values[1:3], (2, 3)), (values[::2], (1, 3)), (values[:0], ())):
+                    with self.subTest(dtype=dtype, expected=expected):
+                        raw = struct.pack(f"={len(expected)}{fmt}", *expected)
+                        self.assertEqual(tensor_digest(tensor), hashlib.sha256(raw).hexdigest()[:16])
+
     def test_nccl_parity_rejects_reduce_scatter_mismatch(self):
         import pytorch_nccl_cudnn_parity as parity
 
