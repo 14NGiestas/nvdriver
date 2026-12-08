@@ -60,12 +60,23 @@ def main(argv=None) -> None:
         'let cases: &[([u8;48],[u8;48],usize,usize)] = &[',
     ]
     aa = [x for x in rows if int(x['request'], 16) & 65535 == 0x462B]
+    if len(aa) != 221:
+        raise SystemExit(f'expected 221 allocation wrappers, found {len(aa)}')
+    nonnull = 0
     for x in aa:
+        before = bytes.fromhex(x['before'])
+        if len(before) != 48 or len(bytes.fromhex(x['after'])) != 48:
+            raise SystemExit('expected 48-byte allocation wrappers')
+        # RmAlloc.params is the little-endian pointer at bytes 16..24.
+        if any(before[16:24]):
+            nonnull += 1
         code.append(
             '(' + _arr(x['before']) + ',' + _arr(x['after'])
             + ',' + str(len(bytes.fromhex(x['params_before'])))
             + ',' + str(len(bytes.fromhex(x['params_after']))) + '),'
         )
+    if nonnull != 203:
+        raise SystemExit(f'expected 203 allocations with a parameter pointer, found {nonnull}')
     code += [
         '];let mut nonnull=0; for(before,after,nb,na) in cases { let b=RmAlloc::decode(before).unwrap();let a=RmAlloc::decode(after).unwrap(); assert_eq!(b.params_size,0);assert_eq!(a.status,0);let n=resources::parameter_size(b.class,b.params!=0).unwrap() as usize;assert_eq!(n,*nb);assert_eq!(n,*na); if b.params!=0 {nonnull+=1;} }assert_eq!(cases.len(),221);assert_eq!(nonnull,203);}',
         '#[test] fn recorded_policy_queries() {',
