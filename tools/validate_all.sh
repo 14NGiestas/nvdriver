@@ -18,6 +18,10 @@ for arg in "$@"; do
             ;;
     esac
 done
+case "$SKIP_LIVE" in
+    0|1) ;;
+    *) echo "invalid NV_RS_SKIP_LIVE=$SKIP_LIVE (expected 0 or 1)" >&2; exit 2 ;;
+esac
 LOGS=target/validate-logs; mkdir -p "$LOGS"; rc=0
 step() {
     local name=$1

@@ -109,6 +109,13 @@ class GuestStepTests(unittest.TestCase):
             "--offline / NV_RS_SKIP_LIVE=1\n",
         )
 
+    def test_invalid_skip_live_setting_stops_before_any_validation(self):
+        result, root = self.simulate("", extra_env={"NV_RS_SKIP_LIVE": "true"})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("NV_RS_SKIP_LIVE", result.stderr)
+        self.assertNotIn("PASS live", result.stdout)
+        self.assertFalse((root / "target/validate-logs").exists())
+
     def test_skip_live_overwrites_stale_live_log(self):
         for label, kwargs in (
             ("--offline", {"extra_args": ("--offline",)}),
