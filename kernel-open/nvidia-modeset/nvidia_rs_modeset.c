@@ -1612,9 +1612,9 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 
 		memset(&tp, 0, sizeof(tp));
 		tp.display_id = dpy_id;
-		(void)kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-				     NV0073_CMD_SPECIFIC_GET_TYPE,
-				     &tp, sizeof(tp));
+		if (kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+				   NV0073_CMD_SPECIFIC_GET_TYPE, &tp, sizeof(tp)) == 0)
+			c->display_type = (u8)tp.display_type;
 
 		memset(&cd, 0, sizeof(cd));
 		cd.display_id = dpy_id;
@@ -1648,6 +1648,7 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		out_conns[0].sor_index = 0;
 		out_conns[0].possible_heads = head_mask;
 		out_conns[0].type = NV_RS_KMS_CONN_DP;
+		out_conns[0].display_type = 2u; /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_DFP */
 		out_conns[0].connected = 1;
 		count = 1;
 	}
@@ -5939,11 +5940,19 @@ static long nv_rs_modeset_query_dpy_static_data(struct nv_rs_modeset_file *f,
 {
 	u32 req[3] = { 0, 0, 0 }; /* deviceHandle, dispHandle, dpyId */
 	struct nv_rs_kms_device_slot *dev;
-	u32 conn_handle = 0;
+	/* Stock NvKmsQueryDpyStaticDataReply (nvkms-api.h). */
+	struct {
+		u32 connector_handle;
+		u32 type;
+		char dp_address[64];
+		u8 mobile_internal;
+		u8 is_dp_mst;
+		u32 head_mask;
+	} reply = { 0 };
 	u32 i;
-	u8 reply[80];
 	int rc;
 
+	static_assert(sizeof(reply) == 80);
 	if (!p->address || p->size != 92u)
 		return -EINVAL;
 	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
@@ -5957,19 +5966,23 @@ static long nv_rs_modeset_query_dpy_static_data(struct nv_rs_modeset_file *f,
 	dev = nv_rs_modeset_find_device_locked(f, req[0]);
 	if (dev && req[1] >= 1u && req[1] <= dev->num_disps) {
 		for (i = 0; i < dev->num_conns; i++) {
-			if (dev->conns[i].dpy_id == req[2]) {
-				conn_handle = i + 1u;
+			const struct nv_rs_kms_connector_info *ci = &dev->conns[i];
+
+			if (ci->dpy_id == req[2]) {
+				reply.connector_handle = i + 1u;
+				reply.type = ci->display_type;
+				reply.mobile_internal = ci->internal;
+				reply.is_dp_mst = ci->is_dp_mst;
+				reply.head_mask = ci->possible_heads;
 				break;
 			}
 		}
 	}
 	mutex_unlock(&f->lock);
-	if (conn_handle == 0)
+	if (!reply.connector_handle)
 		return -EINVAL;
 
-	memset(reply, 0, sizeof(reply));
-	memcpy(reply + 0u, &conn_handle, sizeof(conn_handle));
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 12u, reply, sizeof(reply)))
+	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 12u, &reply, sizeof(reply)))
 		return -EFAULT;
 	return 0;
 }
