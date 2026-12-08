@@ -125,6 +125,27 @@ def validate_desktop_serial(serial: str) -> list[str]:
     return errors
 
 
+def write_initramfs(fs: Path, initrd: Path) -> None:
+    with (
+        initrd.open("wb") as output,
+        subprocess.Popen(["find", ".", "-print0"], cwd=fs, stdout=subprocess.PIPE) as find_p,
+        subprocess.Popen(
+            ["cpio", "--null", "-o", "-H", "newc"],
+            cwd=fs,
+            stdin=find_p.stdout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as cpio_p,
+    ):
+        assert find_p.stdout is not None
+        find_p.stdout.close()
+        subprocess.run(["gzip", "-n", "-1"], stdin=cpio_p.stdout, stdout=output, check=True)
+
+    for writer in (cpio_p, find_p):
+        if writer.returncode:
+            raise subprocess.CalledProcessError(writer.returncode, writer.args)
+
+
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     smoke_src = ROOT / "tools" / "desktop_drm_smoke.c"
@@ -215,23 +236,7 @@ shutdown_guest
         init_path.chmod(0o755)
 
         initrd = OUT / "initramfs.cpio.gz"
-        find_p = subprocess.Popen(["find", ".", "-print0"], cwd=fs, stdout=subprocess.PIPE)
-        cpio_p = subprocess.Popen(
-            ["cpio", "--null", "-o", "-H", "newc"],
-            cwd=fs,
-            stdin=find_p.stdout,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-        assert find_p.stdout is not None
-        find_p.stdout.close()
-        with initrd.open("wb") as out_f:
-            gzip_p = subprocess.Popen(["gzip", "-n", "-1"], stdin=cpio_p.stdout, stdout=out_f)
-            assert cpio_p.stdout is not None
-            cpio_p.stdout.close()
-            assert gzip_p.wait() == 0
-        assert cpio_p.wait() == 0
-        assert find_p.wait() == 0
+        write_initramfs(fs, initrd)
 
     args = qemu_command() + [
         "-m", "1024",
