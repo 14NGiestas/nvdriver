@@ -350,9 +350,12 @@ delegates into the GR context-buffer machinery: `_nv041164rm` then `_nv000114rm`
 `_nv041110rm` / `_nv041111rm` / `_nv041112rm`, allocating a `count * 0x50` descriptor
 array. The size total is therefore computed there, not from the FECS image-size mailbox
 alone (the FECS answers we can read are far smaller than the stock total). `_nv041112rm`
-sorts a `count * 0x50` descriptor array and drives `_nv041099rm` per entry, so the
-descriptor list (and its sizes) is built upstream of it. Next hop: `_nv041099rm` and the
-builder of the descriptor array (`_nv041111rm` callers).
+sorts a `count * 0x50` descriptor array and drives `_nv041099rm` per entry. `_nv041111rm`
+computes the count: it counts the nonzero entries among ten engine buffer pointers from
+`_nv041022rm` and adds 3 - so the original context has up to 13 buffers, while our driver
+builds only two (MAIN from FECS plus a hardcoded `0x1000`). Each descriptor's size is the
+memory object's size (`_nv041099rm`), so the `0x2fc000` total is the sum over those
+buffers. Implementing the real buffer set is the proper fix for the size reply.
 
 ## Size reply gates reaching the dispatch stall
 
