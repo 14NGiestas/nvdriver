@@ -2640,6 +2640,18 @@ fn boot_maxwell_pascal_pre_gsp(
     let mut guard = unsafe { lease.lock_register_io()? };
     if profile.id == ChipId::Gm108 {
         crate::devinit_bringup::gm108_probe_bit_i(&mut guard);
+        // Diagnostic (once per boot): the PTOP device-info table, `0x524c1600 + i`.
+        // The Maxwell path currently assumes the GV100 engine/runlist mapping.
+        static PTOP_DUMPED: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        if !PTOP_DUMPED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            for i in 0..16u32 {
+                let value = guard.read(0x2_2700 + i * 4).unwrap_or(u32::MAX);
+                unsafe {
+                    nv_rs_bringup_note(guard.pci_token(), 0x524c_1600 + i, value)
+                };
+            }
+        }
     }
     let _ = crate::gpu_registry::key_for(lease)?;
     PascalFlushOwnerStore::prepare(&mut guard)?;
