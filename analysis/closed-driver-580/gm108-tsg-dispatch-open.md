@@ -295,6 +295,15 @@ working value; it cannot be re-tested until the GPU is back in the schedule-reac
 state. The same report adds that Maxwell CE channels need a real TSG preempt (`0x2634`),
 which matches our preempt_group implementation.
 
+## HAL id at device+0x6a0 not attributable yet
+
+`_nv055132rm` compares `*(device+0x6a0)` against chip ranges. Three stores exist
+(`_nv019820rm`, `_nv028437rm`, `_nv014838rm`); the one in the FIFO range is
+`(index + 1) % *(r15+0x6ac)` - a ring index, not obviously a chip id - so matching field
+offsets across objects without type information is unreliable. Recovering GM108's value
+needs typed object reconstruction (Ghidra types or the FIFO-load harness), not more
+symbol greps.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
