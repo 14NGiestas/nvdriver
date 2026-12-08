@@ -129,7 +129,12 @@ asked to schedule the first timeslice - or at an entry field the scheduler rejec
 - The same packed region also holds `_nv040062rm`, `_nv040063rm`, `_nv040064rm` and
   `_nv006169rm`; `_nv040063rm` decompiles to channel/engine setup (not a plain entry writer).
 - `_nv003389rm` (the sub-object init at owner+0x10) decompiles to a plain `return 0`, so
-  `*(owner+0x18)` is set elsewhere in `_nv006688rm` or later in the FIFO load.
+  `*(owner+0x18)` is set elsewhere.
+- Dynamically confirmed in Unicorn (harness: relocate both thunks, synthetic owner,
+  probe vtable): `_nv011488rm` calls `*(owner+0x18) + 0xa0` with rdi = owner+0x18, and
+  `_nv011486rm` calls `*(owner+0x18) + 0xb8` with rsi = owner+0x18. The packed region at
+  `0x4da68c0` is a sequence of 0x18-byte engine records `{func, 0x40, packed, data_ptr}`,
+  not a plain vtable, so the real sub-vtable is runtime state.
 - Next: find the writer of owner+0x18 (grep the 39 KB `_nv028064rm`/owner-ctor C for
   `+ 0x18` stores), then apply the thunk offsets to the real vtable; all decompiled C is in
   `/tmp/nvrs-work/decomp_*.c`.
