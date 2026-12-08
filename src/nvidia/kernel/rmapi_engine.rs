@@ -6580,6 +6580,17 @@ impl Engine for LiveEngine {
             return status::INVALID_ARGUMENT;
         }
         self.used_runlists |= 1u32 << rl;
+        // `0x524c4000 + slot` = runlist << 16 | entry count for every submit, in order.
+        static SUBMIT_SEQ: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+        let slot = SUBMIT_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 0x3f;
+        unsafe {
+            nv_rs_bringup_note(
+                self.pci,
+                0x524c_4000 + slot,
+                (runlist << 16) | (self.runlist_entries & 0xffff),
+            )
+        };
         let idx = usize::from(self.runlist_flip[rl]);
         let buf = self.runlist_bufs[rl][idx];
         self.flush_bus();

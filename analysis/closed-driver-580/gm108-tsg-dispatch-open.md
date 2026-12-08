@@ -250,6 +250,14 @@ walk is pursued it is to check that the GPFIFO/context VAs are mapped at all, no
 encoding. `NV_PFIFO_ENG_RUNLIST(0)` `LENGTH` reading 17 after two 9-entry submits is the
 other open observation worth checking (a possible resubmission with fewer entries).
 
+A per-submit trace (`0x524c4000 + slot` = runlist << 16 | entry count) was added, and
+since the 2026-12-08 system rebuild no CUDA run has reached `runlist_submit` at all
+(`cuCtxCreate_v2` returns `999` immediately, `INTR_0` clean, eight channels bound at
+teardown). Before the rebuild the runs submitted runlists and hung in the userspace
+USERD wait. So the current failure mode depends on system state outside the driver -
+compare a post-rebuild run against a pre-rebuild one before drawing further conclusions
+from the submit path.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
