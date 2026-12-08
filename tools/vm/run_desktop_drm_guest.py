@@ -107,20 +107,23 @@ def resolve_kernel_dep_closure(krel: str, project_ko_paths: list[Path]) -> list[
 
 def validate_desktop_serial(serial: str) -> list[str]:
     errors = []
+    # On a shared ttyS0, printk can insert a full timestamped line in the
+    # middle of a guest marker. Keep the raw stream for diagnostics as well.
+    guest_text = re.sub(r"\[ *[0-9]+\.[0-9]+\] [^\n]*\n", "", serial)
     for marker in (
         "NV_RS_DESKTOP_VM_START",
         "NV_RS_DESKTOP_MODULES_LOADED",
         "NV_RS_DESKTOP_SMOKE_OK",
         "NV_RS_DESKTOP_CLEAN_UNLOAD",
     ):
-        if marker not in serial:
+        if marker not in serial and marker not in guest_text:
             errors.append(f"missing marker: {marker}")
     for bad in (
         "BUG:", "Oops:", "WARNING: CPU:", "Kernel panic", "checksum is invalid",
         "NV_RS_MOD_FAIL", "NV_RS_DESKTOP_SMOKE_FAIL", "NV_RS_DESKTOP_UNLOAD_FAIL",
         "NV_RS_DESKTOP_POWEROFF_FAIL",
     ):
-        if bad in serial:
+        if bad in serial or bad in guest_text:
             errors.append(f"found error pattern: {bad}")
     return errors
 
