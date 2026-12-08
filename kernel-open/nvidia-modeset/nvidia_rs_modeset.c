@@ -2899,8 +2899,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (sor_proto == NVDISP_SOR_PROTO_HDMI_FRL &&
 			    !kms_train_hdmi_frl_gsp(dev, commit->dpy_id, tmds_hz))
 				link_ok = false;
-		} else if (commit->connector_type == NV_RS_KMS_CONN_DP ||
-			   commit->connector_type == NV_RS_KMS_CONN_EDP) {
+		} else if ((commit->connector_type == NV_RS_KMS_CONN_DP ||
+			    commit->connector_type == NV_RS_KMS_CONN_EDP) &&
+			   (sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B)) {
+			/* A passive dual-mode adapter carries TMDS over the physical DP port. */
 			link_ok = kms_train_dp_link_gsp(dev, commit->dpy_id, sor, head,
 							pclk_hz, is_10bpc);
 		}
