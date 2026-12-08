@@ -22,6 +22,7 @@ import subprocess
 import time
 
 from cuda_transfer_bench import bench_pcie_and_d2d
+from llama_cpp_parity import has_cuda_model_offload
 try:
     import torch
 except ImportError:  # pragma: no cover - allows offline helper imports without torch
@@ -196,14 +197,17 @@ def bench_llama_cpp() -> dict:
         return {"llama_skipped": f"missing {missing}"}
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = ld + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
-    cmd = [str(bin_path), "-m", str(model_path), "-ngl", "99", "-p", "512", "-n", "128", "-r", "3", "-o", "json"]
+    cmd = [str(bin_path), "-m", str(model_path), "-ngl", "99", "-p", "512", "-n", "128", "-r", "3", "-o", "json", "--verbose"]
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
     if proc.returncode != 0:
         raise RuntimeError(f"llama-bench failed rc={proc.returncode}: {proc.stderr[-500:]}")
     try:
-        return parse_llama_bench(json.loads(proc.stdout))
+        results = parse_llama_bench(json.loads(proc.stdout))
     except ValueError as err:
         raise RuntimeError(str(err)) from err
+    if not has_cuda_model_offload(proc.stderr):
+        raise RuntimeError("llama-bench did not report CUDA model offload")
+    return results
 
 
 def main(argv=None) -> int:

@@ -76,6 +76,8 @@ class TestLlamaAndPerfBench(unittest.TestCase):
         with mock.patch.object(mod, "resolve_llama_paths", return_value=(asset, asset, "")), \
              mock.patch.object(mod.subprocess, "run") as run:
             run.return_value.returncode = 0
+            run.return_value.stderr = ("load_tensors: offloaded 31/31 layers to GPU\n"
+                                       "load_tensors: CUDA0 model buffer size = 1856.50 MiB\n")
             run.return_value.stdout = json.dumps([generation, prompt, short_prompt, short_generation])
             self.assertEqual(mod.bench_llama_cpp(), {"llama_pp512_tps": 123.46, "llama_tg128_tps": 45.68})
             for rows in ([], [prompt], [generation], [short_prompt, short_generation]):
@@ -83,6 +85,24 @@ class TestLlamaAndPerfBench(unittest.TestCase):
                     run.return_value.stdout = json.dumps(rows)
                     with self.assertRaisesRegex(RuntimeError, "missing"):
                         mod.bench_llama_cpp()
+
+    def test_perf_bench_rejects_cpu_llama_throughput(self):
+        mod = _load_tool("perf_bench")
+        rows = [{"n_prompt": 512, "n_gen": 0, "avg_ts": 123.4},
+                {"n_prompt": 0, "n_gen": 128, "avg_ts": 45.6}]
+        asset = Path(__file__)
+        with mock.patch.object(mod, "resolve_llama_paths", return_value=(asset, asset, "")), \
+             mock.patch.object(mod.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = json.dumps(rows)
+            for log in ("", "load_tensors: CPU_Mapped model buffer size = 1.12 MiB",
+                        "load_tensors: offloaded 31/31 layers to GPU\n"
+                        "load_tensors: Vulkan0 model buffer size = 1856.50 MiB"):
+                with self.subTest(log=log):
+                    run.return_value.stderr = log
+                    with self.assertRaisesRegex(RuntimeError, "CUDA.*offload"):
+                        mod.bench_llama_cpp()
+            self.assertIn("--verbose", run.call_args.args[0])
 
     def test_perf_bench_resolves_relative_override_paths(self):
         mod = _load_tool("perf_bench")
