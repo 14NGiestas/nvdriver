@@ -18,11 +18,11 @@ pub const CMD_DEV_GR_1102: u32 = 0x0080_1102;
 pub const CMD_DEV_GR_1110: u32 = 0x0080_1110;
 /// `_nv022151rm` (273 B): GV100 REA-verified (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_CIPHER_1204: u32 = 0x0080_1204;
-/// `_nv022177rm` (16 B): GV100 REA-verified (`st0=0x1f`, `stA=0x1f`).
+/// `_nv022177rm`: device framebuffer capabilities returned through a nested table.
 pub const CMD_DEV_FB_1301: u32 = 0x0080_1301;
 /// `_nv022230rm` (16 B): GV100 REA-verified (`st0=0x1f`, `stA=0x1f`).
 pub const CMD_DEV_HOST_1401: u32 = 0x0080_1401;
-/// `_nv022182rm` (16 B): GV100 REA-verified (`st0=0x1f`, `stA=0x1f`).
+/// `_nv022182rm`: device FIFO capabilities returned through a nested table.
 pub const CMD_DEV_FIFO_1701: u32 = 0x0080_1701;
 /// `_nv022262rm` (64 B): GV100 REA-verified (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_DMA_1815: u32 = 0x0080_1815;
@@ -963,10 +963,11 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
                 status::INVALID_ARGUMENT
             }
         }
-        CMD_DEV_GR_1102 | CMD_DEV_FB_1301 | CMD_DEV_HOST_1401 | CMD_DEV_FIFO_1701
-        | CMD_GPU_013D | CMD_GPIO_0620 | CMD_INTERNAL_0A1D | CMD_INTERNAL_0A4E
-        | CMD_INTERNAL_0A64 | CMD_INTERNAL_0ACD | CMD_INTERNAL_0AD9 | CMD_RC_2204 | CMD_CE_2A07
-        | CMD_CE_2A0C | CMD_FIFO_3101 | CMD_FIFO_3118 => status::INVALID_ARGUMENT,
+        CMD_DEV_GR_1102 | CMD_DEV_HOST_1401 | CMD_GPU_013D | CMD_GPIO_0620 | CMD_INTERNAL_0A1D
+        | CMD_INTERNAL_0A4E | CMD_INTERNAL_0A64 | CMD_INTERNAL_0ACD | CMD_INTERNAL_0AD9
+        | CMD_RC_2204 | CMD_CE_2A07 | CMD_CE_2A0C | CMD_FIFO_3101 | CMD_FIFO_3118 => {
+            status::INVALID_ARGUMENT
+        }
         CMD_GR_1124 => status::INVALID_PARAMETER,
         CMD_INTERNAL_0ACE | CMD_INTERNAL_0ACF => status::INVALID_POINTER,
         CMD_INTERNAL_0A1B | CMD_INTERNAL_0A79 | CMD_INTERNAL_0A88 | CMD_INTERNAL_0A8A
