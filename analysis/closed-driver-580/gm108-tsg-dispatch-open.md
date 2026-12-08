@@ -153,6 +153,14 @@ just the constructor - i.e., the full FIFO load with `InitLocked` as the pre-exi
 harness did. The static evidence chain above (thunk offsets, owner layout, arch HAL
 assignment) is complete and independent of that.
 
+## Method tour on the constructed owner
+
+Calling every function entry of the owner's vtable (`0x4da68c0`) with the owner as
+argument in the emulator: the methods at `+0x18..+0x58` fault reading unmapped memory
+(they need the wider FIFO/GPU object graph), and the vtable pointer at `owner+0x10` is never
+replaced by a heap copy. So the runtime-populated `+0x1a8` slot is filled by the FIFO
+load/`InitLocked` sequence, not by any owner method alone.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
