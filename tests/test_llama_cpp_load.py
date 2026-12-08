@@ -17,7 +17,7 @@ def string(value):
     return struct.pack("<Q", len(encoded)) + encoded
 
 
-def write_gguf(path, *, size=4096, split=None, active=8, experts=352, tensors=1):
+def write_gguf(path, *, size=4096, split=None, active=8, experts=352, tensors=1, total_tensors=2):
     values = [
         ("tokenizer.ggml.tokens", 9, struct.pack("<IQ", 8, 2) + string("a") + string("b")),
         ("general.architecture", 8, string("step5")),
@@ -29,12 +29,15 @@ def write_gguf(path, *, size=4096, split=None, active=8, experts=352, tensors=1)
     if split:
         values.extend((key, 2, struct.pack("<H", value))
                       for key, value in zip(("split.no", "split.count"), split))
+        if total_tensors is not None:
+            values.append(("split.tensors.count", 5, struct.pack("<i", total_tensors)))
     with path.open("wb") as stream:
         stream.write(struct.pack("<4sIQQ", b"GGUF", 3, tensors, len(values)))
         for key, kind, value in values:
             stream.write(string(key) + struct.pack("<I", kind) + value)
         if tensors:
-            stream.write(string("fixture.weight") + struct.pack("<IQIQ", 1, 1, 0, 0))
+            name = f"fixture.{split[0]}.weight" if split else "fixture.weight"
+            stream.write(string(name) + struct.pack("<IQIQ", 1, 1, 0, 0))
             stream.write(b"\0" * (-stream.tell() % 32) + struct.pack("<f", 1.0))
         stream.truncate(size)
 
@@ -118,12 +121,12 @@ print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
     def test_metadata_only_first_shard_requires_a_weight_shard(self):
         first = self.root / "model-00001-of-00002.gguf"
         second = self.root / "model-00002-of-00002.gguf"
-        write_gguf(first, split=(0, 2), tensors=0)
-        write_gguf(second, split=(1, 2))
+        write_gguf(first, split=(0, 2), tensors=0, total_tensors=1)
+        write_gguf(second, split=(1, 2), total_tensors=1)
         planned = self.invoke(model=second)
         self.assertEqual(planned.returncode, 0, planned.stderr)
         self.assertEqual(json.loads(planned.stdout)["model"], str(first))
-        write_gguf(second, split=(1, 2), tensors=0)
+        write_gguf(second, split=(1, 2), tensors=0, total_tensors=1)
         self.assertNotEqual(self.invoke(model=first).returncode, 0)
         write_gguf(self.model, tensors=0)
         self.assertNotEqual(self.invoke().returncode, 0)
@@ -142,6 +145,19 @@ print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
         self.assertIn("requires a MoE model", self.invoke("--cpu-experts", "all").stderr)
         write_gguf(self.model, active=0)
         self.assertIn("invalid MoE expert counts", self.invoke().stderr)
+
+    def test_split_tensor_total_matches_all_shard_headers(self):
+        first = self.root / "model-00001-of-00002.gguf"
+        second = self.root / "model-00002-of-00002.gguf"
+        write_gguf(second, split=(1, 2))
+        for total in (None, 0, 1, 3):
+            with self.subTest(total=total):
+                write_gguf(first, split=(0, 2), total_tensors=total)
+                result = self.invoke(model=second)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("split.tensors.count", result.stderr)
+        write_gguf(first, split=(0, 2), total_tensors=2)
+        self.assertEqual(self.invoke(model=second).returncode, 0)
 
     def test_sums_shards_and_separates_fit_from_explicit_placement(self):
         part1 = self.root / "model-00001-of-00002.gguf"
