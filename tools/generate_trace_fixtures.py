@@ -89,7 +89,11 @@ def main(argv=None) -> None:
 
     target = ROOT / 'src/nvidia/tests/recorded_trace.rs'
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text('\n'.join(code) + '\n', encoding='utf-8')
+    formatted = subprocess.check_output(
+        [find_rustfmt(), '--edition', '2024', '--emit', 'stdout', '--config-path', str(ROOT / 'rustfmt.toml')],
+        input='\n'.join(code) + '\n', text=True,
+    )
+    target.write_text(formatted, encoding='utf-8')
     report = ROOT / 'reports/trace-fixture-provenance.json'
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(
@@ -106,7 +110,6 @@ def main(argv=None) -> None:
         + '\n',
         encoding='utf-8',
     )
-    subprocess.run([find_rustfmt(), '--edition', '2024', str(target)], check=True)
 
 
 if __name__ == '__main__':
