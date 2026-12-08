@@ -6317,14 +6317,22 @@ impl Engine for LiveEngine {
     }
 
     fn service_runlist_event(&mut self, _gpu: u32) {
-        let _ = self.rd32(0x100);
-        let _ = self.rd32(0x2100);
-        let _ = self.rd32(0x2140);
+        let pmc = self.rd32(0x100);
+        let intr = self.rd32(0x2100);
+        let enable = self.rd32(0x2140);
         let event = self.rd32(0x2a00);
+        // Diagnostic before the ack: `0x524c1500` PMC_INTR_0, `+1` PFIFO INTR_0,
+        // `+2` INTR_EN_0, `+3` runlist event, `+4` its ack readback.
+        unsafe {
+            nv_rs_bringup_note(self.pci, 0x524c_1500, pmc);
+            nv_rs_bringup_note(self.pci, 0x524c_1501, intr);
+            nv_rs_bringup_note(self.pci, 0x524c_1502, enable);
+            nv_rs_bringup_note(self.pci, 0x524c_1503, event);
+        }
         if event != 0 && event != u32::MAX {
             self.wr32(0x2a00, event);
         }
-        let _ = self.rd32(0x2100);
+        unsafe { nv_rs_bringup_note(self.pci, 0x524c_1504, self.rd32(0x2100)) };
     }
 
     fn runlist_wait(&mut self, _gpu: u32, runlist: u32) -> NvStatus {
