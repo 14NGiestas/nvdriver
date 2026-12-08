@@ -216,6 +216,20 @@ pointer the fixture does not provide - another fixture layer. Getting the hardwa
 actual GM108 engine/runlist/PBDMA assignment still needs those stack arguments wired
 (or a full FIFO object).
 
+## `0xa9` GPIO derivation (for the EVGA replay)
+
+The contributor's ROM (`evga-gtx750ti-3842-3751.rom`, replay bundle) has its DCB at
+`0x5480` (pointer at ROM `0x36`, signature `0x4edcbdcb`, v4.0) and the GPIO table at
+`0x4f03` (v4.1, header 6, 32 entries, 5 bytes each: `u32` word + one extra byte read as
+`word1` by `dcb_gpio_parse`). Non-unused entries are pins 14, 15, 16, 18, 31 (plus pin 0
+function `0x81`), exactly the pins the stock trace programs. Maxwell uses
+`gf119_gpio_reset`: per entry, `nvkm_gpio_set` drives the line (`0xd610 + line*4`, mask
+`0x3000` from `log[state]` bits), then masks in `(word0 >> 16) & 0xff`, then possibly
+`0xd740 + (unk1-1)*4` with the line, and `gf119_gpio_drive` commits via `0xd604 = 1`.
+The stock trace shows one combined RMW per pin at `0xd648 + pin*4` followed by the
+`0xd604` write/read, so the exact per-pin combination has to be checked against their
+hardware before it is implemented.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
