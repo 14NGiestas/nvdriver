@@ -2808,6 +2808,9 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 						break;
 					}
 				}
+				/* A full snapshot may have more displays than fit in conns. */
+				if (i == count && count < NV_RS_KMS_MAX_CONNECTORS)
+					nv_conn->info.connected = 0;
 			}
 			kfree(conns);
 		}
