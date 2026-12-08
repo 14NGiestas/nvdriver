@@ -1,6 +1,7 @@
 """Exercise CUDA matrix verdicts in both Python modes with CPU-only libraries."""
 
 import contextlib
+import ctypes
 import io
 from pathlib import Path
 from queue import Queue
@@ -28,6 +29,67 @@ class FakeLibrary:
         return call
 
 
+class PitchedRuntime(FakeLibrary):
+    def __init__(self, copy_mode):
+        super().__init__(status=37)
+        self.copy_mode = copy_mode
+        self.buffers = {}
+
+    def cudaMalloc(self, out, size):
+        buf = ctypes.create_string_buffer(size)
+        addr = ctypes.addressof(buf)
+        self.buffers[addr] = buf
+        out._obj.value = addr
+        return 0
+
+    def cudaMallocPitch(self, out, pitch, width, height):
+        pitch._obj.value = (width + 127) // 128 * 128
+        return self.cudaMalloc(out, pitch._obj.value * height)
+
+    def cudaMemcpy2D(self, dst, dpitch, src, spitch, width, height, kind):
+        dpitch = getattr(dpitch, "value", dpitch)
+        spitch = getattr(spitch, "value", spitch)
+        if self.copy_mode == "flat":
+            dpitch = spitch = width
+        if self.copy_mode == "packed_device":
+            if kind == 1:
+                dpitch = width
+            else:
+                spitch = width
+        dst_addr = ctypes.cast(dst, ctypes.c_void_p).value
+        src_addr = ctypes.cast(src, ctypes.c_void_p).value
+        for row in range(height):
+            ctypes.memmove(dst_addr + row * dpitch, src_addr + row * spitch, width)
+            if self.copy_mode == f"overwrite_padding_{kind}" and dpitch > width:
+                ctypes.memset(dst_addr + row * dpitch + width, 0x55, 1)
+        return 0
+
+    def cudaMemcpy(self, dst, src, size, kind):
+        ctypes.memmove(dst, src, size)
+        return 0
+
+    def cudaMemset(self, ptr, value, size):
+        ctypes.memset(ptr, value, size)
+        return 0
+
+    def cudaFree(self, ptr):
+        del self.buffers[ptr.value]
+        return 0
+
+    def cudaHostGetDevicePointer(self, out, host, flags):
+        out._obj.value = ctypes.addressof(host)
+        return 0
+
+    def cudaSetDevice(self, device):
+        return 0
+
+    def cudaHostRegister(self, host, size, flags):
+        return 0
+
+    def cudaHostUnregister(self, host):
+        return 0
+
+
 def load_matrix(optimization):
     module = types.ModuleType("cuda12_workload_matrix")
     exec(compile(SCRIPT.read_bytes(), str(SCRIPT), "exec", optimize=optimization), module.__dict__)
@@ -39,6 +101,23 @@ class CudaMatrixTests(unittest.TestCase):
         loader = patch("ctypes.CDLL")
         self.load_library = loader.start()
         self.addCleanup(loader.stop)
+
+    def test_pitched_copy_exercises_distinct_host_and_device_strides(self):
+        for optimization in (0, 1):
+            for mode in ("strided", "flat", "packed_device", "overwrite_padding_1", "overwrite_padding_2"):
+                with self.subTest(optimization=optimization, mode=mode):
+                    lib = PitchedRuntime(mode)
+                    matrix = load_matrix(optimization)
+                    output = io.StringIO()
+                    with (
+                        patch.object(matrix, "_find_lib", return_value=lib),
+                        patch.object(matrix.multiprocessing, "get_context"),
+                        contextlib.redirect_stdout(output),
+                    ):
+                        matrix.main()
+                    verdict = "PASS" if mode == "strided" else "FAIL"
+                    self.assertIn(f"WORKLOAD_{verdict} memcpy2d_and_host_register", output.getvalue())
+                    self.assertFalse(lib.buffers)
 
     def test_child_workers_stop_at_failed_cuda_calls(self):
         for optimization in (0, 1):

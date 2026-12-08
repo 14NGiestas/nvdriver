@@ -443,15 +443,37 @@ def main():
         return f"attach_ok C0={c0}"
 
     def test_memcpy2d_and_host_register():
+        words, rows = 256, 64
+        width = words * ctypes.sizeof(ctypes.c_uint32)
+        src_pitch, dst_pitch = width + 4, width + 8
         pitch = ctypes.c_size_t()
         dpitch = ctypes.c_void_p()
-        _checked_call(rt.cudaMallocPitch, ctypes.byref(dpitch), ctypes.byref(pitch), 256 * 4, 64)
-        src = (ctypes.c_uint32 * (256 * 64))(*[0x22220000 + i for i in range(256 * 64)])
-        dst = (ctypes.c_uint32 * (256 * 64))()
-        _checked_call(rt.cudaMemcpy2D, dpitch, pitch, src, 256 * 4, 256 * 4, 64, 1)
-        _checked_call(rt.cudaMemcpy2D, dst, 256 * 4, dpitch, pitch, 256 * 4, 64, 2)
-        _require(dst[0] == 0x22220000 and dst[256 * 64 - 1] == 0x22220000 + 256 * 64 - 1, "pitched copy data mismatch")
-        rt.cudaFree(dpitch)
+        # Request an extra word so the device stride exceeds the copy width even
+        # when the runtime adds no alignment padding of its own.
+        _checked_call(rt.cudaMallocPitch, ctypes.byref(dpitch), ctypes.byref(pitch), width + 4, rows)
+        try:
+            src = (ctypes.c_uint32 * ((words + 1) * rows))(
+                *(0x22220000 + i for i in range((words + 1) * rows))
+            )
+            dst = ctypes.create_string_buffer(dst_pitch * rows)
+            raw = ctypes.create_string_buffer(pitch.value * rows)
+            _checked_call(rt.cudaMemset, dpitch, 0xA5, len(raw))
+            _checked_call(rt.cudaMemcpy2D, dpitch, pitch, src, src_pitch, width, rows, 1)
+            # Read the device allocation linearly so matching mistakes on both
+            # 2D copy directions cannot cancel out in the round trip.
+            _checked_call(rt.cudaMemcpy, raw, dpitch, len(raw), 2)
+            _checked_call(rt.cudaMemcpy2D, dst, dst_pitch, dpitch, pitch, width, rows, 2)
+            source = bytes(src)
+            device_padding = b"\xa5" * (pitch.value - width)
+            host_padding = bytes(dst_pitch - width)
+            for row in range(rows):
+                expected = source[row * src_pitch:row * src_pitch + width]
+                _require(raw[row * pitch.value:(row + 1) * pitch.value] == expected + device_padding,
+                         f"pitched upload or padding mismatch in row {row}")
+                _require(dst[row * dst_pitch:(row + 1) * dst_pitch] == expected + host_padding,
+                         f"pitched download or padding mismatch in row {row}")
+        finally:
+            rt.cudaFree(dpitch)
 
         buf = (ctypes.c_uint32 * 1024)(*[0xA5A50000 + i for i in range(1024)])
         _checked_call(rt.cudaHostRegister, buf, 4096, 2)
