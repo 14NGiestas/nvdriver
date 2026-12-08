@@ -133,6 +133,13 @@ def compare_records(original, rust):
         label = normalize_label(old["label"], mapping)
         if label != new["label"]:
             issues.append("case identity/order differs after handle normalization")
+        # A successfully freed root can be assigned a different opaque handle
+        # on the next allocation. Child frees leave their client's mapping live.
+        if kind == 0x29 and not issues and old["linux_errno"] == 0 and old["status"] == 0:
+            free_input = bytes.fromhex(old["input_top"])
+            client = word(free_input, 0)
+            if len(free_input) >= 12 and client == word(free_input, 8):
+                mapping.pop(client, None)
         cases.append({
             "original_label": old["label"],
             "rust_label": new["label"],
