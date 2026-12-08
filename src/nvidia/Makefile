@@ -4,7 +4,7 @@ NM ?= nm
 RUST_COMMON := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) -C embed-bitcode=yes $(RUST_KERNEL_EXTRA_FLAGS)
 OUT := $(ROOT)/kernel-open/nvidia
 ABI_SRC := $(ROOT)/src/common/abi/src/lib.rs
-CORE_SRC := $(shell find src -name '*.rs')
+CORE_SRC := $(shell find src -name '*.rs' -o -name '*.bin')
 KERNEL_SRC := $(shell find kernel -name '*.rs')
 .PHONY: all clean
 all: $(OUT)/nv-rust.o_binary
