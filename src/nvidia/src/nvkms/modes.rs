@@ -152,14 +152,14 @@ pub fn edid_base_block_valid(edid: &[u8]) -> bool {
     sum == 0
 }
 
-/// Computes refresh rate in milli-Hz from pixel clock (kHz) and raster totals.
+/// Rounds the refresh rate to the nearest milli-Hz from the pixel clock (kHz) and raster totals.
 pub const fn compute_refresh_mhz(pclk_khz: u32, htotal: u32, vtotal: u32) -> u32 {
     if pclk_khz == 0 || htotal == 0 || vtotal == 0 {
         return 0;
     }
     let denom = (htotal as u64) * (vtotal as u64);
     let num = (pclk_khz as u64) * 1_000_000u64;
-    (num / denom) as u32
+    ((num + denom / 2) / denom) as u32
 }
 
 /// Validates mode timings against hardware resolution and pixel-clock limits.
@@ -970,6 +970,20 @@ mod tests {
         bad[127] ^= 0xff;
         assert!(!edid_base_block_valid(&bad));
         assert_eq!(validate_mode_index_from_edid(&bad, 0, &mut mode), 0);
+    }
+
+    #[test]
+    fn detailed_timing_reports_the_nearest_millihertz() {
+        let mut edid = virtual_edid();
+        let mut mode = NvkmsModeTiming::default();
+        // Use the fixture's 2200 by 1125 raster with clocks on either side
+        // of a half-millihertz boundary and one exact integer refresh.
+        for (clock_10khz, expected) in [(14_838u16, 59_952), (14_837, 59_947), (14_850, 60_000)] {
+            edid[54..56].copy_from_slice(&clock_10khz.to_le_bytes());
+            edid[127] = edid[..127].iter().fold(0u8, |sum, &b| sum.wrapping_sub(b));
+            assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+            assert_eq!(mode.refresh_mhz, expected);
+        }
     }
 
     #[test]
