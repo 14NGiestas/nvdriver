@@ -6123,11 +6123,33 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 
 /* Validate stock 580 NvKmsModeValidationParams (176 bytes at req+12) against a candidate timing.
  * Returns true if the mode satisfies all supplied constraints, false otherwise. */
+static bool nv_rs_frequency_in_ranges(const u8 *ranges, u64 frequency)
+{
+	u32 count, i;
+
+	memcpy(&count, ranges + 4u, sizeof(count));
+	if (!count)
+		return true;
+	if (count > 8u)
+		return false;
+	for (i = 0; i < count; i++) {
+		u32 high, low;
+
+		memcpy(&high, ranges + 8u + i * 8u, sizeof(high));
+		memcpy(&low, ranges + 12u + i * 8u, sizeof(low));
+		/* ValidateMode uses strict bounds and a rounded one-percent tolerance. */
+		if (frequency > div_u64((u64)low * 99u + 50u, 100u) &&
+		    frequency < div_u64((u64)high * 101u + 50u, 100u))
+			return true;
+	}
+	return false;
+}
+
 static bool nv_rs_modeset_check_mode_validation(const u8 *mv,
 						const struct nv_rs_nvkms_mode_timing *mt)
 {
-	u32 stereo_mode = 0, dsc_mode = 0, dsc_bpp = 0;
-	u32 h_num = 0, v_num = 0, i;
+	u32 stereo_mode, dsc_mode, dsc_bpp, overrides;
+	u64 hsync_hz;
 
 	if (!mv || !mt || mt->htotal == 0 || mt->vtotal == 0)
 		return false;
@@ -6138,6 +6160,7 @@ static bool nv_rs_modeset_check_mode_validation(const u8 *mv,
 	 * +4 stereoMode(u32), +12 validSyncs { +0 ignoreEdid(u8), +4 horizSyncHz(72 B),
 	 * +76 vertRefreshHz1k(72 B) }, +160 dscMode(u32), +164 dscOverrideBitsPerPixelX16(u32). */
 	memcpy(&stereo_mode, mv + 4u, 4);
+	memcpy(&overrides, mv + 8u, 4);
 	memcpy(&dsc_mode, mv + 160u, 4);
 	memcpy(&dsc_bpp, mv + 164u, 4);
 	if (stereo_mode != 0u || dsc_mode > 2u)
@@ -6145,56 +6168,12 @@ static bool nv_rs_modeset_check_mode_validation(const u8 *mv,
 	if (dsc_bpp != 0u && (dsc_bpp < 128u || dsc_bpp > 512u))
 		return false;
 
-	/* horizSyncHz at mv + 16: +4 numRanges(u32), +8 range[8]{ high(u32), low(u32) }. */
-	memcpy(&h_num, mv + 16u + 4u, 4);
-	if (h_num > 8u)
-		return false;
-	if (h_num > 0u) {
-		u64 pclk_hz = (u64)mt->pixel_clock_khz * 1000ULL;
-		u64 hsync_hz = div_u64(pclk_hz, mt->htotal);
-		bool in_range = false;
-
-		for (i = 0; i < h_num; i++) {
-			u32 hi = 0, lo = 0;
-
-			memcpy(&hi, mv + 16u + 8u + i * 8u, 4);
-			memcpy(&lo, mv + 16u + 8u + i * 8u + 4u, 4);
-			if (hsync_hz >= (u64)lo && hsync_hz <= (u64)hi) {
-				in_range = true;
-				break;
-			}
-		}
-		if (!in_range)
-			return false;
-	}
-
-	/* vertRefreshHz1k at mv + 88: +4 numRanges(u32), +8 range[8]{ high(u32), low(u32) }. */
-	memcpy(&v_num, mv + 88u + 4u, 4);
-	if (v_num > 8u)
-		return false;
-	if (v_num > 0u) {
-		u64 denom = (u64)mt->htotal * (u64)mt->vtotal;
-		u64 num = (u64)mt->pixel_clock_khz * 1000000ULL;
-		u64 vrefresh_mhz;
-		bool in_range = false;
-
-		if (mt->flags & 0x10u) /* interlaced: two fields per frame */
-			num *= 2ULL;
-		vrefresh_mhz = div64_u64(num + denom / 2ULL, denom);
-		for (i = 0; i < v_num; i++) {
-			u32 hi = 0, lo = 0;
-
-			memcpy(&hi, mv + 88u + 8u + i * 8u, 4);
-			memcpy(&lo, mv + 88u + 8u + i * 8u + 4u, 4);
-			if (vrefresh_mhz >= (u64)lo && vrefresh_mhz <= (u64)hi) {
-				in_range = true;
-				break;
-			}
-		}
-		if (!in_range)
-			return false;
-	}
-	return true;
+	/* Clock per horizontal period, rounded as in the stock axb_div_c().
+	 * RRx1k already represents the field rate for interlace and the frame
+	 * rate for doublescan. Both VALIDATE_MODE entry points supply it. */
+	hsync_hz = div_u64((u64)mt->pixel_clock_khz * 1000u + mt->htotal / 2u, mt->htotal);
+	return ((overrides & (1u << 2)) || nv_rs_frequency_in_ranges(mv + 16u, hsync_hz)) &&
+	       ((overrides & (1u << 3)) || nv_rs_frequency_in_ranges(mv + 88u, mt->refresh_mhz));
 }
 
 /* Encode nv_rs_nvkms_mode_timing into stock 580 48-byte NvModeTimings layout. */
