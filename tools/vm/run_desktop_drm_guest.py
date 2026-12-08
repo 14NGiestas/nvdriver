@@ -280,23 +280,34 @@ shutdown_guest
     log_path.write_text(out)
     errors.extend(validate_desktop_serial(out))
 
-    smoke_json = None
-    for line in out.splitlines():
-        line = line.strip()
-        if line.startswith("NV_RS_DESKTOP_JSON "):
-            try:
-                smoke_json = json.loads(line[len("NV_RS_DESKTOP_JSON "):])
-            except json.JSONDecodeError:
-                pass
+    smoke_json = read_smoke_result(out, errors)
 
     report = {
-        "passed": len(errors) == 0 and exit_code == 0 and bool(smoke_json and smoke_json.get("passed")),
+        "passed": not errors and exit_code == 0 and smoke_json is not None and smoke_json["passed"],
         "errors": errors,
         "exit_code": exit_code,
         "smoke_result": smoke_json,
     }
     print(json.dumps(report, indent=2))
     return 0 if report["passed"] else 1
+
+
+def read_smoke_result(serial: str, errors: list[str]) -> dict | None:
+    prefix = "NV_RS_DESKTOP_JSON "
+    lines = (line.strip() for line in serial.splitlines())
+    payloads = [line[len(prefix):] for line in lines if line.startswith(prefix)]
+    if len(payloads) != 1:
+        errors.append(f"expected exactly one desktop smoke result, found {len(payloads)}")
+        return None
+    try:
+        result = json.loads(payloads[0])
+    except json.JSONDecodeError:
+        errors.append("invalid desktop smoke JSON")
+        return None
+    if not isinstance(result, dict) or type(result.get("passed")) is not bool:
+        errors.append("desktop smoke result must contain a boolean passed field")
+        return None
+    return result
 
 
 if __name__ == "__main__":
