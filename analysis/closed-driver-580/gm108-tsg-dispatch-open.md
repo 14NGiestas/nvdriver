@@ -500,6 +500,16 @@ Blocked without the b3 transcript or pre-captured oracle files: ACR load/unload,
 LS start, PMU LS start/unbind, RM API channel/memory, UVM gpu-ops, engine dispatch/live,
 BAR1 setup, graphics init, falcon VASpace.
 
+## FIFO load protocol, all slots identified
+
+`_nv028025rm` calls the following HAL slots (all now resolved by name):
+`0x660 = _nv054454rm`, `0x668 = _nv054844rm`, `0x1d8 = _nv040436rm` (the Maxwell
+doorbell, writes `FIFO+0x30090`), `0x1d0 = _nv040396rm`, `0x128 = _nv040211rm`,
+`0x540 = _nv054553rm` (fills the descriptor at `+0x6a8` and queries engine info
+`0xc2`/`0x18` through `_nv054965rm`), `0x118 = _nv040412rm`, `0x150 = _nv040399rm`
+(work-submit-token query), `0x140 = _nv040440rm`. This replaces the synthetic stubs of
+the earlier protocol trace with the original functions the driver actually dispatches.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
