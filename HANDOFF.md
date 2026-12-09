@@ -4,8 +4,18 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
-## 0. Latest status (2026-12-07)
+## 0. Latest status (2026-12-09)
 
+### 2026-12-09 - GM108 CUDA context: stock baseline, root-cause chain, and the dispatch stall
+
+- **Stock 580.178.04 runs on this GM108.** A stock `nvidia.ko` 580.178.04 for the running kernel loads, claims `0000:01:00.0`, and `cuCtxCreate_v2` returns 0 on real hardware. (595 ignores Maxwell; legacy_470 has no 6.18 module.) This gives a real working baseline and a way to capture canonical traces.
+- **Control-sequence diff (gdb syscall tracer, RM control ids from the params).** Stock and ours agree for 54 controls, then diverge at `0x20801218` (context buffer sizes): stock replies `0x2fc000`, ours `0x17000`. Pinning our reply to the stock total makes libcuda proceed to the TSG schedule (`0xa06c0101`); without it, context creation aborts (`999`) before scheduling.
+- **The dispatch stall is independent of size.** With both a pinned size and a `0x2fb000` MAIN allocation, `NV_PFIFO_ENG_RUNLIST(0)` stays PENDING (`0x00100009`): PFIFO parses the TSG but no PBDMA ever loads the channel. Verified/excluded along the way: RAMFC (incl. `0xac = 0x30000` GR context commit), USERD (`GP_PUT=1`, `GP_GET=0`), CCSR bind/enable (`0x11000001`), PBDMA latches (the `0xbad` reads are absent hardware), PBDMA presence/enable (`0x2004 = 2`, `0x204 = 3`), GR fault status (clean), FECS context (live), doorbell (HAL writes `FIFO+0x30090`; live writes change nothing), runlist mapping (PTOP decode puts every engine on runlist 0), and mixed engine types in the TSG (all channels are GR0).
+- **Context-size chain (proper fix path).** `0x20801218 -> _nv058163rm -> _nv041164rm/_nv041110rm/_nv041111rm/_nv041112rm`; the count is (nonzero of ten engine buffers from `_v041022rm`, i.e. the engine table at `+0x1e0`, size field `+0x38`) + 3, so up to 13 buffers where we build two. Our single FECS query reads ~`0x14e00`; the FECS answers we measured are far below the stock total, so the original assembles them differently.
+- **TSG header packing recovered exactly** (`_nv055353rm`): `members<<26 | timeout<<18 | scale<<14 | 0x2000 | tsg`; stock GM200 inputs `(8, 3)` reproduce `[0x1020_e007, 0]`. Our encoder now implements it (our current timeslice inputs are `(0x80, 3)` - the unit conversion differs).
+- **REA toolchain is local**: the closed object from nix, Ghidra 12.1.2 headless with relocation patching (`tools/ghidra/`), Unicorn oracles running original code, and the open 580 source. Full chain in `analysis/closed-driver-580/gm108-tsg-dispatch-open.md`.
+
+### Previous milestone (2026-12-07)
 ### 2026-12-07 - GM108 diagnostics for the `cuCtxCreate_v2` FIFO stall and flush-page parking
 
 - **Host state after the last unload leak is clean again:** `0000:01:00.0` has no driver bound, `enable=0`, no `nv_rs_pci_open`/`dma_adapter` leftovers, and no `0x91000000-0x91ffffff` reservation in `/proc/iomem` (a reboot happened since). `tainted=4160` (OOT + user, no oops bit) and no `D`-state driver threads.
