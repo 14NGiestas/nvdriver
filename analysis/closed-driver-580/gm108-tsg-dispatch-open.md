@@ -509,6 +509,10 @@ doorbell, writes `FIFO+0x30090`), `0x1d0 = _nv040396rm`, `0x128 = _nv040211rm`,
 `0xc2`/`0x18` through `_nv054965rm`), `0x118 = _nv040412rm`, `0x150 = _nv040399rm`
 (work-submit-token query), `0x140 = _nv040440rm`. This replaces the synthetic stubs of
 the earlier protocol trace with the original functions the driver actually dispatches.
+Behavior so far: `_nv040412rm` conditionally issues engine control `0x20800a61`
+(8-byte params) based on GPU flags at `+0xe00/+0xe01`; `_nv040440rm` branches on the
+engine descriptor (`0xd334df`, `0x793ceb` - the same magic values as the HAL tables)
+and returns 0/1; `_nv040399rm` reads the work-submit token.
 
 ## Tooling
 
