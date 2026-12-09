@@ -20,7 +20,7 @@
 use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
-use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
 use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
@@ -82,9 +82,6 @@ const VF_DOORBELL_PAGE: u64 = 0x3_0000;
 const BAR1_DOORBELL_BYTES: u64 = 0x1_0000;
 /// What the doorbell takes from the end of the BAR1 window: one PD0 entry.
 const BAR1_DOORBELL_SLOT: u64 = 2 << 20;
-const VF_MMU_INVALIDATE_PDB: u32 = 0xb8_0000 + 0x30a0;
-const VF_MMU_INVALIDATE_UPDB: u32 = 0xb8_0000 + 0x30a4;
-const VF_MMU_INVALIDATE: u32 = 0xb8_0000 + 0x30b0;
 
 /// Kernel-side video memory at the top of the client heap: a 32nd of the heap, 128 to 512 MiB (an 8 GiB Turing card
 /// keeps room for its CUDA working set; peak use measured there with llama.cpp was 11 MiB).
@@ -116,11 +113,6 @@ pub(crate) const SPARSE_PDE: u64 = 0x8;
 /// MMU v2 sparse PTE (`make_sparse_pte_pascal` / `NV_MMU_VER2_PTE`): `VALID = FALSE (0)`,
 /// `VOL = TRUE (1 << 3)`. Reads return 0 and writes are silently dropped without MMU fault.
 pub(crate) const SPARSE_PTE: u64 = 0x8;
-
-/// MMU v2 PTE to video memory: valid, aperture 0, kind 0 (pitch).
-pub(crate) const fn pte_vid(pa: u64) -> u64 {
-    (pa >> 4) | 0x1
-}
 
 /// The memory side of one GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xMem {
@@ -325,6 +317,13 @@ impl Ga10xMem {
     /// `bytes` (4-byte multiple) of `v` from `fb`.
     #[inline(never)]
     pub fn fill(&self, mut fb: u64, v: u32, mut bytes: u64) -> Result<(), i32> {
+        if (fb & 3) != 0 || (bytes & 3) != 0 {
+            return Err(EINVAL);
+        }
+        let end = fb.checked_add(bytes).ok_or(EINVAL)?;
+        if bytes > 0 && ((end - 1) >> 16) > 0x00ff_ffff {
+            return Err(EINVAL);
+        }
         if bytes > 0 && bytes <= u64::from(u32::MAX) * 4 {
             if let Some(rel) = self.pt_wc_off(fb, bytes) {
                 if unsafe { nv_rs_pci_bar1_wc_fill32(self.regs.0, rel, v, (bytes / 4) as u32) } == 0
@@ -556,8 +555,9 @@ impl Ga10xMem {
     // ---- TLB ----
 
     fn invalidate_wait(&self) -> Result<(), i32> {
-        if crate::ga10x_gsp::poll_busy(200_000, || self.regs.rd(VF_MMU_INVALIDATE) & (1 << 31) == 0)
-        {
+        if crate::ga10x_gsp::poll_busy(200_000, || {
+            self.regs.rd(fw::VF_MMU_INVALIDATE) & (1 << 31) == 0
+        }) {
             Ok(())
         } else {
             Err(ETIMEDOUT)
@@ -567,19 +567,32 @@ impl Ga10xMem {
     /// TLB invalidate of `pdb` (0 = every PDB).
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
-        let mut v = (1u32 << 31) | 1; // TRIGGER, ALL_VA
-        self.invalidate_wait()?;
-        if pdb != 0 {
-            // PDB ADDR 31:4 = address >> 12, aperture 1:1 = video memory; upper bits 19:0
-            self.regs
-                .wr(VF_MMU_INVALIDATE_PDB, ((pdb >> 12) as u32) << 4);
-            self.regs
-                .wr(VF_MMU_INVALIDATE_UPDB, ((pdb >> 40) as u32) & 0xf_ffff);
+        let command = if pdb == 0 {
+            VfTlbInvalidate::AllPdbs
         } else {
-            v |= 1 << 1; // ALL_PDB
+            VfTlbInvalidate::VideoPdb(pdb)
+        };
+        command.issue(
+            || self.invalidate_wait(),
+            |reg, value| self.regs.wr(reg, value),
+        )
+    }
+
+    fn update_bar1_root(&self, root: u64, entry: u64, turing: bool) -> Result<(), i32> {
+        self.wr64(root, entry);
+        if !turing {
+            let _ = self.rd32(root);
+            return self.tlb_invalidate(0);
         }
-        self.regs.wr(VF_MMU_INVALIDATE, v);
-        self.invalidate_wait()
+
+        // Drain the PRAMIN writes and verify the root before invalidating BAR1.
+        if self.rd64(root) != entry {
+            return Err(EIO);
+        }
+        VfTlbInvalidate::TuringBar1(root).issue(
+            || self.invalidate_wait(),
+            |reg, value| self.regs.wr(reg, value),
+        )
     }
 
     // ---- page-table entries ----
@@ -648,7 +661,7 @@ impl Ga10xMem {
     /// The window can be shorter than video memory and shorter than one PD0 covers (`fw::bar1_identity_extent`). The
     /// last PD0 is then filled only as far as BAR1 goes; its other PTEs stay invalid (`alloc` zeroes the page).
     #[inline(never)]
-    pub fn bar1_identity(&mut self) -> Result<(), i32> {
+    pub fn bar1_identity(&mut self, turing: bool) -> Result<(), i32> {
         // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
         let doorbell_bytes = if self.v3 { BAR1_DOORBELL_SLOT } else { 0 };
         let Some((len, n_pd0, vram)) =
@@ -668,6 +681,17 @@ impl Ga10xMem {
         };
         let root = self.info.bar1_pde;
         let old = self.rd64(root);
+        if turing && (old as u32 == u32::MAX || (old >> 32) as u32 == u32::MAX) {
+            crate::ga10x_gsp::error(
+                self.regs.0,
+                b"BAR1 root: unreadable entry (root, entry)\0",
+                root,
+                old,
+                0,
+                0,
+            );
+            return Err(EIO);
+        }
         // the directories between the root and PD0, a page each: PD1, PD2 and, in version 3, PD3
         let uppers: u64 = if self.v3 { 3 } else { 2 };
         let Some(pd1) = self.alloc(uppers << 12, 0x1000) else {
@@ -714,13 +738,14 @@ impl Ga10xMem {
             self.wr64(pd0 + (vram >> 21) * 16 + 8, small_pde);
             small = Some(pt);
         }
-        self.wr64(root, self.pde(pd1 + ((uppers - 1) << 12)));
-        let _ = self.rd32(root);
-        let r = self.tlb_invalidate(0).and_then(|()| self.bar1_check(vram));
+        let entry = self.pde(pd1 + ((uppers - 1) << 12));
+        let r = self
+            .update_bar1_root(root, entry, turing)
+            .and_then(|()| self.bar1_check(vram));
         if let Err(e) = r {
-            self.wr64(root, old);
+            let rollback = self.update_bar1_root(root, old, turing);
             // without the invalidate the GPU may still walk these tables: then they stay allocated
-            if self.tlb_invalidate(0).is_ok() {
+            if rollback.is_ok() {
                 self.free(pd0, (n_pd0 as u64) << 12);
                 self.free(pd1, uppers << 12);
                 if let Some(pt) = small {
@@ -729,9 +754,9 @@ impl Ga10xMem {
             }
             crate::ga10x_gsp::error(
                 self.regs.0,
-                b"BAR1 window: check failed, taken back (error)\0",
+                b"BAR1 window: setup failed (error, rollback error)\0",
                 e as u64,
-                0,
+                rollback.err().unwrap_or(0) as u64,
                 0,
                 0,
             );
@@ -766,18 +791,20 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// Zeroes newly allocated video memory (4 KiB granular): it may hold what another process left there, and programs
-    /// rely on it being zero. Only what the 1:1 window shows: the BAR0 window is too slow for the rest of a large block.
+    /// Zeroes newly allocated video memory (4-byte aligned, typically 4 KiB granular): it may hold
+    /// what another process left there, and programs rely on it being zero. Uses the fast 1:1 BAR1
+    /// window for the prefix below `bar1_mapped` and falls back to the verified BAR0/PRAMIN window
+    /// for any tail at or above `bar1_mapped`, failing closed if any byte cannot be zeroed.
     #[inline(never)]
     pub fn zero(&self, phys: u64, bytes: u64) -> Result<(), i32> {
-        let (mut at, end) = (phys, phys.checked_add(bytes).ok_or(EINVAL)?);
-        while let Some(len) = fw::bar1_zero_len(at, end, self.bar1_mapped) {
-            if unsafe { nv_rs_pci_bar1_zero(self.regs.0, at, len) } != 0 {
-                self.fill(at, 0, len)?;
-            }
-            at += len;
-        }
-        Ok(())
+        fw::zero_vram_range(
+            phys,
+            bytes,
+            self.bar1_mapped,
+            EINVAL,
+            |at, len| unsafe { nv_rs_pci_bar1_zero(self.regs.0, at, len) } == 0,
+            |at, len| self.fill(at, 0, len),
+        )
     }
 
     /// A word written through the BAR0 window reads back through BAR1, and the other way round.
@@ -1161,6 +1188,7 @@ impl Ga10xMem {
     /// Maps `pages_n` contiguous 4 KiB VRAM pages starting at `(va, phys_start)` using MMU v2
     /// 2 MiB huge pages (PD0 low leaf PTE) and 64 KiB big pages (PD0 low Big-PT) wherever aligned,
     /// falling back to 4 KiB Small-PT entries for unaligned head/tail regions.
+    #[allow(dead_code)]
     #[inline(never)]
     pub fn map4k_range_vram(
         &mut self,
@@ -1170,7 +1198,58 @@ impl Ga10xMem {
         pages_n: u64,
         kind: u8,
     ) -> Result<(), i32> {
-        let flags = 1u64 | (u64::from(kind) << 56);
+        self.map4k_range_vram_flags(root, va, phys_start, pages_n, kind, false, false)
+    }
+
+    /// Variant of [`Self::map4k_range_vram`] programming explicit MMU v2 `read_only` (bit 6)
+    /// and `volatile` (bit 3) PTE attributes.
+    #[allow(dead_code)]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn map4k_range_vram_flags(
+        &mut self,
+        root: u64,
+        va: u64,
+        phys_start: u64,
+        pages_n: u64,
+        kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> Result<(), i32> {
+        self.map4k_range_vram_flags_tracked(
+            root,
+            va,
+            phys_start,
+            pages_n,
+            kind,
+            read_only,
+            volatile,
+        )
+        .map_err(|(e, _)| e)
+    }
+
+    /// Like [`Self::map4k_range_vram_flags`], returning `Err((errno, written_pages))` on failure
+    /// where `written_pages` is the exact count of 4 KiB-equivalent pages whose PTEs were written
+    /// before the error (0 if the first writer call rejected before modifying any PTE).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn map4k_range_vram_flags_tracked(
+        &mut self,
+        root: u64,
+        va: u64,
+        phys_start: u64,
+        pages_n: u64,
+        kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> Result<(), (i32, u64)> {
+        let mut flags = 1u64 | (u64::from(kind) << 56);
+        if volatile {
+            flags |= 1 << 3;
+        }
+        if read_only {
+            flags |= 1 << 6;
+        }
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;
         let mut cached_pd0 = 0u64;
@@ -1183,7 +1262,7 @@ impl Ga10xMem {
             let pd0 = if pd0_key == cached_pd0_key {
                 cached_pd0
             } else {
-                let p = self.ensure_pd0(root, cur_va)?;
+                let p = self.ensure_pd0(root, cur_va).map_err(|e| (e, done))?;
                 cached_pd0_key = pd0_key;
                 cached_pd0 = p;
                 p
@@ -1209,22 +1288,24 @@ impl Ga10xMem {
                 let n_big = slot_rem >> 4;
                 let big_idx = pt_idx >> 4;
                 let big_pt = if (low & 1) != 0 {
-                    self.demote_2m_to_64k(pd0, slot_off)?
+                    self.demote_2m_to_64k(pd0, slot_off)
+                        .map_err(|e| (e, done))?
                 } else if (low >> 1) & 3 != 0 {
                     ((low >> 8) & ((1 << 46) - 1)) << 12
                 } else {
-                    let p = self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
+                    let p = self.alloc(0x1000, 0x1000).ok_or((ENOMEM, done))?;
                     if low == SPARSE_PDE && high == 0 {
                         self.fill_ptes(p, 0, 32, SPARSE_PTE);
                     }
                     self.wr64(pd0 + slot_off, pde_vid(p));
                     p
                 };
+                self.write_vram_ptes(big_pt, big_idx, cur_pa, 0x1_0000, flags, n_big)
+                    .map_err(|e| (e, done))?;
                 if (high >> 1) & 3 != 0 {
                     let small_pt = ((high >> 8) & ((1 << 46) - 1)) << 12;
                     self.zero_ptes(small_pt, pt_idx, n_big * 16);
                 }
-                self.write_vram_ptes(big_pt, big_idx, cur_pa, 0x1_0000, flags, n_big)?;
                 done += n_big * 16;
                 continue;
             }
@@ -1235,8 +1316,11 @@ impl Ga10xMem {
             } else {
                 slot_rem
             };
-            let small_pt = self.prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)?;
-            self.write_vram_ptes(small_pt, pt_idx, cur_pa, 0x1000, flags, chunk)?;
+            let small_pt = self
+                .prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)
+                .map_err(|e| (e, done))?;
+            self.write_vram_ptes(small_pt, pt_idx, cur_pa, 0x1000, flags, chunk)
+                .map_err(|e| (e, done))?;
             done += chunk;
         }
         Ok(())
@@ -1245,6 +1329,7 @@ impl Ga10xMem {
     /// Maps a slice of 4 KiB coherent system-memory DMA addresses starting at `va` with MMU v2
     /// PTE `kind` (bits 63:56), demoting any overlapping 2 MiB / 64 KiB entries and writing PTEs
     /// via BAR1 WC (or BAR0 fallback).
+    #[allow(dead_code)]
     #[inline(never)]
     pub fn map4k_range_sysmem(
         &mut self,
@@ -1253,7 +1338,45 @@ impl Ga10xMem {
         dmas: &[u64],
         kind: u8,
     ) -> Result<(), i32> {
-        let flags = 1u64 | (2 << 1) | (1 << 3) | (u64::from(kind) << 56);
+        self.map4k_range_sysmem_flags(root, va, dmas, kind, false, true)
+    }
+
+    /// Variant of [`Self::map4k_range_sysmem`] programming explicit MMU v2 `read_only` (bit 6)
+    /// and `volatile` (bit 3) PTE attributes.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub fn map4k_range_sysmem_flags(
+        &mut self,
+        root: u64,
+        va: u64,
+        dmas: &[u64],
+        kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> Result<(), i32> {
+        self.map4k_range_sysmem_flags_tracked(root, va, dmas, kind, read_only, volatile)
+            .map_err(|(e, _)| e)
+    }
+
+    /// Like [`Self::map4k_range_sysmem_flags`], returning `Err((errno, written_pages))` on failure
+    /// where `written_pages` is the exact count of pages whose PTEs were written before the error.
+    #[inline(never)]
+    pub fn map4k_range_sysmem_flags_tracked(
+        &mut self,
+        root: u64,
+        va: u64,
+        dmas: &[u64],
+        kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> Result<(), (i32, u64)> {
+        let mut flags = 1u64 | (2 << 1) | (u64::from(kind) << 56);
+        if volatile {
+            flags |= 1 << 3;
+        }
+        if read_only {
+            flags |= 1 << 6;
+        }
         let total = dmas.len() as u64;
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;
@@ -1266,14 +1389,17 @@ impl Ga10xMem {
             let pd0 = if pd0_key == cached_pd0_key {
                 cached_pd0
             } else {
-                let p = self.ensure_pd0(root, cur_va)?;
+                let p = self.ensure_pd0(root, cur_va).map_err(|e| (e, done))?;
                 cached_pd0_key = pd0_key;
                 cached_pd0 = p;
                 p
             };
-            let pt = self.prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)?;
+            let pt = self
+                .prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)
+                .map_err(|e| (e, done))?;
             let slice = &dmas[done as usize..(done + chunk) as usize];
-            self.write_sysmem_ptes(pt, pt_idx, slice, flags)?;
+            self.write_sysmem_ptes(pt, pt_idx, slice, flags)
+                .map_err(|e| (e, done))?;
             done += chunk;
         }
         Ok(())
@@ -1383,8 +1509,12 @@ impl Ga10xMem {
     /// splitting a partial 512 MiB / 2 MiB / 64 KiB entry so the caller preserves the reservation.
     #[inline(never)]
     pub fn unsparsify_range(&mut self, root: u64, va: u64, len: u64) -> Result<(), i32> {
+        let page_off = va & 0xfff;
         let mut cur_va = va & !0xfff;
-        let mut rem = len.div_ceil(0x1000).saturating_mul(0x1000);
+        let mut rem = page_off
+            .saturating_add(len)
+            .div_ceil(0x1000)
+            .saturating_mul(0x1000);
         while rem > 0 {
             let pd1_rem = 0x2000_0000 - (cur_va & 0x1fff_ffff);
             let Some(pd1) = self.find_pd1(root, cur_va) else {

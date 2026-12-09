@@ -24,6 +24,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 /* =========================================================================
@@ -325,6 +326,7 @@ struct smoke_result {
 	uint32_t count_encoders;
 	uint32_t count_modes;
 	uint32_t first_crtc_id;
+	uint32_t crtc_mask;
 	uint32_t first_connector_id;
 	struct drm_mode_modeinfo first_mode;
 	uint32_t dpy_id;
@@ -424,91 +426,128 @@ static int check_client_caps(int fd)
 	return 1;
 }
 
-static int check_resources_and_connector(int fd, struct smoke_result *r)
+static int pick_encoder_crtc(int fd, uint32_t encoder_id, const uint32_t *crtcs,
+			     uint32_t ncrtcs, struct smoke_result *r)
 {
-	struct drm_mode_card_res res;
-	uint32_t fb_ids[32];
-	uint32_t crtc_ids[32];
-	uint32_t conn_ids[32];
-	uint32_t enc_ids[32];
-	struct drm_mode_get_connector conn;
-	struct drm_mode_modeinfo modes[64];
-	uint32_t conn_props[32];
-	uint64_t conn_prop_vals[32];
-	uint32_t conn_encs[16];
+	struct drm_mode_get_encoder enc = { .encoder_id = encoder_id };
+	uint32_t i, selected = ncrtcs;
 
-	memset(&res, 0, sizeof(res));
+	if (!encoder_id || ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) != 0)
+		return 0;
+	for (i = 0; i < ncrtcs && i < 32; i++) {
+		if (!(enc.possible_crtcs & (1u << i)))
+			continue;
+		if (crtcs[i] == enc.crtc_id) {
+			selected = i;
+			break;
+		}
+		if (selected == ncrtcs)
+			selected = i;
+	}
+	if (selected == ncrtcs)
+		return 0;
+	r->first_crtc_id = crtcs[selected];
+	r->crtc_mask = 1u << selected;
+	return 1;
+}
+
+static int probe_output(int fd, uint32_t id, const uint32_t *crtcs,
+			uint32_t ncrtcs, struct smoke_result *r)
+{
+	struct drm_mode_get_connector conn = { .connector_id = id };
+	struct drm_mode_modeinfo *modes;
+	uint32_t *encoders, i, nmodes, nencoders;
+	int found = 0;
+
+	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0 ||
+	    conn.connection != 1 /* DRM_MODE_CONNECTED */ || !conn.count_modes)
+		return 0;
+	nmodes = conn.count_modes;
+	nencoders = conn.count_encoders;
+	modes = calloc(nmodes, sizeof(*modes));
+	encoders = calloc(nencoders, sizeof(*encoders));
+	if (!modes || (nencoders && !encoders))
+		goto out;
+	conn.count_props = 0;
+	conn.modes_ptr = (uintptr_t)modes;
+	conn.encoders_ptr = (uintptr_t)encoders;
+	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0 || conn.connection != 1)
+		goto out;
+	if (conn.count_modes > nmodes || conn.count_encoders > nencoders) {
+		found = -EAGAIN;
+		goto out;
+	}
+	if (!conn.count_modes || !modes[0].hdisplay || !modes[0].vdisplay)
+		goto out;
+	found = pick_encoder_crtc(fd, conn.encoder_id, crtcs, ncrtcs, r);
+	for (i = 0; !found && i < conn.count_encoders; i++) {
+		if (encoders[i] != conn.encoder_id)
+			found = pick_encoder_crtc(fd, encoders[i], crtcs, ncrtcs, r);
+	}
+	if (found) {
+		r->first_connector_id = id;
+		r->first_mode = modes[0];
+		r->count_modes = conn.count_modes;
+		r->connector = 1;
+	}
+out:
+	free(encoders);
+	free(modes);
+	return found;
+}
+
+static int probe_output_routes(int fd, struct smoke_result *r)
+{
+	struct drm_mode_card_res res = { 0 };
+	uint32_t *crtcs, *conns, i;
+	int found = 0;
+
 	if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0)
 		return 0;
-
 	r->count_crtcs = res.count_crtcs;
 	r->count_connectors = res.count_connectors;
 	r->count_encoders = res.count_encoders;
-
-	if (res.count_crtcs < 1 || res.count_connectors < 1 || res.count_encoders < 1)
+	if (!res.count_crtcs || !res.count_connectors || !res.count_encoders)
 		return 0;
-
-	memset(fb_ids, 0, sizeof(fb_ids));
-	memset(crtc_ids, 0, sizeof(crtc_ids));
-	memset(conn_ids, 0, sizeof(conn_ids));
-	memset(enc_ids, 0, sizeof(enc_ids));
-
-	res.fb_id_ptr = (uint64_t)(uintptr_t)fb_ids;
-	res.crtc_id_ptr = (uint64_t)(uintptr_t)crtc_ids;
-	res.connector_id_ptr = (uint64_t)(uintptr_t)conn_ids;
-	res.encoder_id_ptr = (uint64_t)(uintptr_t)enc_ids;
-	if (res.count_fbs > 32)
-		res.count_fbs = 32;
-	if (res.count_crtcs > 32)
-		res.count_crtcs = 32;
-	if (res.count_connectors > 32)
-		res.count_connectors = 32;
-	if (res.count_encoders > 32)
-		res.count_encoders = 32;
-
-	if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0)
-		return 0;
-	if (crtc_ids[0] == 0 || conn_ids[0] == 0)
-		return 0;
-
-	r->first_crtc_id = crtc_ids[0];
-	r->first_connector_id = conn_ids[0];
+	crtcs = calloc(res.count_crtcs, sizeof(*crtcs));
+	conns = calloc(res.count_connectors, sizeof(*conns));
+	if (!crtcs || !conns)
+		goto out;
+	res.crtc_id_ptr = (uintptr_t)crtcs;
+	res.connector_id_ptr = (uintptr_t)conns;
+	res.count_fbs = res.count_encoders = 0;
+	if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0 ||
+	    !res.count_crtcs || !res.count_connectors)
+		goto out;
+	if (res.count_crtcs > r->count_crtcs || res.count_connectors > r->count_connectors) {
+		found = -EAGAIN;
+		goto out;
+	}
+	r->count_crtcs = res.count_crtcs;
+	r->count_connectors = res.count_connectors;
+	r->count_encoders = res.count_encoders;
 	r->resources = 1;
+	r->first_crtc_id = crtcs[0];
+	r->first_connector_id = conns[0];
+	for (i = 0; !found && i < res.count_connectors; i++)
+		found = probe_output(fd, conns[i], crtcs, res.count_crtcs, r);
+out:
+	free(conns);
+	free(crtcs);
+	return found;
+}
 
-	/* Probe connector modes. */
-	memset(&conn, 0, sizeof(conn));
-	conn.connector_id = r->first_connector_id;
-	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0)
-		return 0;
+static int check_resources_and_connector(int fd, struct smoke_result *r)
+{
+	int attempt;
 
-	r->count_modes = conn.count_modes;
-	if (conn.count_modes < 1)
-		return 0;
+	for (attempt = 0; attempt < 3; attempt++) {
+		int result = probe_output_routes(fd, r);
 
-	memset(modes, 0, sizeof(modes));
-	memset(conn_props, 0, sizeof(conn_props));
-	memset(conn_prop_vals, 0, sizeof(conn_prop_vals));
-	memset(conn_encs, 0, sizeof(conn_encs));
-
-	conn.modes_ptr = (uint64_t)(uintptr_t)modes;
-	conn.props_ptr = (uint64_t)(uintptr_t)conn_props;
-	conn.prop_values_ptr = (uint64_t)(uintptr_t)conn_prop_vals;
-	conn.encoders_ptr = (uint64_t)(uintptr_t)conn_encs;
-	if (conn.count_modes > 64)
-		conn.count_modes = 64;
-	if (conn.count_props > 32)
-		conn.count_props = 32;
-	if (conn.count_encoders > 16)
-		conn.count_encoders = 16;
-
-	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0)
-		return 0;
-	if (conn.count_modes < 1 || modes[0].hdisplay == 0 || modes[0].vdisplay == 0)
-		return 0;
-
-	r->first_mode = modes[0];
-	r->connector = 1;
-	return 1;
+		if (result != -EAGAIN)
+			return result;
+	}
+	return 0;
 }
 
 static int check_dumb_fb(int fd)
@@ -815,6 +854,17 @@ static int check_dpy_conn_roundtrip(int fd, struct smoke_result *r)
 	return (to_conn.connectorId == r->first_connector_id);
 }
 
+static int check_crtc_crc32_errno(int fd, uint32_t crtc_id, int expected_errno)
+{
+	struct drm_nvidia_get_crtc_crc32_params v1 = { .crtc_id = crtc_id };
+	struct drm_nvidia_get_crtc_crc32_v2_params v2 = { .crtc_id = crtc_id };
+
+	return ioctl(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32, &v1) == -1 &&
+	       errno == expected_errno &&
+	       ioctl(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32_V2, &v2) == -1 &&
+	       errno == expected_errno;
+}
+
 static int check_crtc_crc32(int fd, struct smoke_result *r)
 {
 	struct drm_nvidia_get_crtc_crc32_params v1;
@@ -823,9 +873,16 @@ static int check_crtc_crc32(int fd, struct smoke_result *r)
 	if (r->first_crtc_id == 0)
 		return 0;
 
+	if (r->dev_info && r->gpu_id == 0) {
+		/* The virtual CRTC has no hardware CRC notifier. Query ID 0 as
+		 * well so a disconnected DRM device returning ENODEV cannot pass. */
+		return check_crtc_crc32_errno(fd, r->first_crtc_id, ENODEV) &&
+		       check_crtc_crc32_errno(fd, 0, ENOENT);
+	}
+
 	memset(&v1, 0, sizeof(v1));
 	v1.crtc_id = r->first_crtc_id;
-	/* Without hardware CRC register readout, v1 returns EOPNOTSUPP and v2 reports supported=0. */
+	/* In the unsupported-operation path, v2 reports supported=0. */
 	if (ioctl(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32, &v1) == 0 || errno != EOPNOTSUPP)
 		return 0;
 
@@ -991,103 +1048,128 @@ out:
 	return ok;
 }
 
-static uint32_t find_drm_prop_id(int fd, uint32_t obj_id, uint32_t obj_type,
-				 const char *name)
+static uint32_t drm_object_property(int fd, uint32_t obj_id, uint32_t obj_type,
+				    const char *name, uint64_t *value)
 {
-	struct drm_mode_obj_get_properties props;
-	uint32_t ids[32];
-	uint64_t vals[32];
-	uint32_t i;
+	struct drm_mode_obj_get_properties props = { .obj_id = obj_id, .obj_type = obj_type };
+	uint32_t *ids, capacity, i, found = 0;
+	uint64_t *values;
 
-	memset(&props, 0, sizeof(props));
-	props.obj_id = obj_id;
-	props.obj_type = obj_type;
-	props.props_ptr = (uint64_t)(uintptr_t)ids;
-	props.prop_values_ptr = (uint64_t)(uintptr_t)vals;
-	props.count_props = 32;
-	if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0)
+	if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0 || !props.count_props)
 		return 0;
-	if (props.count_props > 32)
-		props.count_props = 32;
+	capacity = props.count_props;
+	ids = calloc(capacity, sizeof(*ids));
+	values = calloc(capacity, sizeof(*values));
+	if (!ids || !values)
+		goto out;
+	props.props_ptr = (uintptr_t)ids;
+	props.prop_values_ptr = (uintptr_t)values;
+	if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0 || props.count_props > capacity)
+		goto out;
 	for (i = 0; i < props.count_props; i++) {
-		struct drm_mode_get_property gp;
+		struct drm_mode_get_property gp = { .prop_id = ids[i] };
 
-		memset(&gp, 0, sizeof(gp));
-		gp.prop_id = ids[i];
-		if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) == 0 &&
-		    strcmp(gp.name, name) == 0)
-			return ids[i];
-	}
-	return 0;
-}
-
-static uint32_t find_primary_plane_id(int fd)
-{
-	struct drm_mode_get_plane_res pres;
-	uint32_t plane_ids[16];
-	uint32_t i;
-
-	memset(&pres, 0, sizeof(pres));
-	pres.plane_id_ptr = (uint64_t)(uintptr_t)plane_ids;
-	pres.count_planes = 16;
-	if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) != 0 ||
-	    pres.count_planes == 0)
-		return 0;
-	if (pres.count_planes > 16)
-		pres.count_planes = 16;
-	for (i = 0; i < pres.count_planes; i++) {
-		struct drm_mode_obj_get_properties props;
-		uint32_t ids[32];
-		uint64_t vals[32];
-		uint32_t j;
-
-		memset(&props, 0, sizeof(props));
-		props.obj_id = plane_ids[i];
-		props.obj_type = DRM_MODE_OBJECT_PLANE;
-		props.props_ptr = (uint64_t)(uintptr_t)ids;
-		props.prop_values_ptr = (uint64_t)(uintptr_t)vals;
-		props.count_props = 32;
-		if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0)
-			continue;
-		if (props.count_props > 32)
-			props.count_props = 32;
-		for (j = 0; j < props.count_props; j++) {
-			struct drm_mode_get_property gp;
-
-			memset(&gp, 0, sizeof(gp));
-			gp.prop_id = ids[j];
-			if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) == 0 &&
-			    strcmp(gp.name, "type") == 0 &&
-			    vals[j] == DRM_PLANE_TYPE_PRIMARY)
-				return plane_ids[i];
+		if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) == 0 && strcmp(gp.name, name) == 0) {
+			found = ids[i];
+			if (value)
+				*value = values[i];
+			break;
 		}
 	}
-	return 0;
+out:
+	free(values);
+	free(ids);
+	return found;
+}
+
+static uint32_t find_drm_prop_id(int fd, uint32_t obj_id, uint32_t obj_type, const char *name)
+{
+	return drm_object_property(fd, obj_id, obj_type, name, NULL);
+}
+
+static uint32_t find_primary_plane_id(int fd, uint32_t crtc_mask)
+{
+	struct drm_mode_get_plane_res pres = { 0 };
+	uint32_t *ids, capacity, i, found = 0;
+
+	if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) != 0 || !pres.count_planes)
+		return 0;
+	capacity = pres.count_planes;
+	ids = calloc(capacity, sizeof(*ids));
+	if (!ids)
+		return 0;
+	pres.plane_id_ptr = (uintptr_t)ids;
+	if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) == 0 && pres.count_planes <= capacity) {
+		for (i = 0; i < pres.count_planes; i++) {
+			struct drm_mode_get_plane plane = { .plane_id = ids[i] };
+			uint64_t type;
+
+			if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &plane) == 0 &&
+			    (plane.possible_crtcs & crtc_mask) &&
+			    drm_object_property(fd, ids[i], DRM_MODE_OBJECT_PLANE, "type", &type) &&
+			    type == DRM_PLANE_TYPE_PRIMARY) {
+				found = ids[i];
+				break;
+			}
+		}
+	}
+	free(ids);
+	return found;
+}
+
+static int64_t monotonic_ms(void)
+{
+	struct timespec t;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &t) != 0)
+		return -1;
+	return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
 static int wait_drm_flip_event(int fd, int timeout_ms, uint64_t expected_cookie)
 {
-	struct pollfd pfd;
-	uint8_t evbuf[256];
-	ssize_t n;
-	struct drm_event *ev;
-	struct drm_event_vblank *vbl;
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	uint8_t evbuf[4096]; /* DRM's per-file event space. */
+	int64_t start = monotonic_ms();
+	int64_t deadline = start + timeout_ms;
 
-	pfd.fd = fd;
-	pfd.events = POLLIN;
-	pfd.revents = 0;
-	if (poll(&pfd, 1, timeout_ms) <= 0 || !(pfd.revents & POLLIN))
+	if (start < 0)
 		return 0;
-	n = read(fd, evbuf, sizeof(evbuf));
-	if (n < (ssize_t)sizeof(struct drm_event_vblank))
-		return 0;
-	ev = (struct drm_event *)evbuf;
-	if (ev->type != DRM_EVENT_FLIP_COMPLETE ||
-	    ev->length < sizeof(struct drm_event_vblank) ||
-	    (ssize_t)ev->length > n)
-		return 0;
-	vbl = (struct drm_event_vblank *)evbuf;
-	return (vbl->user_data == expected_cookie);
+	for (;;) {
+		int64_t now = monotonic_ms();
+		size_t offset = 0;
+		ssize_t n;
+		int ready;
+
+		if (now < 0 || now > deadline)
+			return 0;
+		ready = poll(&pfd, 1, (int)(deadline - now));
+		if (ready < 0 && errno == EINTR)
+			continue;
+		if (ready <= 0 || !(pfd.revents & POLLIN))
+			return 0;
+		n = read(fd, evbuf, sizeof(evbuf));
+		if (n < 0 && (errno == EINTR || errno == EAGAIN))
+			continue;
+		if (n <= 0)
+			return 0;
+		while (offset + sizeof(struct drm_event) <= (size_t)n) {
+			struct drm_event ev;
+
+			memcpy(&ev, evbuf + offset, sizeof(ev));
+			if (ev.length < sizeof(ev) || ev.length > (size_t)n - offset)
+				return 0;
+			if (ev.type == DRM_EVENT_FLIP_COMPLETE &&
+			    ev.length >= sizeof(struct drm_event_vblank)) {
+				struct drm_event_vblank flip;
+
+				memcpy(&flip, evbuf + offset, sizeof(flip));
+				if (flip.user_data == expected_cookie)
+					return 1;
+			}
+			offset += ev.length;
+		}
+	}
 }
 
 static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
@@ -1111,7 +1193,7 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	    r->first_mode.hdisplay == 0 || r->first_mode.vdisplay == 0)
 		return 0;
 
-	plane_id = find_primary_plane_id(fd);
+	plane_id = find_primary_plane_id(fd, r->crtc_mask);
 	if (!plane_id)
 		return 0;
 
@@ -1635,25 +1717,24 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			free(sm);
 			MS_FAIL(30);
 		}
-		/* Authorized owner gets honest EOPNOTSUPP until full per-head decode is wired. */
+		/* Authorized owner gets honest ENODEV without physical display channels (or 0 if live). */
 		memcpy(sm + 0, &dev_h, 4);
 		sm[4] = 0;
-		if (nvkms_call(ms_fd, 9, sm, 171936) == 0 || errno != EOPNOTSUPP) {
+		if (nvkms_call(ms_fd, 9, sm, 171936) != 0 && errno != ENODEV) {
 			free(sm);
 			MS_FAIL(31);
 		}
 		sm[4] = 1;
-		if (nvkms_call(ms_fd, 9, sm, 171936) == 0 || errno != EOPNOTSUPP) {
+		if (nvkms_call(ms_fd, 9, sm, 171936) != 0 && errno != ENODEV) {
 			free(sm);
 			MS_FAIL(31);
 		}
 		free(sm);
 
-		/* Nonzero event interest returns honest EOPNOTSUPP until chardev producers exist;
-		 * clearing interest mask to 0 succeeds. */
+		/* Event interest subscription succeeds for valid mask and for clearing to 0. */
 		memset(evi, 0, sizeof(evi));
 		memcpy(evi + 0, &mask, 4);
-		if (nvkms_call(ms_fd, 33, evi, sizeof(evi)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 33, evi, sizeof(evi)) != 0)
 			MS_FAIL(32);
 		memset(evi, 0, sizeof(evi));
 		if (nvkms_call(ms_fd, 33, evi, sizeof(evi)) != 0)
@@ -1669,9 +1750,9 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (nvkms_call(ms_fd2, 15, flp, sizeof(flp)) == 0 || errno != EPERM)
 			MS_FAIL(33);
 
-		/* Owner ms_fd gets honest EOPNOTSUPP until per-head surface decode is wired. */
+		/* Owner ms_fd gets honest ENODEV without physical display channels (or 0 if live). */
 		memcpy(flp + 0, &dev_h, 4);
-		if (nvkms_call(ms_fd, 15, flp, sizeof(flp)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 15, flp, sizeof(flp)) != 0 && errno != ENODEV)
 			MS_FAIL(34);
 
 		/* GET_NEXT_EVENT with no pending events succeeds with valid = 0. */
@@ -1693,7 +1774,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(cur + 4, &disp_h, 4);
 		memcpy(cur + 8, &head, 4);
 		memcpy(cur + 12, &surf_h, 4);
-		if (nvkms_call(ms_fd, 10, cur, sizeof(cur)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 10, cur, sizeof(cur)) != 0 && errno != ENODEV)
 			MS_FAIL(37);
 
 		/* Unauthorized non-owner ms_fd2 must fail MOVE_CURSOR with EPERM. */
@@ -1715,21 +1796,21 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(lut + 0, &dev_h, 4);
 		memcpy(lut + 4, &disp_h, 4);
 		memcpy(lut + 8, &head, 4);
-		if (nvkms_call(ms_fd, 12, lut, sizeof(lut)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 12, lut, sizeof(lut)) != 0 && errno != ENODEV)
 			MS_FAIL(39);
 
 		memset(clut, 0, sizeof(clut));
 		memcpy(clut + 0, &dev_h, 4);
 		memcpy(clut + 4, &disp_h, 4);
 		memcpy(clut + 8, &head, 4);
-		if (nvkms_call(ms_fd, 13, clut, sizeof(clut)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 13, clut, sizeof(clut)) != 0 && errno != ENODEV)
 			MS_FAIL(40);
 
 		memset(idle, 0, sizeof(idle));
 		memcpy(idle + 0, &dev_h, 4);
 		memcpy(idle + 4, &disp_h, 4);
 		memcpy(idle + 8, &hmask, 4);
-		if (nvkms_call(ms_fd, 14, idle, sizeof(idle)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 14, idle, sizeof(idle)) != 0 && errno != ENODEV)
 			MS_FAIL(41);
 
 		memset(ddpy, 0, sizeof(ddpy));
@@ -1743,9 +1824,9 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (!lpos)
 			MS_FAIL(43);
 		memcpy(lpos + 0, &dev_h, 4);
-		memcpy(lpos + 4, &disp_h, 4);
-		memcpy(lpos + 8, &head, 4);
-		if (nvkms_call(ms_fd, 37, lpos, 1196) == 0 || errno != EOPNOTSUPP) {
+		memcpy(lpos + 4, &hmask, 4);
+		memcpy(lpos + 8, &hmask, 4);
+		if (nvkms_call(ms_fd, 37, lpos, 1196) != 0 && errno != ENODEV) {
 			free(lpos);
 			MS_FAIL(44);
 		}
@@ -1772,7 +1853,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(sbuf + 8, &dpy_id, 4);
 		memcpy(sbuf + 12, &dpy_attr, 4);
 		memcpy(sbuf + 16, &set_v, 8);
-		if (nvkms_call(ms_fd, 22, sbuf, sizeof(sbuf)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 22, sbuf, sizeof(sbuf)) == 0 || errno != ENODEV)
 			MS_FAIL(46);
 
 		memset(gbuf, 0, sizeof(gbuf));
@@ -1827,7 +1908,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(sbuf + 4, &disp_h, 4);
 		memcpy(sbuf + 8, &disp_attr, 4);
 		memcpy(sbuf + 16, &set_v, 8);
-		if (nvkms_call(ms_fd, 25, sbuf, sizeof(sbuf)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 25, sbuf, sizeof(sbuf)) == 0 || errno != ENODEV)
 			MS_FAIL(51);
 
 		memset(gbuf, 0, sizeof(gbuf));
@@ -1850,13 +1931,13 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memset(td1, 0, sizeof(td1));
 		memcpy(td1 + 0, &dev_h, 4);
 		memcpy(td1 + 4, &disp_h, 4);
-		if (nvkms_call(ms_fd, 35, td1, sizeof(td1)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 35, td1, sizeof(td1)) == 0 || errno != ENODEV)
 			MS_FAIL(55);
 
 		memset(td2, 0, sizeof(td2));
 		memcpy(td2 + 0, &dev_h, 4);
 		memcpy(td2 + 4, &disp_h, 4);
-		if (nvkms_call(ms_fd, 36, td2, sizeof(td2)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 36, td2, sizeof(td2)) == 0 || errno != ENODEV)
 			MS_FAIL(56);
 	}
 
@@ -1906,7 +1987,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			memset(rf, 0, sizeof(rf));
 			memcpy(rf + 0, &dev_h, 4);
 			memcpy(rf + 4, &surf_h, 4);
-			/* Deferred request FIFO has no consumer yet -> honest EOPNOTSUPP. */
+			/* Deferred request FIFO requires hardware consumer -> honest EOPNOTSUPP. */
 			if (nvkms_call(ms_fd, 44, rf, sizeof(rf)) == 0 || errno != EOPNOTSUPP)
 				MS_FAIL(62);
 			(void)uf;
@@ -1952,7 +2033,8 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			uint32_t one = 1u;
 
 			memcpy(jsg + 0, &one, 4);
-			if (nvkms_call(ms_fd2, 48, jsg, 2568) == 0 || errno != EOPNOTSUPP) {
+			/* Unpopulated member[0] device/swapGroup handles -> EINVAL. */
+			if (nvkms_call(ms_fd2, 48, jsg, 2568) == 0 || errno != EINVAL) {
 				free(jsg);
 				free(lsg);
 				MS_FAIL(72);
@@ -1961,13 +2043,13 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			memcpy(clip + 0, &dev_h, 4);
 			memcpy(clip + 4, &sg_h, 4);
 			memcpy(clip + 8, &nclips, 4);
-			if (nvkms_call(ms_fd, 50, clip, sizeof(clip)) == 0 || errno != EOPNOTSUPP) {
+			if (nvkms_call(ms_fd, 50, clip, sizeof(clip)) == 0 || errno != ENODEV) {
 				free(jsg);
 				free(lsg);
 				MS_FAIL(73);
 			}
 			memcpy(lsg + 0, &one, 4);
-			if (nvkms_call(ms_fd2, 49, lsg, 1032) == 0 || errno != EOPNOTSUPP) {
+			if (nvkms_call(ms_fd2, 49, lsg, 1032) == 0 || errno != EINVAL) {
 				free(jsg);
 				free(lsg);
 				MS_FAIL(74);
@@ -2002,21 +2084,24 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(swm + 4, &disp_h, 4);
 		memcpy(swm + 8, &dpy_id, 4);
 		memcpy(swm + 12, &target, 4);
-		if (nvkms_call(ms_fd, 54, swm, sizeof(swm)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 54, swm, sizeof(swm)) == 0 || errno != ENODEV)
 			MS_FAIL(77);
 
 		memset(gm, 0, sizeof(gm));
 		memcpy(gm + 0, &dev_h, 4);
 		memcpy(gm + 4, &disp_h, 4);
 		memcpy(gm + 8, &dpy_id, 4);
-		if (nvkms_call(ms_fd, 55, gm, sizeof(gm)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 55, gm, sizeof(gm)) != 0)
 			MS_FAIL(78);
+		memcpy(&mstate, gm + 12, 4);
+		if (mstate != 2u) /* NV_KMS_MUX_STATE_DISCRETE */
+			MS_FAIL(79);
 
 		memset(evbs, 0, sizeof(evbs));
 		memcpy(evbs + 0, &dev_h, 4);
 		memcpy(evbs + 4, &disp_h, 4);
 		memcpy(evbs + 8, &head, 4);
-		if (nvkms_call(ms_fd, 56, evbs, sizeof(evbs)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 56, evbs, sizeof(evbs)) == 0 || errno != ENODEV)
 			MS_FAIL(80);
 
 		ev_fd = open(r->modeset_path, O_RDWR | O_CLOEXEC);
@@ -2047,31 +2132,30 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(dvbs + 4, &disp_h, 4);
 		memcpy(dvbs + 8, &head, 4);
 		memcpy(dvbs + 12, &vbsync_h, 4);
-		if (nvkms_call(ms_fd, 57, dvbs, sizeof(dvbs)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 57, dvbs, sizeof(dvbs)) == 0 || errno != ENODEV)
 			MS_FAIL(86);
-		(void)mstate;
 
-		/* FlipLock & VblankSem controls report honest EOPNOTSUPP until HW wired. */
+		/* FlipLock state-machine succeeds; VblankSem controls report honest ENODEV without HW. */
 		memset(flg, 0, sizeof(flg));
 		memcpy(flg + 0, &dev_h, 4);
 		memcpy(flg + 4, &disp_h, 4);
 		memcpy(flg + 8, &head, 4);
 		memcpy(flg + 12, &grp, 4);
-		if (nvkms_call(ms_fd, 59, flg, sizeof(flg)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 59, flg, sizeof(flg)) != 0)
 			MS_FAIL(87);
 
 		memset(evsem, 0, sizeof(evsem));
 		memcpy(evsem + 0, &dev_h, 4);
 		memcpy(evsem + 4, &disp_h, 4);
 		memcpy(evsem + 8, &head, 4);
-		if (nvkms_call(ms_fd, 60, evsem, sizeof(evsem)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 60, evsem, sizeof(evsem)) == 0 || errno != ENODEV)
 			MS_FAIL(88);
 
 		memset(avsem, 0, sizeof(avsem));
 		memcpy(avsem + 0, &dev_h, 4);
 		memcpy(avsem + 4, &disp_h, 4);
 		memcpy(avsem + 8, &hmask, 4);
-		if (nvkms_call(ms_fd, 62, avsem, sizeof(avsem)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 62, avsem, sizeof(avsem)) == 0 || errno != ENODEV)
 			MS_FAIL(90);
 
 		memset(dvsem, 0, sizeof(dvsem));
@@ -2079,14 +2163,15 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(dvsem + 4, &disp_h, 4);
 		memcpy(dvsem + 8, &head, 4);
 		memcpy(dvsem + 12, &vbsem_h, 4);
-		if (nvkms_call(ms_fd, 61, dvsem, sizeof(dvsem)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 61, dvsem, sizeof(dvsem)) == 0 || errno != ENODEV)
 			MS_FAIL(91);
 
 		memset(c63, 0, sizeof(c63));
 		memcpy(c63 + 0, &dev_h, 4);
 		memcpy(c63 + 4, &disp_h, 4);
 		memcpy(c63 + 8, &hmask, 4);
-		if (nvkms_call(ms_fd, 63, c63, sizeof(c63)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 63, c63, sizeof(c63)) != 0 ||
+		    c63[12] != 0 || c63[13] != 0 || c63[14] != 0 || c63[15] != 0)
 			MS_FAIL(92);
 
 		memset(c64, 0, sizeof(c64));

@@ -1169,24 +1169,6 @@ impl HbmSession {
     }
 }
 
-fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
-    while let Some(&b) = s.first() {
-        if b.is_ascii_whitespace() {
-            s = &s[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&b) = s.last() {
-        if b.is_ascii_whitespace() {
-            s = &s[..s.len() - 1];
-        } else {
-            break;
-        }
-    }
-    s
-}
-
 fn parse_dec_u32(s: &[u8]) -> Option<u32> {
     if s.is_empty() {
         return None;
@@ -1241,13 +1223,13 @@ fn rfind_byte(s: &[u8], needle: u8) -> Option<usize> {
 }
 
 fn parse_bdf_entry_bytes(entry_raw: &[u8]) -> Option<(Option<u16>, u8, u8, u8, u32)> {
-    let entry = trim_ascii_bytes(entry_raw);
+    let entry = entry_raw.trim_ascii();
     if entry.is_empty() {
         return None;
     }
     let eq_pos = find_byte(entry, b'=')?;
-    let bdf = trim_ascii_bytes(&entry[..eq_pos]);
-    let val = parse_dec_u32(trim_ascii_bytes(&entry[eq_pos + 1..]))?;
+    let bdf = entry[..eq_pos].trim_ascii();
+    let val = parse_dec_u32(entry[eq_pos + 1..].trim_ascii())?;
     let dot_pos = rfind_byte(bdf, b'.')?;
     let func = parse_hex_u16(&bdf[dot_pos + 1..]).and_then(|v| u8::try_from(v).ok())?;
     let dev_part = &bdf[..dot_pos];
@@ -1537,6 +1519,23 @@ pub const PROFILE_GA100: HbmArchProfile = HbmArchProfile {
     max_safe_ndiv: GA100_MAX_SAFE_NDIV,
     backoff_ladder: &GA100_BACKOFF_LADDER,
 };
+
+/// Live HBM2 memory clock of a GP100 (Tesla P100) in kHz, from the PLL coefficient word read at
+/// FBPA site 2 (`0x909250`). Uses the same frequency rule as the unlock path
+/// ([`HbmArchProfile::coeff_khz`]), so a card holding `0x0001_3501` reports 715 500 kHz and not the
+/// 1 431 000 kHz VCO frequency. `None` for an unreadable word or a result outside 400 to 1 500 MHz.
+#[inline]
+pub const fn gp100_live_mclk_khz(raw_coeff: u32) -> Option<u32> {
+    if (raw_coeff >> 20) == 0xbad || raw_coeff == u32::MAX || raw_coeff == 0 {
+        return None;
+    }
+    let khz = PROFILE_GP100.coeff_khz(HbmCoeff(raw_coeff));
+    if khz >= 400_000 && khz <= 1_500_000 {
+        Some(khz)
+    } else {
+        None
+    }
+}
 
 /// Resolves the static [`HbmArchProfile`] matching `PMC_BOOT_0`, if any.
 #[inline]
@@ -1945,7 +1944,7 @@ pub fn hash_bdf_clock_map_bytes_for_domain(spec: &[u8], default_domain: u16) -> 
             None => (rest, &[][..]),
         };
         rest = next;
-        let entry = trim_ascii_bytes(entry_raw);
+        let entry = entry_raw.trim_ascii();
         if entry.is_empty() {
             continue;
         }
@@ -3387,6 +3386,23 @@ mod tests {
             matches!(step, HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 55 && to.ndiv() == 53)
         );
         assert_eq!(sess.active_ndiv, 53);
+    }
+
+    #[test]
+    fn gp100_live_mclk_reads_the_memory_clock_not_the_vco() {
+        // Word held by two Tesla P100-PCIE-16GB (10de:15f8): PLDIV=1, NDIV=53, MDIV=1.
+        // Plain `HbmCoeff::khz` gives the 1431 MHz VCO; the memory clock is half of it.
+        assert_eq!(HbmCoeff(0x0001_3501).khz(), 1_431_000);
+        assert_eq!(gp100_live_mclk_khz(0x0001_3501), Some(715_500));
+        // The MDIV=2 form of the same clock.
+        assert_eq!(gp100_live_mclk_khz(0x0001_3502), Some(715_500));
+        // One overclock step is 13.5 MHz: NDIV 62 is 837 MHz.
+        assert_eq!(gp100_live_mclk_khz(0x0001_3e01), Some(837_000));
+        // Unreadable words and out-of-range results are not published.
+        assert_eq!(gp100_live_mclk_khz(0), None);
+        assert_eq!(gp100_live_mclk_khz(u32::MAX), None);
+        assert_eq!(gp100_live_mclk_khz(0xbadf_1100), None);
+        assert_eq!(gp100_live_mclk_khz(0x0001_0a01), None);
     }
 
     #[test]

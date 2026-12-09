@@ -197,18 +197,30 @@ unsafe fn teardown_p2p_devices(iface: &UvmInterfaceRegistry, dev1: u64, dev2: u6
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
     unsafe {
-        let _guard = LockGuard::acquire();
-        let iface = iface_mut();
-        while let Some(ch) = iface.next_channel_in_session(session) {
-            let st = destroy_channel_hw(iface, ch);
-            if st != NvStatus::OK.0 {
-                return st;
+        let mut ab_bufs = [core::mem::MaybeUninit::<(u32, u32)>::uninit();
+            nv_rs_core::uvm::interface_dispatch::MAX_UVM_ACCESS_BITS_BUFS];
+        let (st, ab_count) = {
+            let _guard = LockGuard::acquire();
+            let iface = iface_mut();
+            while let Some(ch) = iface.next_channel_in_session(session) {
+                let st = destroy_channel_hw(iface, ch);
+                if st != NvStatus::OK.0 {
+                    return st;
+                }
+            }
+            while let Some((dev1, dev2)) = iface.take_p2p_object_for_session(session) {
+                teardown_p2p_devices(iface, dev1, dev2);
+            }
+            let ab_count = iface.collect_access_bits_bufs_for_session(session, &mut ab_bufs);
+            (iface.session_destroy(session).0, ab_count)
+        };
+        for slot in &ab_bufs[..ab_count] {
+            let (gpu_id, handle) = slot.assume_init();
+            if crate::gsp_bringup::has_session_for(gpu_id) {
+                let _ = crate::gsp_bringup::access_bits_buf_free(gpu_id, handle);
             }
         }
-        while let Some((dev1, dev2)) = iface.take_p2p_object_for_session(session) {
-            teardown_p2p_devices(iface, dev1, dev2);
-        }
-        iface.session_destroy(session).0
+        st
     }
 }
 
@@ -238,17 +250,29 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_create(
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) {
     unsafe {
-        let _guard = LockGuard::acquire();
-        let iface = iface_mut();
-        while let Some(ch) = iface.next_channel_in_device(device) {
-            if destroy_channel_hw(iface, ch) != NvStatus::OK.0 {
-                return;
+        let mut ab_bufs = [core::mem::MaybeUninit::<(u32, u32)>::uninit();
+            nv_rs_core::uvm::interface_dispatch::MAX_UVM_ACCESS_BITS_BUFS];
+        let ab_count = {
+            let _guard = LockGuard::acquire();
+            let iface = iface_mut();
+            while let Some(ch) = iface.next_channel_in_device(device) {
+                if destroy_channel_hw(iface, ch) != NvStatus::OK.0 {
+                    return;
+                }
+            }
+            while let Some((dev1, dev2)) = iface.take_p2p_object_for_device(device) {
+                teardown_p2p_devices(iface, dev1, dev2);
+            }
+            let ab_count = iface.collect_access_bits_bufs_for_device(device, &mut ab_bufs);
+            iface.device_destroy(device);
+            ab_count
+        };
+        for slot in &ab_bufs[..ab_count] {
+            let (gpu_id, handle) = slot.assume_init();
+            if crate::gsp_bringup::has_session_for(gpu_id) {
+                let _ = crate::gsp_bringup::access_bits_buf_free(gpu_id, handle);
             }
         }
-        while let Some((dev1, dev2)) = iface.take_p2p_object_for_device(device) {
-            teardown_p2p_devices(iface, dev1, dev2);
-        }
-        iface.device_destroy(device);
     }
 }
 
@@ -1466,6 +1490,102 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_destroy_fault_info(device: u64) -> u32 
     }
 }
 
+/// The page size of a PTE/address query (`mapping_page_size`, or 4 KiB when it is 0 or not a power of two), the
+/// number of entries `size` spans, and how many of them fit the caller's buffer (none without a buffer).
+fn page_counts(mapping_page_size: u64, size: u64, buf_null: bool, buf_bytes: u64) -> (u64, u64, u64) {
+    let page_size = if mapping_page_size != 0 && mapping_page_size.is_power_of_two() {
+        mapping_page_size
+    } else {
+        4096
+    };
+    let total = size / page_size;
+    let to_write = if buf_null { 0 } else { total.min(buf_bytes / 8) };
+    (page_size, total, to_write)
+}
+
+/// `[offset, offset + size)` lies inside a memory object of `total_sz` bytes (any range when the size is unknown, 0).
+#[cfg(not(nv_rs_edu_guest))]
+fn external_range_fits(offset: u64, size: u64, total_sz: u64) -> bool {
+    total_sz == 0 || offset.checked_add(size).is_some_and(|end| end <= total_sz)
+}
+
+/// Fills `out[..to_write]` for [`nv_rs_uvm_iface_get_external_alloc_ptes`] and
+/// [`nv_rs_uvm_iface_get_external_alloc_phys_addrs`] with `entry(phys)` of each `page_size` page of the memory
+/// `(user_client, user_obj)` from `offset` on. Video memory goes segment by segment: its allocation page size must
+/// not be smaller than `page_size`, and every segment is checked before any entry is written, so a rejected one
+/// leaves no partial output. System memory goes page by page through `os_token`'s DMA addresses for `gpu_id`.
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn write_external_pages(
+    user_client: u32,
+    user_obj: u32,
+    is_video: bool,
+    os_token: u64,
+    gpu_id: u32,
+    offset: u64,
+    page_size: u64,
+    to_write: u64,
+    out: *mut u64,
+    entry: impl Fn(u64) -> u64,
+) -> Result<(), NvStatus> {
+    unsafe {
+        if is_video {
+            if let Some(alloc_page_size) = crate::rmapi_node::lookup_video_page_size(user_client, user_obj) {
+                if alloc_page_size != 0 && page_size > alloc_page_size {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+            }
+            let map_bytes = to_write.checked_mul(page_size).ok_or(NvStatus::INVALID_ARGUMENT)?;
+            crate::rmapi_node::visit_video_range(
+                user_client,
+                user_obj,
+                offset,
+                map_bytes,
+                |seg_delta, seg_phys, seg_len| {
+                    if !seg_delta.is_multiple_of(page_size)
+                        || !seg_len.is_multiple_of(page_size)
+                        || !seg_phys.is_multiple_of(page_size)
+                        || seg_phys.checked_add(seg_len).is_none()
+                    {
+                        return Err(NvStatus::INVALID_ARGUMENT);
+                    }
+                    Ok(())
+                },
+            )?;
+            crate::rmapi_node::visit_video_range(
+                user_client,
+                user_obj,
+                offset,
+                map_bytes,
+                |seg_delta, seg_phys, seg_len| {
+                    let start_idx = seg_delta / page_size;
+                    let count = seg_len / page_size;
+                    for j in 0..count {
+                        let Some(phys) = j.checked_mul(page_size).and_then(|d| seg_phys.checked_add(d))
+                        else {
+                            return Err(NvStatus::INVALID_ARGUMENT);
+                        };
+                        *out.add((start_idx + j) as usize) = entry(phys);
+                    }
+                    Ok(())
+                },
+            )
+        } else {
+            for i in 0..to_write {
+                let Some(byte_off) = i.checked_mul(page_size).and_then(|d| offset.checked_add(d)) else {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                };
+                let mut p = 0u64;
+                if nv_rs_rmapi_os_page_dma(gpu_id, os_token, byte_off / 4096, &mut p) != 0 {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                *out.add(i as usize) = entry(p);
+            }
+            Ok(())
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
@@ -1491,18 +1611,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
         if let Err(st) = iface.get_external_alloc_ptes(va_space, duped_handle, offset, size) {
             return st.0;
         }
-        let page_size = if mapping_page_size != 0 && mapping_page_size.is_power_of_two() {
-            mapping_page_size
-        } else {
-            4096
-        };
-        let total_ptes = size / page_size;
-        let cap_ptes = pte_buf_bytes / 8;
-        let to_write = if pte_buf.is_null() {
-            0
-        } else {
-            total_ptes.min(cap_ptes)
-        };
+        let (page_size, total_ptes, to_write) =
+            page_counts(mapping_page_size, size, pte_buf.is_null(), pte_buf_bytes);
         #[cfg(not(nv_rs_edu_guest))]
         if to_write > 0 {
             use nv_rs_core::uvm::mmu_v2;
@@ -1511,13 +1621,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                 if let Some((is_video, mem_gpu_id, token_or_vram, total_sz, obj_kind)) =
                     crate::rmapi_node::lookup_memory(user_client, user_obj)
                 {
-                    if total_sz > 0 {
-                        let Some(req_end) = offset.checked_add(size) else {
-                            return NvStatus::INVALID_ARGUMENT.0;
-                        };
-                        if req_end > total_sz {
-                            return NvStatus::INVALID_ARGUMENT.0;
-                        }
+                    if !external_range_fits(offset, size, total_sz) {
+                        return NvStatus::INVALID_ARGUMENT.0;
                     }
                     let is_peer_vram =
                         is_video && vas_gpu_id != 0 && mem_gpu_id != 0 && vas_gpu_id != mem_gpu_id;
@@ -1553,86 +1658,27 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                     } else {
                         u64::from(obj_kind)
                     };
-                    if is_video {
-                        if let Some(alloc_page_size) =
-                            crate::rmapi_node::lookup_video_page_size(user_client, user_obj)
-                        {
-                            if alloc_page_size != 0 && page_size > alloc_page_size {
-                                return NvStatus::INVALID_ARGUMENT.0;
+                    if let Err(st) = write_external_pages(
+                        user_client,
+                        user_obj,
+                        is_video,
+                        token_or_vram,
+                        vas_gpu_id,
+                        offset,
+                        page_size,
+                        to_write,
+                        pte_buf,
+                        |phys| {
+                            if !is_video {
+                                mmu_v2::make_pte_4k_kind(phys, false, prot, cached, kind)
+                            } else if is_peer_vram {
+                                mmu_v2::make_pte_peer_4k_kind(phys, peer_id, prot, cached, kind)
+                            } else {
+                                mmu_v2::make_pte_4k_kind(phys, true, prot, cached, kind)
                             }
-                        }
-                        let Some(map_bytes) = to_write.checked_mul(page_size) else {
-                            return NvStatus::INVALID_ARGUMENT.0;
-                        };
-                        // Preflight every segment before writing any PTE so a rejected
-                        // segment never leaves partially written entries in `pte_buf`.
-                        if let Err(st) = crate::rmapi_node::visit_video_range(
-                            user_client,
-                            user_obj,
-                            offset,
-                            map_bytes,
-                            |seg_delta, seg_phys, seg_len| {
-                                if !seg_delta.is_multiple_of(page_size)
-                                    || !seg_len.is_multiple_of(page_size)
-                                    || !seg_phys.is_multiple_of(page_size)
-                                    || seg_phys.checked_add(seg_len).is_none()
-                                {
-                                    return Err(NvStatus::INVALID_ARGUMENT);
-                                }
-                                Ok(())
-                            },
-                        ) {
-                            return st.0;
-                        }
-                        if let Err(st) = crate::rmapi_node::visit_video_range(
-                            user_client,
-                            user_obj,
-                            offset,
-                            map_bytes,
-                            |seg_delta, seg_phys, seg_len| {
-                                let start_idx = seg_delta / page_size;
-                                let count = seg_len / page_size;
-                                for j in 0..count {
-                                    let Some(phys) = j
-                                        .checked_mul(page_size)
-                                        .and_then(|d| seg_phys.checked_add(d))
-                                    else {
-                                        return Err(NvStatus::INVALID_ARGUMENT);
-                                    };
-                                    let pte = if is_peer_vram {
-                                        mmu_v2::make_pte_peer_4k_kind(
-                                            phys, peer_id, prot, cached, kind,
-                                        )
-                                    } else {
-                                        mmu_v2::make_pte_4k_kind(phys, true, prot, cached, kind)
-                                    };
-                                    *pte_buf.add((start_idx + j) as usize) = pte;
-                                }
-                                Ok(())
-                            },
-                        ) {
-                            return st.0;
-                        }
-                    } else {
-                        for i in 0..to_write {
-                            let Some(byte_off) =
-                                i.checked_mul(page_size).and_then(|d| offset.checked_add(d))
-                            else {
-                                return NvStatus::INVALID_ARGUMENT.0;
-                            };
-                            let mut p = 0u64;
-                            if nv_rs_rmapi_os_page_dma(
-                                vas_gpu_id,
-                                token_or_vram,
-                                byte_off / 4096,
-                                &mut p,
-                            ) != 0
-                            {
-                                return NvStatus::INVALID_ARGUMENT.0;
-                            }
-                            let pte = mmu_v2::make_pte_4k_kind(p, false, prot, cached, kind);
-                            *pte_buf.add(i as usize) = pte;
-                        }
+                        },
+                    ) {
+                        return st.0;
                     }
                 }
             }
@@ -1665,18 +1711,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
         if let Err(st) = iface.get_external_alloc_phys_addrs(va_space, duped_handle, offset, size) {
             return st.0;
         }
-        let page_size = if mapping_page_size != 0 && mapping_page_size.is_power_of_two() {
-            mapping_page_size
-        } else {
-            4096
-        };
-        let total = size / page_size;
-        let cap = phys_buf_bytes / 8;
-        let to_write = if phys_buf.is_null() {
-            0
-        } else {
-            total.min(cap)
-        };
+        let (page_size, total, to_write) =
+            page_counts(mapping_page_size, size, phys_buf.is_null(), phys_buf_bytes);
         #[cfg(not(nv_rs_edu_guest))]
         if to_write > 0 {
             let vas_gpu_id = iface.vas_hw_info(va_space).map_or(0, |(gid, _, _, _)| gid);
@@ -1684,86 +1720,22 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
                 if let Some((is_video, _mem_gpu_id, token_or_vram, total_sz, _kind)) =
                     crate::rmapi_node::lookup_memory(user_client, user_obj)
                 {
-                    if total_sz > 0 {
-                        let Some(req_end) = offset.checked_add(size) else {
-                            return NvStatus::INVALID_ARGUMENT.0;
-                        };
-                        if req_end > total_sz {
-                            return NvStatus::INVALID_ARGUMENT.0;
-                        }
+                    if !external_range_fits(offset, size, total_sz) {
+                        return NvStatus::INVALID_ARGUMENT.0;
                     }
-                    if is_video {
-                        if let Some(alloc_page_size) =
-                            crate::rmapi_node::lookup_video_page_size(user_client, user_obj)
-                        {
-                            if alloc_page_size != 0 && page_size > alloc_page_size {
-                                return NvStatus::INVALID_ARGUMENT.0;
-                            }
-                        }
-                        let Some(map_bytes) = to_write.checked_mul(page_size) else {
-                            return NvStatus::INVALID_ARGUMENT.0;
-                        };
-                        // Preflight every segment before writing any physical address so a
-                        // rejected segment never leaves partial output in `phys_buf`.
-                        if let Err(st) = crate::rmapi_node::visit_video_range(
-                            user_client,
-                            user_obj,
-                            offset,
-                            map_bytes,
-                            |seg_delta, seg_phys, seg_len| {
-                                if !seg_delta.is_multiple_of(page_size)
-                                    || !seg_len.is_multiple_of(page_size)
-                                    || !seg_phys.is_multiple_of(page_size)
-                                    || seg_phys.checked_add(seg_len).is_none()
-                                {
-                                    return Err(NvStatus::INVALID_ARGUMENT);
-                                }
-                                Ok(())
-                            },
-                        ) {
-                            return st.0;
-                        }
-                        if let Err(st) = crate::rmapi_node::visit_video_range(
-                            user_client,
-                            user_obj,
-                            offset,
-                            map_bytes,
-                            |seg_delta, seg_phys, seg_len| {
-                                let start_idx = seg_delta / page_size;
-                                let count = seg_len / page_size;
-                                for j in 0..count {
-                                    let Some(phys) = j
-                                        .checked_mul(page_size)
-                                        .and_then(|d| seg_phys.checked_add(d))
-                                    else {
-                                        return Err(NvStatus::INVALID_ARGUMENT);
-                                    };
-                                    *phys_buf.add((start_idx + j) as usize) = phys;
-                                }
-                                Ok(())
-                            },
-                        ) {
-                            return st.0;
-                        }
-                    } else {
-                        for i in 0..to_write {
-                            let Some(byte_off) =
-                                i.checked_mul(page_size).and_then(|d| offset.checked_add(d))
-                            else {
-                                return NvStatus::INVALID_ARGUMENT.0;
-                            };
-                            let mut p = 0u64;
-                            if nv_rs_rmapi_os_page_dma(
-                                vas_gpu_id,
-                                token_or_vram,
-                                byte_off / 4096,
-                                &mut p,
-                            ) != 0
-                            {
-                                return NvStatus::INVALID_ARGUMENT.0;
-                            }
-                            *phys_buf.add(i as usize) = p;
-                        }
+                    if let Err(st) = write_external_pages(
+                        user_client,
+                        user_obj,
+                        is_video,
+                        token_or_vram,
+                        vas_gpu_id,
+                        offset,
+                        page_size,
+                        to_write,
+                        phys_buf,
+                        |phys| phys,
+                    ) {
+                        return st.0;
                     }
                 }
             }
@@ -1797,18 +1769,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_channel_resource_ptes(
         {
             return st.0;
         }
-        let page_size = if mapping_page_size != 0 && mapping_page_size.is_power_of_two() {
-            mapping_page_size
-        } else {
-            4096
-        };
-        let total_ptes = size / page_size;
-        let cap_ptes = pte_buf_bytes / 8;
-        let to_write = if pte_buf.is_null() {
-            0
-        } else {
-            total_ptes.min(cap_ptes)
-        };
+        let (page_size, total_ptes, to_write) =
+            page_counts(mapping_page_size, size, pte_buf.is_null(), pte_buf_bytes);
         if to_write > 0 {
             use nv_rs_core::uvm::mmu_v2;
             use nv_rs_core::uvm::va_space::Protection;
@@ -3060,19 +3022,88 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_csl_sign(
 pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
     device: u64,
     handle_out: *mut u64,
+    dirty_out: *mut u8,
+    granularity_out: *mut u32,
+    enabled_mask_out: *mut u64,
 ) -> u32 {
     unsafe {
         if handle_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
-        let _guard = LockGuard::acquire();
-        match iface_mut().access_bits_buf_alloc(device) {
-            Ok(h) => {
-                *handle_out = h;
-                NvStatus::OK.0
+        let (h, gpu_id_opt) = {
+            let _guard = LockGuard::acquire();
+            let iface = iface_mut();
+            let h = match iface.access_bits_buf_alloc(device) {
+                Ok(h) => h,
+                Err(st) => return st.0,
+            };
+            let gpu_id_opt = iface.device_hw_ids(device).map(|(id, _)| id);
+            *handle_out = h;
+            if !dirty_out.is_null() || !granularity_out.is_null() || !enabled_mask_out.is_null() {
+                let mut dirty = false;
+                let mut gran = 0u32;
+                if !enabled_mask_out.is_null() {
+                    let mask_ref = &mut *(enabled_mask_out
+                        as *mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]);
+                    let _ = iface.access_bits_buf_get_info(
+                        device,
+                        h,
+                        &mut dirty,
+                        &mut gran,
+                        mask_ref,
+                    );
+                }
+                if !dirty_out.is_null() {
+                    *dirty_out = u8::from(dirty);
+                }
+                if !granularity_out.is_null() {
+                    *granularity_out = gran;
+                }
             }
-            Err(st) => st.0,
+            (h, gpu_id_opt)
+        };
+        // LockGuard dropped before acquiring nv_rs_rmapi_node_lock inside gsp_bringup.
+        if let Some(gpu_id) = gpu_id_opt {
+            if crate::gsp_bringup::has_session_for(gpu_id) {
+                let mut dirty = false;
+                let mut gran = 0u32;
+                let mask_opt = if enabled_mask_out.is_null() {
+                    None
+                } else {
+                    Some(
+                        &mut *(enabled_mask_out
+                            as *mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]),
+                    )
+                };
+                match crate::gsp_bringup::access_bits_buf_alloc(
+                    gpu_id,
+                    h as u32,
+                    Some(&mut dirty),
+                    Some(&mut gran),
+                    mask_opt,
+                ) {
+                    Ok(()) => {
+                        {
+                            let _guard = LockGuard::acquire();
+                            iface_mut().access_bits_buf_set_gsp_backed(device, h, true);
+                        }
+                        if !dirty_out.is_null() {
+                            *dirty_out = u8::from(dirty);
+                        }
+                        if !granularity_out.is_null() {
+                            *granularity_out = gran;
+                        }
+                    }
+                    Err(st) => {
+                        let _guard = LockGuard::acquire();
+                        let _ = iface_mut().access_bits_buf_free(device, h);
+                        *handle_out = 0;
+                        return st.0;
+                    }
+                }
+            }
         }
+        NvStatus::OK.0
     }
 }
 
@@ -3080,6 +3111,30 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_free(device: u64, handle: u64) -> u32 {
     unsafe {
+        let (gpu_id_opt, gsp_backed) = {
+            let _guard = LockGuard::acquire();
+            let iface = iface_mut();
+            let chk = iface.access_bits_buf_has_slot(device, handle);
+            if chk != NvStatus::OK {
+                return chk.0;
+            }
+            (
+                iface.device_hw_ids(device).map(|(id, _)| id),
+                iface.access_bits_buf_is_gsp_backed(device, handle),
+            )
+        };
+        // Free hardware GSP-RM object BEFORE removing registry slot so a failed
+        // transport free preserves the slot for retry/cleanup.
+        if gsp_backed {
+            if let Some(gpu_id) = gpu_id_opt {
+                if crate::gsp_bringup::has_session_for(gpu_id) {
+                    let gsp_st = crate::gsp_bringup::access_bits_buf_free(gpu_id, handle as u32);
+                    if gsp_st != NvStatus::OK {
+                        return gsp_st.0;
+                    }
+                }
+            }
+        }
         let _guard = LockGuard::acquire();
         iface_mut().access_bits_buf_free(device, handle).0
     }
@@ -3090,19 +3145,84 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_free(device: u64, handl
 pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_dump(
     device: u64,
     handle: u64,
+    mode: u32,
+    current_bits_out: *mut u64,
     count_out: *mut u32,
 ) -> u32 {
     unsafe {
-        let _guard = LockGuard::acquire();
-        match iface_mut().access_bits_buf_dump(device, handle) {
-            Ok(n) => {
-                if !count_out.is_null() {
-                    *count_out = n;
-                }
-                NvStatus::OK.0
+        let out_opt = if current_bits_out.is_null() {
+            None
+        } else {
+            Some(
+                &mut *(current_bits_out
+                    as *mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]),
+            )
+        };
+        let gpu_id_opt = {
+            let _guard = LockGuard::acquire();
+            let iface = iface_mut();
+            if handle == 0
+                || mode > nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_DUMP_MODE_CURRENT
+            {
+                return NvStatus::INVALID_ARGUMENT.0;
             }
-            Err(st) => st.0,
+            let chk = iface.access_bits_buf_has_slot(device, handle);
+            if chk != NvStatus::OK {
+                return chk.0;
+            }
+            let gsp_backed = iface.access_bits_buf_is_gsp_backed(device, handle);
+            let gpu_id_opt = iface.device_hw_ids(device).map(|(id, _)| id);
+            if gsp_backed {
+                if let Some(gpu_id) = gpu_id_opt {
+                    if crate::gsp_bringup::has_session_for(gpu_id) {
+                        Some(gpu_id)
+                    } else {
+                        return NvStatus::NOT_SUPPORTED.0;
+                    }
+                } else {
+                    return NvStatus::NOT_SUPPORTED.0;
+                }
+            } else {
+                match iface.access_bits_buf_dump(device, handle, mode, out_opt) {
+                    Ok(n) => {
+                        if !count_out.is_null() {
+                            *count_out = n;
+                        }
+                        return NvStatus::OK.0;
+                    }
+                    Err(st) => return st.0,
+                }
+            }
+        };
+        if let Some(gpu_id) = gpu_id_opt {
+            match crate::gsp_bringup::access_bits_buf_dump(gpu_id, handle as u32, mode, out_opt) {
+                Ok(n) => {
+                    if !count_out.is_null() {
+                        *count_out = n;
+                    }
+                    NvStatus::OK.0
+                }
+                Err(st) => st.0,
+            }
+        } else {
+            NvStatus::NOT_SUPPORTED.0
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_push_hw_word(
+    device: u64,
+    handle: u64,
+    word_idx: u32,
+    bits: u64,
+) -> u32 {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut()
+            .access_bits_buf_set_live_word(device, handle, word_idx as usize, bits)
+            .0
     }
 }
 

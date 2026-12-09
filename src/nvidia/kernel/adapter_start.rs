@@ -6,21 +6,23 @@ use crate::{
     gpu_registry, gr_bringup,
     hypervisor::BuildProduct,
     irq::ColdRegistration,
-    nvdec_bringup,
-    pci::{PmuStartup, PmuStartupOwner},
-    pmu_bringup, runtime_threads,
+    nvdec_bringup, pmu_bringup, runtime_threads,
     scheduling::{Diagnostics, ThreadServices},
     thread_state, timeout_runtime,
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     bringup::ExecutedStatus,
-    bus_stage, mc_load, mc_reset, pmu_sequence, pmu_wait,
+    bus_stage, mc_load, mc_reset,
     stage::{self, Nv033863Record, Sanity},
     thread_timeout::Node,
-    timeout,
     timer::init as timer_init,
 };
+// used only by the codegen audit's PMU wrappers (see `PmuWaitError`)
+#[cfg(feature = "codegen_audit")]
+use crate::pci::{PmuStartup, PmuStartupOwner};
+#[cfg(feature = "codegen_audit")]
+use nv_rs_core::gpu::{pmu_sequence, pmu_wait, timeout};
 use nv_rs_core::mmu::{bar2_setup, placement, pramin};
 
 unsafe extern "C" {
@@ -32,6 +34,7 @@ unsafe extern "C" {
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
+    fn nv_rs_open_trace_enabled() -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_vram_limit_mb() -> u32;
     fn nv_rs_vram_limit_mb_map_copy(out: *mut u8, cap: usize) -> usize;
@@ -62,8 +65,6 @@ unsafe extern "C" {
     fn nv_rs_pci_upstream_set_target_gen(pci: *mut core::ffi::c_void, target_gen: u32) -> i32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
-    fn nv_rs_pci_bar2_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
-    fn nv_rs_pci_bar2_write32(pci: *mut core::ffi::c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_hardware_inventory_log(pci: *mut core::ffi::c_void, offset: u32, value: u32);
     fn nv_rs_hardware_inventory_firmware(
         pci: *mut core::ffi::c_void,
@@ -534,21 +535,10 @@ impl bar2_setup::Io for Bar2Io<'_> {
         nv_rs_core::gpu::registers::RegisterIo::write32(self.registers, offset, value)
     }
     fn bar2_read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        let mut value = 0;
-        match unsafe {
-            nv_rs_pci_bar2_read32(self.registers.pci_token(), u64::from(offset), &mut value)
-        } {
-            0 => Ok(value),
-            _ => Err(NvStatus(0xffff)),
-        }
+        crate::bar2_io::read32(self.registers.pci_token(), offset)
     }
     fn bar2_write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        match unsafe {
-            nv_rs_pci_bar2_write32(self.registers.pci_token(), u64::from(offset), value)
-        } {
-            0 => Ok(()),
-            _ => Err(NvStatus(0xffff)),
-        }
+        crate::bar2_io::write32(self.registers.pci_token(), offset, value)
     }
     /// The mapping is uncached, so stores are not buffered.
     fn write_combine_flush(&mut self) {}
@@ -625,17 +615,25 @@ fn placement_error_code(error: placement::Error) -> u32 {
 /// bit 30 set as _nv040937rm does. Those two registers are written back
 /// afterwards if that changed them.
 ///
-/// Refused, with the reason noted: a board that is not a PCI 3D controller
-/// (a display engine or a console framebuffer adds reserved memory and
-/// regions this path does not compute), a register word with the PRI error
-/// signature, and every input for which the original asserts or fails.
+/// Refused, with the reason noted: a board whose PCI base/sub-class is neither
+/// 3D controller (`0x030200`, headless Tesla V100) nor VGA controller
+/// (`0x030000`, display-equipped Quadro GV100 / TITAN V), a register word with
+/// the PRI error signature, and every input for which the original asserts or
+/// fails. On `0x030000` boards with display not fused off (`0x21c04` bit 0 == 0),
+/// `first_open_with_display` adds the 64 KiB `DisplayInstanceMemory` prefix
+/// (`_nv037477rm`), any active `VGA_WORKSPACE_BASE` (`0x625f04`) reservation
+/// (`_nv060370rm` / `_nv044084rm`), and the 4-head ISO internal-heap
+/// reservation (`_nv043815rm`).
 /// Assumed and not checked here: no registry override of the original
 /// (RMBug1848110War, RMBar2ApertureSizeMB, RMSetMmuDummyPageSize,
 /// OverrideFbSize, instance-location overrides), the GV100 defaults of the
 /// objects this path does not construct (`HiddenConfig::GV100_FIRST_OPEN`),
 /// and no retired page inside the top of the internal heap region.
 #[inline(never)]
-fn compute_placement(guard: &mut LockedGpuRegisters) -> Result<placement::Placement, i32> {
+fn compute_placement(
+    guard: &mut LockedGpuRegisters,
+    verified_display: Option<placement::VerifiedDisplayClass>,
+) -> Result<placement::Placement, i32> {
     let pci = guard.pci_token();
     let note = |code, value| unsafe { nv_rs_bringup_note(pci, code, value) };
     let refuse = |reason, detail| {
@@ -644,11 +642,36 @@ fn compute_placement(guard: &mut LockedGpuRegisters) -> Result<placement::Placem
         note(NOTE_BAR2_STAGE, 0xffff_0001);
         Err(-95)
     };
-    let class = guard.read(PCI_CLASS_REGISTER)?;
+    let verified = match verified_display {
+        Some(v) => v,
+        None => match placement::verify_vga_display_class(guard.read(PCI_CLASS_REGISTER), || {
+            guard.read(placement::DISPLAY_FUSE)
+        }) {
+            Ok(v) => v,
+            Err(placement::DisplayVerifyError::BadRegisterWord(reg)) => {
+                return refuse(REFUSAL_REGISTER_WORD, reg);
+            }
+            Err(placement::DisplayVerifyError::Io { errno, .. }) => return Err(errno),
+        },
+    };
+    let class = verified.pci_class;
     note(NOTE_PLACEMENT_CLASS, class);
-    if class >> 8 != 0x03_0200 {
+    let base_class = class >> 8;
+    if base_class != 0x03_0200 && base_class != 0x03_0000 {
         return refuse(REFUSAL_NOT_3D_CONTROLLER, class);
     }
+    // Reuse the VGA display classification verified during pre_init before mc_reset /
+    // mc_load ran so display-aware placement is always consistent with PDISP state.
+    let (display, vga_workspace) = match verified.vga_display_present {
+        Some(true) => {
+            let vga = guard.read(placement::VGA_WORKSPACE_BASE)?;
+            if vga == u32::MAX || vga >> 20 == 0xbad {
+                return refuse(REFUSAL_REGISTER_WORD, placement::VGA_WORKSPACE_BASE);
+            }
+            (Some(placement::DisplayReservation::GV100), Some(vga))
+        }
+        Some(false) | None => (None, None),
+    };
     let mut io = PlacementIo {
         registers: guard,
         first: [None; 8],
@@ -687,15 +710,19 @@ fn compute_placement(guard: &mut LockedGpuRegisters) -> Result<placement::Placem
         return refuse(REFUSAL_REGISTER_WORD, register);
     }
     let computed = hidden.and_then(|hidden_bytes| {
-        placement::first_open(placement::Inputs {
-            framebuffer_range,
-            hidden_bytes,
-            ltc_geometry,
-            ltc_count,
-            workaround: false,
-            attribute_bytes: 0,
-            other_heap_bytes: 0,
-        })
+        placement::first_open_with_display(
+            placement::Inputs {
+                framebuffer_range,
+                hidden_bytes,
+                ltc_geometry,
+                ltc_count,
+                workaround: false,
+                attribute_bytes: 0,
+                other_heap_bytes: 0,
+            },
+            display,
+            vga_workspace,
+        )
     });
     let computed = match computed {
         Ok(computed) => computed,
@@ -797,12 +824,12 @@ fn upper_levels(
         return;
     };
     let nvdec = nvdec_bringup::run(lease, guard, firmware);
-    upper.nvdec = Some(nvdec);
-    if nvdec != Ok(()) {
+    upper.nvdec = Some(nvdec.map(|_| ()));
+    let Ok(nvdec_present) = nvdec else {
         unsafe { nv_rs_bringup_note(pci, fifo_bringup::NOTE_STAGE, fifo_bringup::STAGE_NOT_RUN) };
         top_not_run(pci);
         return;
-    }
+    };
     let mut heap = computed.heap_after_test().ok();
     if !acr {
         let mut graphics = gr_bringup::Level::new(lease, firmware, computed);
@@ -818,7 +845,7 @@ fn upper_levels(
     let mut placed = None;
     if let Some((after, first)) = heap
         .as_ref()
-        .and_then(|model| acr_bringup::place_first(pci, model))
+        .and_then(|model| acr_bringup::place_first(pci, model, nvdec_present))
     {
         heap = Some(after);
         placed = Some(first);
@@ -953,6 +980,7 @@ fn bar2_setup_run(
 fn bar2_bringup(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
+    verified_display: Option<placement::VerifiedDisplayClass>,
     upper: Option<&mut Upper<'_>>,
     bar1: Option<&mut Option<Result<(), i32>>>,
 ) -> Result<Option<placement::InternalHeap<4>>, i32> {
@@ -965,14 +993,18 @@ fn bar2_bringup(
     }
     .map_err(|error| error.kernel)?
     .map_err(|_| -95)?;
-    let computed = compute_placement(guard)?;
+    let computed = compute_placement(guard, verified_display)?;
     let saved_window = guard.read(PRAMIN_WINDOW_REGISTER)?;
     let inputs = bar2_setup::Inputs {
         visible_limit: computed.ranges.visible_limit,
         hidden_base: computed.ranges.hidden_base,
         hidden_limit: computed.ranges.hidden_limit,
         rm_aperture_limit: placement::DEFAULT_RM_APERTURE_LIMIT,
-        reserved_base: computed.reserved_base,
+        // `bar2_setup::Plan` places [BAR1_inst, BAR2_inst, PD, PT] starting at
+        // `reserved_base`. On display-enabled GV100 SKUs, DisplayInstanceMemory
+        // precedes BAR1_inst inside `[computed.reserved_base .. bar1_instance_block())`;
+        // on headless Tesla V100 `layout.bar1_instance == 0` so this is identical.
+        reserved_base: computed.bar1_instance_block(),
         // _nv039600rm: MemoryManager+830 megabytes less 1 MiB.
         default_window: (computed.megabytes << 20) - 0x10_0000,
         flush_page: computed.flush_page,
@@ -1080,6 +1112,8 @@ struct StageOwner<'a> {
     bar1_option: bool,
     pci_token: *mut core::ffi::c_void,
     probed_gpu: stage::ProbedGpu,
+    verified_display: Option<placement::VerifiedDisplayClass>,
+    gpu_1f70_190a: Option<bool>,
     gpu_52fc: bool,
     gpu_6d29: bool,
     gpu_e01: bool,
@@ -1123,6 +1157,8 @@ impl<'a> StageOwner<'a> {
                 init_attempted: false,
                 init_status: NvStatus::OK,
             },
+            verified_display: None,
+            gpu_1f70_190a: None,
             gpu_52fc: false,
             gpu_6d29: false,
             gpu_e01: false,
@@ -1162,14 +1198,18 @@ impl<'a> StageOwner<'a> {
         // 3. Engine reset (_nv043609rm, step 15 A.4).
         #[cfg(not(nv_rs_edu_guest))]
         {
-            if guard
-                .read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED)
-                .unwrap_or(0)
+            let pre_devinit = guard.read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED);
+            let verified_cold_reset =
+                matches!(pre_devinit, Ok(w) if crate::gpu::is_verified_cold_reset_word(w));
+            if pre_devinit.unwrap_or(0)
                 & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT
                 == 0
             {
                 let _ = timer_init_locked(self.lease, guard);
                 crate::devinit_bringup::cold_post_if_needed(guard, self.firmware.as_ref());
+            }
+            if verified_cold_reset {
+                guard.retire_gv100_recovery_after_verified_reset();
             }
         }
         let image_fields = unsafe {
@@ -1207,6 +1247,28 @@ impl<'a> StageOwner<'a> {
         self.gpu_e01 = gpu_e01;
         self.gpu_4de7_and_52f9 = gpu_4de7_and_52f9;
         self.probed_gpu.gpu_id = gpu_id;
+        // On VGA-class GV100 boards with display not fused off (`0x21c04` bit 0 == 0),
+        // stock 580.178.04 instantiates OBJDISP (`gpu+0x1f70`) with `+0x190a == 0`,
+        // keeping `PMC_ENABLE` bit 30 (`PDISP`) enabled across `mc_reset` and `mc_load`.
+        // Verify PCI class and (for VGA) display fuse once before mutating any engine
+        // state, failing closed on unreadable/PRI-error registers so PDISP is never
+        // cleared on a display-equipped board, and reuse the verified result in
+        // `compute_placement`.
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let verified_display = match placement::verify_vga_display_class(
+                guard.read(PCI_CLASS_REGISTER),
+                || guard.read(placement::DISPLAY_FUSE),
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.stage_errno = Some(err.errno());
+                    return Err(NvStatus(0x40));
+                }
+            };
+            self.verified_display = Some(verified_display);
+            self.gpu_1f70_190a = verified_display.mc_gpu_1f70_190a();
+        }
         let saved = match guard.read(mc_load::PMC_ENABLE) {
             Ok(v) => v,
             Err(errno) => {
@@ -1240,7 +1302,7 @@ impl<'a> StageOwner<'a> {
             let reset = mc_reset::reset_engines(
                 &mut McReset(guard),
                 mc_reset::Inputs {
-                    gpu_1f70_190a: None,
+                    gpu_1f70_190a: self.gpu_1f70_190a,
                     gpu_52fc,
                     gpu_6d29,
                     gpu_2328_7f9: None,
@@ -1265,7 +1327,7 @@ impl<'a> StageOwner<'a> {
             None | Some(Ok(NvStatus::OK)) => mc_load::load(
                 &mut McRegisters(guard),
                 mc_load::Inputs {
-                    gpu_1f70_190a: None,
+                    gpu_1f70_190a: self.gpu_1f70_190a,
                     gpu_52fc: self.gpu_52fc,
                     gpu_6d29: self.gpu_6d29,
                 },
@@ -1308,6 +1370,7 @@ impl<'a> StageOwner<'a> {
             Some(bar2_bringup(
                 self.lease,
                 guard,
+                self.verified_display,
                 if self.level >= 7 {
                     Some(&mut upper)
                 } else {
@@ -1338,7 +1401,7 @@ impl<'a> StageOwner<'a> {
         let nvdec = match &self.firmware {
             _ if ran => upper_nvdec,
             Some(firmware) if outcome == Ok(NvStatus::OK) => {
-                Some(nvdec_bringup::run(self.lease, guard, firmware))
+                Some(nvdec_bringup::run(self.lease, guard, firmware).map(|_| ()))
             }
             _ => None,
         };
@@ -1725,7 +1788,6 @@ fn run_legacy_acr_hs_falcon(
 
     unsafe extern "C" {
         fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
-        fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
     }
 
     let Some((acr_bundle, sig_bundle)) = chip_id.acr_firmware_bundles() else {
@@ -2257,7 +2319,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     level: u32,
     runtime: bool,
 ) -> Result<(), i32> {
-    use nv_rs_core::gpu::legacy_hal::{mmu_v2_pascal, pre_gsp_boot, MmioOp};
+    use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
     let pci = lease.pci_token();
     let mastering = unsafe {
@@ -2265,6 +2327,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
         }
         let mastering = nv_rs_pci_bus_master(pci, true) == 0;
+        open_trace_note(pci, 0x06);
         nv_rs_bringup_note(pci, NOTE_LEGACY_CHIP, profile.hal_index);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 1);
         mastering
@@ -2287,11 +2350,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
-    // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
+    // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
+    //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
     let family = if profile.id.is_pascal() {
         nv_rs_core::gpu::chip_arch::ArchFamily::Pascal
-    } else if profile.hal_index <= 1 {
+    } else if profile.id.is_maxwell_gen1() {
+        // GM107/GM108 (HAL 0x18/0x19) take `_nv043986rm`; `hal_index <= 1` never matched (#245).
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell1
     } else {
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
@@ -2326,9 +2391,54 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let probed_vram_bytes = posted_vram.or_else(|| {
         nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
     });
-    let raw_vram_bytes = probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024);
-    let vram_bytes =
-        nv_rs_core::mmu::vram::clamp_vram_bytes(raw_vram_bytes, effective_vram_limit_mb(pci));
+    // Capacity admission precedes every dependent hardware setup (PCIe and HBM
+    // restore/tune below): a cold GP100 with no physical probe fails here with
+    // -5 before any NEW obligation is created. Pre-existing retained state is
+    // not orphaned: a pending HBM/GDDR5X baseline stays owned by the lease and
+    // is retried on the next open, and the wrapper-owned flush page is retired
+    // or retained by its own path - this early return does not claim complete
+    // initial hardware quiescence. The configured vram_limit_mb clamp is
+    // applied after admission, so a probed board with a small administrative
+    // limit stays admitted and is clamped, never rejected.
+    let probed = probed_vram_bytes.is_some();
+    // Tesla M60 / P40 are gated like GP100 (no synthetic 16 GiB admission without a physical probe).
+    let pci_device = lease.device()?;
+    let vram_bytes = match nv_rs_core::mmu::vram::legacy_runtime_capacity(
+        profile.id,
+        pci_device,
+        probed,
+        probed_vram_bytes.unwrap_or(0),
+        effective_vram_limit_mb(pci),
+    ) {
+        Some(bytes) => bytes,
+        None => {
+            // No NEW obligation exists yet, but a retained HBM baseline from
+            // an earlier session still belongs to this board: attempt its
+            // restore so repeated failed opens cannot leave it dangling.
+            // Tuning and initialization stay refused.
+            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+                if let Some(pending) = lease.gp100_hbm_baseline() {
+                    if restore_gp100_hbm_baseline(pci, &mut guard, pending) {
+                        lease.clear_gp100_hbm_baseline();
+                    }
+                }
+            }
+            return Err(-5);
+        }
+    };
+    // USERD-BAR1 eligibility keeps the base semantics for every legacy chip
+    // (physically probed and clamped to at least 256 MiB); it is deliberately
+    // independent of the GP100 admission gate above.
+    // USERD eligibility uses the base pre-promotion computation: the
+    // probed value (or the absent-probe fallback) clamped by the limit.
+    // A small measured probe must NOT be promoted by the RM fallback when
+    // deciding whether USERD BAR1 setup may run.
+    let eligible_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(
+        probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024),
+        effective_vram_limit_mb(pci),
+    );
+    let userd_eligible =
+        nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), eligible_bytes);
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
     let _ = apply_opt_in_pcie_gen_override(
         pci,
@@ -2397,6 +2507,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let init_res: Result<u64, i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
+        // CE0 serves runlist 4 and CE2 shares runlist 0 with GR0 on the GTX 750 Ti.
+        if runtime && profile.id == ChipId::Gm107 && pci_device == 0x1380 {
+            mc_load::enable_gm107_copy_engines(&mut McRegisters(&mut guard))
+                .map_err(status_errno)?;
+        }
         // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
         //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
         //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
@@ -2500,17 +2615,23 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 profile,
                 main_ctx_size,
                 vram_bytes,
-                probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
+                userd_eligible,
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+            let mut park_err: Option<i32> = None;
             loop {
                 match nv_rs_runtime_park_wait(pci) {
                     0 => break,
                     1 => nv_rs_runtime_gr_reset_complete(pci, -95),
                     2 => crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None),
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
-                    _ => break,
+                    rc => {
+                        if rc < 0 {
+                            park_err = Some(rc);
+                        }
+                        break;
+                    }
                 }
             }
             let mut restore_err: Option<i32> = None;
@@ -2552,7 +2673,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
             }
             crate::rmapi_node::deactivate_runtime(pci);
-            return match restore_err {
+            return match restore_err.or(park_err) {
                 Some(err) => Err(err),
                 None => Ok(()),
             };
@@ -2875,6 +2996,15 @@ unsafe fn resolve_bringup_mode() -> (bool, u32) {
     (runtime, level)
 }
 
+/// Emit an open-path trace step (note `0x4c4700f0`) when the `open_trace`
+/// module parameter is enabled. Used to time the sequence between the
+/// device-node open and the first legacy bring-up note.
+fn open_trace_note(pci: *mut core::ffi::c_void, step: u32) {
+    if unsafe { nv_rs_open_trace_enabled() } != 0 {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_00f0, step) };
+    }
+}
+
 /// # Safety
 /// A published owner serializes device-node access against destruction of
 /// the key storage. This entry runs in sleepable VFS context.
@@ -2888,12 +3018,15 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
         }
         let result: Result<(), i32> = (|| {
             let lease = gpu_registry::acquire(key.read())?;
+            open_trace_note(lease.pci_token(), 0x02);
             lease.with_open_power(|| {
+                open_trace_note(lease.pci_token(), 0x03);
                 // Detect architecture from (PMC_BOOT_0, PMC_BOOT_42):
                 // - Turing / Ampere / Ada / Hopper / Blackwell -> GSP-RM firmware loader & live RPC session.
                 // - Maxwell (GM107-GM206) / Pascal (GP100-GP108) -> pre-GSP legacy_hal bring-up & runtime.
                 // - Volta (GV100) -> existing pre-GSP faithful first-open path (100% unchanged).
                 let boot = lease.boot()?;
+                open_trace_note(lease.pci_token(), 0x04);
                 let boot_id =
                     nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot.boot0, boot.boot42);
                 if crate::gsp_bringup::is_gsp_rm_arch(&boot_id) {
@@ -2913,6 +3046,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 if let Some(legacy_profile) =
                     nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot.boot0, boot.boot42)
                 {
+                    open_trace_note(lease.pci_token(), 0x05);
                     let (runtime, level) = resolve_bringup_mode();
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
                 }
@@ -2973,7 +3107,14 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
     }
 }
 
+/// The PMU readiness wrappers below are the native-codegen audit's targets (`codegen_audit.rs`,
+/// `tools/check_native_codegen.py`): the module itself does not call them.
+#[cfg(feature = "codegen_audit")]
 #[derive(Debug)]
+#[allow(
+    dead_code,
+    reason = "the payloads are the cause, kept for `Debug`; the audit only compiles the wrappers"
+)]
 pub(crate) enum PmuWaitError {
     Device(device_software::Error),
     TimeoutAssociation(timeout_runtime::Error),
@@ -2984,6 +3125,7 @@ pub(crate) enum PmuWaitError {
 /// # Safety
 /// The caller owns the startup phase, same-GPU PMU lifecycle, IRQ dispatcher
 /// and any firmware storage. Providers must not reacquire the operation lock.
+#[cfg(feature = "codegen_audit")]
 pub(crate) unsafe fn wait_pmu_ready(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
@@ -2997,6 +3139,7 @@ pub(crate) unsafe fn wait_pmu_ready(
     }
 }
 
+#[cfg(feature = "codegen_audit")]
 unsafe fn pmu_timeout_data(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
@@ -3017,6 +3160,7 @@ unsafe fn pmu_timeout_data(
 /// # Safety
 /// The supplied startup owns the serialized services for this GPU for the
 /// duration of the wait. Its callbacks must not reacquire the GPU operation lock.
+#[cfg(feature = "codegen_audit")]
 pub(crate) unsafe fn wait_pmu_startup<O: PmuStartupOwner + ?Sized>(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
@@ -3035,6 +3179,7 @@ pub(crate) unsafe fn wait_pmu_startup<O: PmuStartupOwner + ?Sized>(
 /// # Safety
 /// Same GPU and serialization contract as the startup wait. The completion
 /// receiver must remain valid if the command remains in flight after an error.
+#[cfg(feature = "codegen_audit")]
 pub(crate) unsafe fn submit_pmu_sync<O: PmuStartupOwner + ?Sized>(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
