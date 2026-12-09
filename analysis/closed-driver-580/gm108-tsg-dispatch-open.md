@@ -464,6 +464,14 @@ engines. If GM108's PTOP also puts CE there, both are wrong for CE - but the ten
 GM108 PTOP decode showed engines only on runlist 0, so the mapping must be settled before
 changing it. This is the same PBDMA-resident-context class as the TSG dispatch stall.
 
+## FECS state at teardown (clean sample)
+
+With the note codes separated, the FECS falcon at teardown reads CPUCTL (0x409100) =
+`0x20`, BOOTVEC/DMACTL/HWCFG = 0, mailbox0 = 1, 0x409164 = 0. `0x20` is ambiguous without
+the end-of-bring-up sample (queued for the next boot, `0x524c6000`), but our driver only
+ever writes CPUCTL = 2 (start) and never halts FECS explicitly, so a halted state would
+have to be induced by teardown.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
