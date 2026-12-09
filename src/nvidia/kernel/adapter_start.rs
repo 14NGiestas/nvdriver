@@ -2709,6 +2709,15 @@ fn boot_maxwell_pascal_pre_gsp(
             return Err(error);
         }
     };
+    // Diagnostic: FECS CPUCTL (0x409100) at the end of bring-up, to compare with the
+    // teardown sample (0x524c2300). A halted FECS would block every channel load.
+    unsafe {
+        nv_rs_bringup_note(
+            guard.pci_token(),
+            0x524c_6000,
+            guard.read(0x40_9100).unwrap_or(u32::MAX),
+        )
+    };
     let retired = retire_pascal_flush_page(page, &mut guard);
     result.and(retired)
 }
