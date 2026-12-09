@@ -12,6 +12,10 @@ pub trait Io {
     fn check_delay_us(&self, _us: u32) -> Result<(), i32> {
         Ok(())
     }
+    /// Apply defaults for primary GPIO functions outside the ROM exclusion list.
+    fn configure_gpio(&mut self, _rom: &[u8], _excluded: &[u8]) -> Result<(), i32> {
+        Err(-95)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,66 +260,6 @@ impl<'a, I: Io> ExecCtx<'a, I> {
         } else {
             Ok(())
         }
-    }
-
-    /// `INIT_GPIO_NE`: for every primary DCB GPIO entry whose function is not in the
-    /// exclusion list, drive the pin's default state and commit it. Register layout and
-    /// commit protocol follow the stock 580 GM107 trace: direction at bit 13 and output
-    /// data at bit 12 of `0xd610 + pin * 4`, committed through `0xd604`.
-    fn program_gpio_defaults(&mut self, list: usize, count: u8) -> Result<(), ExecError> {
-        let Some((table, version, header, entries, length)) = dcb_gpio_table(self.rom) else {
-            return Ok(());
-        };
-        // An absent table is a no-op, but declared metadata that is not readable
-        // is an error: never commit some pins and skip the rest.
-        let end = header
-            .checked_add(entries.saturating_mul(length))
-            .and_then(|span| table.checked_add(span));
-        if end.is_none_or(|end| end > self.rom.len()) {
-            return Err(ExecError::Truncated(table as u16));
-        }
-        // The decoder reads a fixed number of bytes per version; an undersized
-        // record would otherwise borrow bytes from the next one.
-        let required = match version {
-            0x41.. => 5,
-            0x40 => 4,
-            _ => 2,
-        };
-        if length < required {
-            return Err(ExecError::Truncated(table as u16));
-        }
-        for index in 0..entries {
-            let entry = table + header + index * length;
-            let Some((pin, function, defs, log0, log1)) = dcb_gpio_entry(self.rom, entry, version)
-            else {
-                continue;
-            };
-            if function == 0xff || pin == 0xff {
-                continue;
-            }
-            let excluded =
-                (0..usize::from(count)).any(|i| rd8(self.rom, list + i) == Some(function));
-            if excluded {
-                continue;
-            }
-            let log = u32::from(if defs != 0 { log1 } else { log0 });
-            let data = ((((log >> 1) & 1) ^ 1) << 13) | ((log & 1) << 12);
-            let reg = 0xd610 + u32::from(pin) * 4;
-            let current = self.rd32_reg(reg)?;
-            self.wr32_reg(reg, (current & !0x3000) | data)?;
-            self.wr32_reg(0xd604, 1)?;
-            let mut committed = false;
-            for _ in 0..1000 {
-                if self.rd32_reg(0xd604)? == 0 {
-                    committed = true;
-                    break;
-                }
-            }
-            if !committed {
-                return Err(ExecError::Io(-110));
-            }
-        }
-        Ok(())
     }
 
     /// Byte-lane write through the 32-bit register window: read-modify-write the
@@ -731,15 +675,28 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     off += 4;
                 }
                 0xa9 => {
-                    // INIT_GPIO_NE: program the primary DCB GPIO defaults, excluding the
-                    // listed functions. A truncated operand must not change GPIO state.
+                    // INIT_GPIO_NE: the caller programs the primary DCB GPIO defaults,
+                    // excluding the listed ROM functions. A truncated operand must not
+                    // change GPIO state.
                     let count = rd8(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
-                    let list = off + 2;
-                    if self.rom.get(list..list + usize::from(count)).is_none() {
-                        return Err(ExecError::Truncated(off as u16));
+                    let end = off + 2 + usize::from(count);
+                    let excluded = self
+                        .rom
+                        .get(off + 2..end)
+                        .ok_or(ExecError::Truncated(op_off))?;
+                    if self.is_exec() {
+                        self.io.configure_gpio(self.rom, excluded).map_err(|err| {
+                            if err == -95 {
+                                ExecError::UnsupportedOpcode {
+                                    opcode: op,
+                                    offset: op_off,
+                                }
+                            } else {
+                                ExecError::Io(err)
+                            }
+                        })?;
                     }
-                    off += 2 + usize::from(count);
-                    self.program_gpio_defaults(list, count)?;
+                    off = end;
                 }
                 _ => {
                     return Err(ExecError::UnknownOpcode {
@@ -781,91 +738,6 @@ pub fn exec_post(rom: &[u8], io: &mut impl Io) -> Result<usize, ExecError> {
         ctx.exec_script(tables.extra_script, 1)?;
     }
     Ok(ctx.steps)
-}
-
-/// DCB GPIO table location as `(table, version, header, entries, entry length)`.
-fn dcb_gpio_table(rom: &[u8]) -> Option<(usize, u8, usize, usize, usize)> {
-    let dcb = usize::from(rd16(rom, 0x36)?);
-    if dcb == 0 || rd32(rom, dcb + 6)? != 0x4edc_bdcb {
-        return None;
-    }
-    if !(0x30..0x42).contains(&rd8(rom, dcb)?) {
-        return None;
-    }
-    let dcb_header = usize::from(rd8(rom, dcb + 1)?);
-    let gpio = if dcb_header >= 0x0c {
-        usize::from(rd16(rom, dcb + 0x0a)?)
-    } else if dcb >= 0x0f && rd8(rom, dcb - 1)? >= 0x13 {
-        usize::from(rd16(rom, dcb - 0x0f)?)
-    } else {
-        return None;
-    };
-    if gpio == 0 {
-        return None;
-    }
-    let version = rd8(rom, gpio)?;
-    let (header, entries, length) = if version < 0x30 {
-        (
-            3,
-            usize::from(rd8(rom, gpio + 2)?),
-            usize::from(rd8(rom, gpio + 1)?),
-        )
-    } else if version <= 0x41 {
-        (
-            usize::from(rd8(rom, gpio + 1)?),
-            usize::from(rd8(rom, gpio + 2)?),
-            usize::from(rd8(rom, gpio + 3)?),
-        )
-    } else {
-        return None;
-    };
-    Some((gpio, version, header, entries, length))
-}
-
-/// One DCB GPIO entry as `(pin, function, init state, log0, log1)`.
-fn dcb_gpio_entry(rom: &[u8], entry: usize, version: u8) -> Option<(u8, u8, u8, u8, u8)> {
-    if version < 0x40 {
-        let info = rd16(rom, entry)?;
-        Some((
-            (info & 0x1f) as u8,
-            ((info >> 5) & 0x3f) as u8,
-            0,
-            ((info >> 11) & 0x3) as u8,
-            ((info >> 13) & 0x3) as u8,
-        ))
-    } else if version == 0x40 {
-        // DCB 4.0: four-byte entry, init state at bit 24, logical states at 27..30
-        // (`rom_dcb::DcbGpioEntry::decode_v40`).
-        let word = rd32(rom, entry)?;
-        // `rom_dcb::DcbGpioEntry::decode_v40`: output hardware enum 1 means no pin.
-        let pin = if ((word >> 16) & 0x7) == 1 {
-            0xff
-        } else {
-            (word & 0x1f) as u8
-        };
-        Some((
-            pin,
-            ((word >> 8) & 0xff) as u8,
-            ((word >> 24) & 1) as u8,
-            ((word >> 27) & 0x3) as u8,
-            ((word >> 29) & 0x3) as u8,
-        ))
-    } else {
-        // DCB 4.1: `u32` word plus a trailing byte holding the logical states.
-        let word = rd32(rom, entry)?;
-        let info1 = rd8(rom, entry + 4)?;
-        Some((
-            if word & 0x40 != 0 {
-                0xff
-            } else {
-                (word & 0x3f) as u8
-            },
-            ((word >> 8) & 0xff) as u8,
-            ((word >> 7) & 1) as u8,
-            (info1 & 0x30) >> 4,
-            (info1 & 0xc0) >> 6,
-        ))
-    }
 }
 
 #[cfg(test)]
@@ -947,66 +819,6 @@ mod tests {
         exec_post(&rom, &mut io).unwrap();
         assert_eq!(io.nwrites, 1);
         assert_eq!(io.writes[0], (0x0061_9410, 0x2200));
-    }
-
-    #[test]
-    fn gpio_ne_rejects_undersized_records_and_skips_no_pin_entries() {
-        let base_rom = |script: &[u8]| {
-            let mut rom = [0u8; 768];
-            rom[0x20..0x26].copy_from_slice(b"\xff\xb8BIT\x00");
-            rom[0x28] = 12;
-            rom[0x29] = 6;
-            rom[0x2a] = 1;
-            let tok = 0x20 + 12;
-            rom[tok] = b'I';
-            rom[tok + 1] = 2;
-            rom[tok + 2..tok + 4].copy_from_slice(&0x12u16.to_le_bytes());
-            rom[tok + 4..tok + 6].copy_from_slice(&0x60u16.to_le_bytes());
-            rom[0x60..0x62].copy_from_slice(&0x80u16.to_le_bytes());
-            rom[0x80..0x82].copy_from_slice(&0x90u16.to_le_bytes());
-            rom[0x90..0x90 + script.len()].copy_from_slice(script);
-            rom[0x36..0x38].copy_from_slice(&0x100u16.to_le_bytes());
-            rom[0x100] = 0x41;
-            rom[0x101] = 0x0c;
-            rom[0x106..0x10a].copy_from_slice(&0x4edcbdcb_u32.to_le_bytes());
-            rom[0x10a..0x10c].copy_from_slice(&0x200u16.to_le_bytes());
-            rom[0x200] = 0x41;
-            rom[0x201] = 6;
-            rom[0x202] = 1;
-            rom[0x203] = 5;
-            rom
-        };
-        let mut io = MockIo {
-            writes: [(0, 0); 8],
-            nwrites: 0,
-            strap: 0,
-        };
-        // A record shorter than the fixed decoder read is an error, with no writes.
-        let mut rom = base_rom(&[0xa9, 1, 0x80, 0x71]);
-        rom[0x203] = 4;
-        rom[0x206..0x20a].copy_from_slice(&0x0000_0701_u32.to_le_bytes());
-        rom[0x20a] = 0xbf;
-        assert!(matches!(
-            exec_post(&rom, &mut io),
-            Err(ExecError::Truncated(_))
-        ));
-        assert_eq!(io.nwrites, 0);
-        // A v4.0 entry with output hardware enum 1 has no pin and is skipped (five
-        // bytes remain readable, the no-pin rule alone decides).
-        let mut rom = base_rom(&[0xa9, 1, 0x80, 0x71]);
-        rom[0x200] = 0x40;
-        rom[0x206..0x20a].copy_from_slice(&0x0001_0701_u32.to_le_bytes());
-        exec_post(&rom, &mut io).unwrap();
-        assert_eq!(io.nwrites, 0);
-        // A readable four-byte v4.0 record is accepted and programmed.
-        let mut rom = base_rom(&[0xa9, 1, 0x80, 0x71]);
-        rom[0x200] = 0x40;
-        rom[0x203] = 4;
-        rom[0x206..0x20a].copy_from_slice(&0x0000_0701_u32.to_le_bytes());
-        exec_post(&rom, &mut io).unwrap();
-        assert_eq!(io.nwrites, 2);
-        // Logical state 0 drives the pin as an input (bit 13).
-        assert_eq!(io.writes[0], (0x0000_d614, 0x2000));
     }
 
     #[test]
@@ -1179,61 +991,119 @@ mod tests {
             })
         );
 
-        // INIT_GPIO_NE without a DCB table is a no-op, not a refusal.
+        // INIT_GPIO_NE needs the caller's primary GPIO service; without one the
+        // executor refuses it before any GPIO write.
         rom[0x90] = 0xa9;
         rom[0x91] = 2;
         rom[0x94] = 0x71;
         io.nwrites = 0;
-        assert!(exec_post(&rom, &mut io).is_ok());
+        assert_eq!(
+            exec_post(&rom, &mut io),
+            Err(ExecError::UnsupportedOpcode {
+                opcode: 0xa9,
+                offset: 0x90,
+            })
+        );
         assert_eq!(io.nwrites, 0);
     }
 
     #[test]
-    fn gpio_ne_programs_dcb_defaults_and_commits() {
-        // DCB at 0x100 with a GPIO table at 0x200 holding one entry: pin 1, function
-        // 7, init state 0, log0 = 3 (drive output high).
-        let mut rom = [0u8; 768];
-        rom[0x20..0x26].copy_from_slice(b"\xff\xb8BIT\x00");
-        rom[0x28] = 12;
-        rom[0x29] = 6;
-        rom[0x2a] = 1;
-        let tok = 0x20 + 12;
-        rom[tok] = b'I';
-        rom[tok + 1] = 2;
-        rom[tok + 2..tok + 4].copy_from_slice(&0x12u16.to_le_bytes());
-        rom[tok + 4..tok + 6].copy_from_slice(&0x60u16.to_le_bytes());
-        rom[0x60..0x62].copy_from_slice(&0x80u16.to_le_bytes());
-        rom[0x80..0x82].copy_from_slice(&0x90u16.to_le_bytes());
-        rom[0x90] = 0xa9; // INIT_GPIO_NE, exclude function 0x80 (none)
-        rom[0x91] = 1;
-        rom[0x92] = 0x80;
-        rom[0x93] = 0x71;
-        rom[0x36..0x38].copy_from_slice(&0x100u16.to_le_bytes());
-        rom[0x100] = 0x40; // DCB version
-        rom[0x101] = 0x0c; // header
-        rom[0x106..0x10a].copy_from_slice(&0x4edcbdcb_u32.to_le_bytes());
-        rom[0x10a..0x10c].copy_from_slice(&0x200u16.to_le_bytes());
-        rom[0x200] = 0x41; // GPIO table version
-        rom[0x201] = 6;
-        rom[0x202] = 2;
-        rom[0x203] = 5;
-        // Entry 0: pin 1, function 7, init state 0, log0 = 3 (drive output high).
-        rom[0x206..0x20a].copy_from_slice(&0x0000_0701_u32.to_le_bytes());
-        rom[0x20a] = 0xbf;
-        // Entry 1: pin 2, function 8, init state 1 (bit 7), log1 = 1 (input, low).
-        rom[0x20b..0x20f].copy_from_slice(&0x0000_0882_u32.to_le_bytes());
-        rom[0x20f] = 0x40;
-        let mut io = MockIo {
-            writes: [(0, 0); 8],
-            nwrites: 0,
-            strap: 0,
-        };
-        exec_post(&rom, &mut io).unwrap();
-        assert_eq!(io.nwrites, 4);
-        assert_eq!(io.writes[0], (0x0000_d614, 0x1000));
-        assert_eq!(io.writes[1], (0x0000_d604, 1));
-        assert_eq!(io.writes[2], (0x0000_d618, 0x3000));
-        assert_eq!(io.writes[3], (0x0000_d604, 1));
+    fn gpio_ne_replays_primary_pin_defaults() {
+        use crate::gpu::{registers::RegisterIo, vbios_devinit::gm107_gpio as gpio};
+        use core::num::NonZeroU32;
+        use nv_rs_abi::NvStatus;
+
+        struct Replay<'a>(&'a [(bool, u32, u32)]);
+        impl RegisterIo for Replay<'_> {
+            fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
+                let (&(write, expected, value), rest) = self.0.split_first().unwrap();
+                assert_eq!((write, expected), (false, reg));
+                self.0 = rest;
+                Ok(value)
+            }
+            fn write32(&mut self, reg: u32, value: u32) -> Result<(), NvStatus> {
+                let (event, rest) = self.0.split_first().unwrap();
+                assert_eq!(*event, (true, reg, value));
+                self.0 = rest;
+                Ok(())
+            }
+        }
+        impl gpio::Io for Replay<'_> {
+            fn begin_timeout(&mut self) -> Result<NonZeroU32, NvStatus> {
+                Ok(NonZeroU32::MIN)
+            }
+            fn check_timeout(&mut self, _line: u32) -> Result<NvStatus, NvStatus> {
+                unreachable!("the replay clears each trigger immediately")
+            }
+        }
+        impl Io for Replay<'_> {
+            fn read32(&mut self, _reg: u32) -> Result<u32, i32> {
+                unreachable!("unexpected script MMIO read")
+            }
+            fn write32(&mut self, _reg: u32, _value: u32) -> Result<(), i32> {
+                unreachable!("unexpected script MMIO write")
+            }
+            fn delay_us(&mut self, _us: u32) -> Result<(), i32> {
+                unreachable!("unexpected script delay")
+            }
+            fn configure_gpio(&mut self, rom: &[u8], excluded: &[u8]) -> Result<(), i32> {
+                let primary = gpio::PrimaryGpio::parse(rom).unwrap();
+                assert_eq!(
+                    primary.apply_defaults(self, excluded),
+                    Ok(gpio::Outcome::Latched)
+                );
+                Ok(())
+            }
+        }
+
+        let mut rom = make_bit_i_rom(0x90);
+        rom[0x90..0x9c].copy_from_slice(&[
+            0xa9, 9, 0x81, 0x04, 0x05, 0x06, 0x1a, 0x73, 0x74, 0x75, 0x76, 0x71,
+        ]);
+        rom[0x36] = 0xa0;
+        rom[0xa0..0xa4].copy_from_slice(&[0x40, 23, 0, 8]);
+        rom[0xa6..0xaa].copy_from_slice(&0x4edc_bdcbu32.to_le_bytes());
+        rom[0xaa] = 0xc0;
+        rom[0xc0..0xc6].copy_from_slice(&[0x41, 6, 6, 5, 0, 0]);
+        let (entries, _) = rom[0xc6..0xe4].as_chunks_mut::<5>();
+        for (slot, (pin, function, flags)) in entries.iter_mut().zip([
+            (31, 0x44, 0x20),
+            (0, 0x81, 0x30),
+            (16, 0x09, 0x20),
+            (14, 0x07, 0x30),
+            (18, 0x51, 0x30),
+            (15, 0x08, 0x30),
+        ]) {
+            *slot = [pin, function, 4, 0, flags];
+        }
+
+        // GPIO line reads and writes from the EVGA GM107 POST replay.
+        let events = [
+            (0xd648, 0x400e, 0x500e),
+            (0xd64c, 0x400f, 0x500f),
+            (0xd650, 0x4805e, 0x4805e),
+            (0xd658, 0x12, 0x1012),
+            (0xd68c, 0x1f, 0x1f),
+        ]
+        .map(|(reg, before, after)| {
+            [
+                (false, reg, before),
+                (true, reg, after),
+                (true, 0xd604, 1),
+                (false, 0xd604, 0),
+            ]
+        });
+        let mut io = Replay(events.as_flattened());
+        assert_eq!(exec_post(&rom, &mut io), Ok(2));
+        assert!(io.0.is_empty());
+        assert_eq!(
+            exec_post(&rom[..0x9a], &mut io),
+            Err(ExecError::Truncated(0x90))
+        );
+
+        rom.copy_within(0x90..0x9c, 0x91);
+        rom[0x90] = 0x38; // INIT_NOT
+        assert_eq!(exec_post(&rom, &mut io), Ok(3));
     }
 
     #[test]
