@@ -413,6 +413,15 @@ that project can be wrong (64-bit loader-applied ones are fine). The linked `nvk
 (relocations applied by ld) is the reliable source for `.rodata` pointer values; use
 `objcopy -O binary --only-section=.rodata nvk.elf` plus the symbol table.
 
+## True owner vtable (from nvk.elf)
+
+Reading `.rodata` at `0x4da68c0` from the fully relocated `nvk.elf` gives the real table:
+`+0x48 = _nv004416rm` and `+0x50 = _nv004410rm` (the entry-writer methods), `+0xa0 =
+_nv004422rm`, `+0x198 = _nv055557rm`, `+0x1d8 = _nv055568rm` (the `0x56` stub). Both writers
+are thunks: `-0x8(%rdi)` then vtable `+0x140` (channel) / `+0x148` (TSG). Earlier thunk
+readings taken from the Ghidra project (which named `_nv011488rm`/`_nv011486rm`) are
+superseded by this linked-ELF reading.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
