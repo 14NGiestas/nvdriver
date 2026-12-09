@@ -1773,12 +1773,14 @@ pub mod fifo {
         timeslice_scale: u8,
         timeslice_timeout: u8,
     ) -> [u32; 2] {
-        // Maxwell layout confirmed on working GM200 CUDA ([H] #643, jose-cmd):
-        // [0x1020_e007, 0] for 4 members and TSG 7, i.e. member count at 26:31 and the
-        // timeslice field at 13:21. Nouveau's 128 << 18 | 3 << 14 is at the wrong shift.
-        // The configured timeslice is not part of this header on Maxwell.
-        let _ = (timeslice_scale, timeslice_timeout);
-        let w0 = ((tsg_length as u32 & 0x3f) << 26) | 0x0020_e000 | (tsg_id & 0x0fff);
+        // Exact `_nv055353rm` packing: member count 26:31, timeout 18:25, scale 14:17,
+        // type 0x2000, TSG id 11:0. With timeout 8 and scale 3 this is the
+        // [0x1020_e007, 0] observed on working GM200 CUDA ([H] #643, jose-cmd).
+        let w0 = ((tsg_length as u32 & 0x3f) << 26)
+            | (((timeslice_timeout as u32) & 0xff) << 18)
+            | (((timeslice_scale as u32) & 0xf) << 14)
+            | 0x2000
+            | (tsg_id & 0x0fff);
         [w0, 0]
     }
 
@@ -2469,6 +2471,7 @@ mod tests {
             fifo::encode_runlist_channel_v1(0x42, 0x1234_5000),
             [0x42, 0x12345]
         );
+        // The GM200-working header: 4 members, scale 3, timeout 8, TSG 7.
         assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x1020_e007, 0]);
         assert_eq!(
             fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80),

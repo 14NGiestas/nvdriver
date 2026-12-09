@@ -434,6 +434,16 @@ our hand-tuned constants. `_nv055573rm` then selects between `+0xdbd0` and `+0xd
 (depending on `r12d < 9`, the channel index) and stores the result at channel `+0xac`,
 where the later TSG-header construction reads it.
 
+## Exact TSG header packing (_nv055353rm)
+
+`_nv055353rm` builds the 8-byte TSG entry word as
+`members << 26 | (timeout & 0xff) << 18 | (scale & 0xf) << 14 | 0x2000 | tsg_id`
+(the two fields come from out-params of an indirect call at `0x542a19`). With stock GM200
+inputs this is `[0x1020_e007, 0]`. Our encoder now implements exactly this; our current
+timeslice inputs are `(timeout 0x80, scale 3)` while the GM200 header implies `(8, 3)` -
+same scale, timeout differs by 16x, so the timeslice unit conversion upstream of
+`encode_timeslice` still differs from the original.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
