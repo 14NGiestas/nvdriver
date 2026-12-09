@@ -447,7 +447,10 @@ method at `+0x58` of the object passed as `rsi` to `_nv055353rm` (the runlist ow
 slot resolves to `_nv004421rm -> +0x150 -> _nv055556rm`, which is the channel-slot
 allocator (0x68-byte slots at `+0xe8`, count at `+0xc4`, duplicate detection, `0x40` on
 exhaustion) - so the unit conversion lives elsewhere and the out-params are filled by a
-different path.
+different path. Its placement helper `_nv015983rm` is the software scheduler's
+bookkeeping: it takes the minimum age (`+0x18`) over active slots and rewrites each
+slot's deadline (`+0x20`), i.e. the timeslice-expiry ordering that decides which TSG is
+next.
 
 ## Tooling
 
