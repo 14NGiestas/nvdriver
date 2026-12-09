@@ -6777,8 +6777,15 @@ impl Engine for LiveEngine {
         // TSG_PREEMPT (0x2634).
         if let Some(rl_u8) = self.tsg_runlist_of(group) {
             // Pascal routes CE by PTOP. A numeric runlist in 1..=5 can
-            // belong to a copy engine and must use the hardware preempt.
-            if !self.arch_mode.is_pascal() && matches!(rl_u8, 1..=5) {
+            // belong to a copy engine and must use the hardware preempt. On Maxwell
+            // CE0/CE1 sit on runlists 4/5 (PTOP decode, GM200 [H]): only 1..=3 are
+            // video engines there, and skipping the CE preempt leaves their contexts
+            // resident.
+            let video_only = match self.arch_mode {
+                EngineArchMode::Maxwell(_) => matches!(rl_u8, 1..=3),
+                _ => matches!(rl_u8, 1..=5),
+            };
+            if !self.arch_mode.is_pascal() && video_only {
                 let rl = rl_u8 as u32;
                 let rl_bit = 1u32 << (rl & 31);
                 let Some(sched) = self.read_pascal_register(SCHED_DISABLE_REG as u32) else {
