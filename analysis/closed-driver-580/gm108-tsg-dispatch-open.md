@@ -519,10 +519,12 @@ and returns 0/1; `_nv040399rm` reads the work-submit token.
 Capture the STOCK driver's FIFO register writes during a working `cuCtxCreate` with
 mmiotrace. That yields the exact register sequence of the dispatch handshake (PBDMA
 context load, TSG activation) on GM108 - the reference everything above approximates.
-It requires (a) the user's explicit confirmation, because the machine-safety rules
-forbid tracing the original driver without it (mmiotrace can oops on page-crossing
-copies, and panic_on_oops reboots the machine), and (b) a sudo rule or root shell for
-the ftrace/mmiotrace setup. Until then the REA chain above is the safe route.
+The user confirmed tracing the original driver, but on this host the experiment is
+not runnable as-is: the running kernel has no mmiotrace tracer (not compiled in), the RM
+functions in nvidia.ko are not ftrace-instrumented (only 2772 OS wrapper functions are),
+and the GPU has no IOMMU group, so the VFIO/QEMU route is unavailable too. To do it, the
+system would need a kernel with CONFIG_MMIOTRACE (a nixos-config kernel patch plus a
+reboot - the user's decision). Until then the REA chain above is the safe route.
 
 ## Tooling
 
