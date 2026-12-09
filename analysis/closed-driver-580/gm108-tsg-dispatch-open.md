@@ -422,6 +422,12 @@ are thunks: `-0x8(%rdi)` then vtable `+0x140` (channel) / `+0x148` (TSG). Earlie
 readings taken from the Ghidra project (which named `_nv011488rm`/`_nv011486rm`) are
 superseded by this linked-ELF reading.
 
+Following them: `+0x140 = _nv055550rm` is the real channel-entry builder - it fills a
+descriptor object at `param_1+0x90` (`+0x48 = arg5`, `+0x54 = arg6`, `+0x78 = arg4`) and
+continues into the entry formatting; `+0x148 = _nv055540rm` is TSG teardown (frees the
+group's retained channel slots). The entry word construction is below `_nv055550rm`'s
+first block.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
