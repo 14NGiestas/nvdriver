@@ -472,6 +472,31 @@ the end-of-bring-up sample (queued for the next boot, `0x524c6000`), but our dri
 ever writes CPUCTL = 2 (start) and never halts FECS explicitly, so a halted state would
 have to be induced by teardown.
 
+## Local parity sweep (2026-12-09)
+
+With the closed object present on this host, every binary oracle that does not need
+the physical V100 BAR0 transcript runs and passes. Passing tools and what they verified:
+`check_gpu_fifo_load_binary` (823 FIFO load rows, 176 original functions),
+`check_gpu_clock_gating_providers_binary` (31,668 cases),
+`check_gpu_clock_gating_binary` (7,249), `check_gpu_bus_stage_binary` (4,254),
+`check_gpu_gmmu_fault_buffer_size_binary` (3,334), `check_gpu_acr_inputs_binary` (3,533),
+`check_gpu_base_load_binary` (7,450), `check_gpu_base_post_load_binary` (4,540),
+`check_gpu_base_pre_init_binary` (2,032), `check_vram_size_binary` (2,048),
+`check_fault_decode_binary` (800), `check_gv100_nonstall_binary` (full FIFO/LPWR set),
+`check_channel_binary_oracle` (2,496), `check_engine_discovery_binary` (505),
+`check_gv100_tlb_oracle` (450), `check_root_migration_oracle` (336),
+`check_bar2_bind_binary` (288), `check_bar2_root_binary` (238), `check_bar2_setup_binary`
+(175), `check_bar2_tlb_binary` (128), `check_ramin_oracle` (576 C vectors),
+`check_mmu_oracle` (16), `check_gpu_instances_binary` (193),
+`check_thread_registration_binary` (288), `check_registry_string_binary` (160),
+`check_fault_default_size_binary` (160), `check_timeout_config_binary`/`_registry_binary`,
+`check_pmu_command_memory_binary` (68), `check_vram_pramin_binary`/`_read_binary` (36 each),
+`check_bar2_timeout_policy_binary`, `check_fault_deferred_binary` (7),
+`channel_bindings_binary` (83), `check_system_os_binary`, `check_engine_cache_binary`.
+Blocked without the b3 transcript or pre-captured oracle files: ACR load/unload, falcon
+LS start, PMU LS start/unbind, RM API channel/memory, UVM gpu-ops, engine dispatch/live,
+BAR1 setup, graphics init, falcon VASpace.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
