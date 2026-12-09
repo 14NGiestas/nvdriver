@@ -453,6 +453,17 @@ slot's deadline (`+0x20`), i.e. the timeslice-expiry ordering that decides which
 next. `_nv015984rm` computes the head slot's age as `interleave * timeslice` minus each
 other active slot's `weight / factor` - weighted-fair-queueing selection.
 
+## CE runlist mapping and preempt
+
+A GM107/GM200 hardware report ([H] #643, #858, SAFry76/786234jose-cmd) puts Maxwell CE0/CE1
+on runlists 4 and 5 and says CE channels need a real hardware TSG preempt (`0x2634`);
+skipping it leaves CE contexts resident and later processes' CE channels PENDING. Our
+fixed Maxwell mapping sends CE0/CE1 to runlist 0 (`engine_runlist`), and `preempt_group`
+skips the hardware preempt for runlists 1..=5 on non-Pascal, treating them as video
+engines. If GM108's PTOP also puts CE there, both are wrong for CE - but the tentative
+GM108 PTOP decode showed engines only on runlist 0, so the mapping must be settled before
+changing it. This is the same PBDMA-resident-context class as the TSG dispatch stall.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
