@@ -6241,6 +6241,12 @@ impl Engine for LiveEngine {
         if let Some((handle, userd, gpfifo, instance, (pdb, pdb_sysmem), space, client)) =
             unsafe { crate::rmapi_node::channel_userd_by_id(self.gpu_id, channel) }
         {
+            // PBDMA presence and enable mask: `0x524c2700` NV_PFIFO_DEV_REFS (0x2004),
+            // `0x524c2701` the programmed enable mask (0x204).
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x524c_2700, self.rd32(0x2004));
+                nv_rs_bringup_note(self.pci, 0x524c_2701, self.rd32(0x0204));
+            }
             // GR acceptance at teardown: `0x524c2600 + i` PGRAPH status (0x400700),
             // FECS context (0x409b00), engine status (0x2640). A faulted or busy GR
             // cannot complete the channel's context load.
