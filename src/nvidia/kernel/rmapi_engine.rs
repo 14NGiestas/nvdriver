@@ -6668,7 +6668,19 @@ impl Engine for LiveEngine {
         let buf = self.runlist_bufs[rl][idx];
         self.flush_bus();
         self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
+        // #856 request: NV_PFIFO_INTR_0 (0x2100) and the scheduler error code (0x254c)
+        // sampled around publication: `0x524c4800..4803`.
+        let pre_intr = self.rd32(0x2100);
+        let pre_sched = self.rd32(0x254c);
         self.wr32(RUNLIST_SUBMIT_REG, (runlist << 20) | self.runlist_entries);
+        let post_intr = self.rd32(0x2100);
+        let post_sched = self.rd32(0x254c);
+        unsafe {
+            nv_rs_bringup_note(self.pci, 0x524c_4800, pre_intr);
+            nv_rs_bringup_note(self.pci, 0x524c_4801, pre_sched);
+            nv_rs_bringup_note(self.pci, 0x524c_4802, post_intr);
+            nv_rs_bringup_note(self.pci, 0x524c_4803, post_sched);
+        }
         // `_nv028101rm` (slot +0x1e0): wait for NV_PFIFO_ENG_RUNLIST(rl) PENDING (bit 20) to
         // clear before returning, so subsequent CCSR unbind (`0x800000 + 8*ch = 0`) never races
         // with PFIFO runlist parsing and raises NV_PFIFO_INTR_0_BIND_ERROR (0x2100 bit 0).
