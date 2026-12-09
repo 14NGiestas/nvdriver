@@ -443,7 +443,10 @@ inputs this is `[0x1020_e007, 0]`. Our encoder now implements exactly this; our 
 timeslice inputs are `(timeout 0x80, scale 3)` while the GM200 header implies `(8, 3)` -
 same scale, timeout differs by 16x, so the timeslice unit conversion upstream of
 `encode_timeslice` still differs from the original. The two field values come from the
-method at `+0x58` of the object passed as `rsi` to `_nv055353rm` (the runlist owner). That
+method at `+0x58` of the object passed as `rsi` to `_nv055353rm` (the runlist owner);
+decompiled, the packing is exactly
+`((localc & 0xf) << 14) | ((local8 & 0xff) << 18) | (tsg & 0xfff) | (members << 26) | 0x2000`
+with `local8`/`localc` the method's two out-params. That
 slot resolves to `_nv004421rm -> +0x150 -> _nv055556rm`, which is the channel-slot
 allocator (0x68-byte slots at `+0xe8`, count at `+0xc4`, duplicate detection, `0x40` on
 exhaustion) - so the unit conversion lives elsewhere and the out-params are filled by a
