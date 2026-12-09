@@ -276,7 +276,11 @@ impl<'a, I: Io> ExecCtx<'a, I> {
         }
         // The decoder reads a fixed number of bytes per version; an undersized
         // record would otherwise borrow bytes from the next one.
-        let required = if version >= 0x40 { 5 } else { 2 };
+        let required = match version {
+            0x41.. => 5,
+            0x40 => 4,
+            _ => 2,
+        };
         if length < required {
             return Err(ExecError::Truncated(table as u16));
         }
@@ -987,12 +991,22 @@ mod tests {
             Err(ExecError::Truncated(_))
         ));
         assert_eq!(io.nwrites, 0);
-        // A v4.0 entry with output hardware enum 1 has no pin and is skipped.
+        // A v4.0 entry with output hardware enum 1 has no pin and is skipped (five
+        // bytes remain readable, the no-pin rule alone decides).
         let mut rom = base_rom(&[0xa9, 1, 0x80, 0x71]);
         rom[0x200] = 0x40;
         rom[0x206..0x20a].copy_from_slice(&0x0001_0701_u32.to_le_bytes());
         exec_post(&rom, &mut io).unwrap();
         assert_eq!(io.nwrites, 0);
+        // A readable four-byte v4.0 record is accepted and programmed.
+        let mut rom = base_rom(&[0xa9, 1, 0x80, 0x71]);
+        rom[0x200] = 0x40;
+        rom[0x203] = 4;
+        rom[0x206..0x20a].copy_from_slice(&0x0000_0701_u32.to_le_bytes());
+        exec_post(&rom, &mut io).unwrap();
+        assert_eq!(io.nwrites, 2);
+        // Logical state 0 drives the pin as an input (bit 13).
+        assert_eq!(io.writes[0], (0x0000_d614, 0x2000));
     }
 
     #[test]
