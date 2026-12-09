@@ -400,6 +400,19 @@ HAL table mixes 32- and 64-bit fields, and the stub fill cannot satisfy both (a 
 read needs a pointer in the low half, after which a 32-bit read of the high half sees
 zero). Continuing needs typed fixture fields rather than a uniform fill.
 
+## Vtable slot +0x1a8 is a not-supported stub; use nvk.elf for rodata values
+
+Resolved against the fully relocated `nvk.elf`: `0x4da68f0 + 0x1a8` is `_nv055568rm`,
+which decompiles to `return 0x56` (`NV_ERR_NOT_SUPPORTED`). So the thunk branch that
+dispatches there is a stub on this architecture, and the real runlist entry writer is a
+different slot - `fifo.md`'s "+0x48/+0x50 entry writers" identification needs revisiting.
+
+Coordinate caveat: `tools/ghidra/ApplyRelocs.java` writes section-relative addends into
+the Ghidra program, whose blocks sit at nonzero bases, so 32-bit pointer fields read from
+that project can be wrong (64-bit loader-applied ones are fine). The linked `nvk.elf`
+(relocations applied by ld) is the reliable source for `.rodata` pointer values; use
+`objcopy -O binary --only-section=.rodata nvk.elf` plus the symbol table.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
