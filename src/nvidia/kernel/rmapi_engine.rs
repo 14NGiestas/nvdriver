@@ -6263,7 +6263,7 @@ impl Engine for LiveEngine {
                 let value = self.rd32(u64::from(reg));
                 unsafe { nv_rs_bringup_note(self.pci, 0x524c_2600 + i as u32, value) };
             }
-            // FECS state at teardown: `0x524c2300 + i` CPUCTL (0x409100), BOOTVEC
+            // FECS state at teardown: `0x524c6000 + i` CPUCTL (0x409100), BOOTVEC
             // (0x409104), DMACTL (0x40910c), HWCFG (0x409014), mailbox0 (0x409800),
             // PC/state (0x409164). A halted falcon would block every context load.
             for (i, reg) in [0x40_9100u32, 0x40_9104, 0x40_910c, 0x40_9014, 0x40_9800, 0x40_9164]
@@ -6271,7 +6271,7 @@ impl Engine for LiveEngine {
                 .enumerate()
             {
                 let value = self.rd32(u64::from(reg));
-                unsafe { nv_rs_bringup_note(self.pci, 0x524c_2300 + i as u32, value) };
+                unsafe { nv_rs_bringup_note(self.pci, 0x524c_6000 + i as u32, value) };
             }
             let engine_type =
                 unsafe { crate::rmapi_node::channel_engine(client, handle) }.unwrap_or(0xffff_ffff);
