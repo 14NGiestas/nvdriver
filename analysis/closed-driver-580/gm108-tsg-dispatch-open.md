@@ -514,6 +514,16 @@ Behavior so far: `_nv040412rm` conditionally issues engine control `0x20800a61`
 engine descriptor (`0xd334df`, `0x793ceb` - the same magic values as the HAL tables)
 and returns 0/1; `_nv040399rm` reads the work-submit token.
 
+## Proposed next experiment (needs the user)
+
+Capture the STOCK driver's FIFO register writes during a working `cuCtxCreate` with
+mmiotrace. That yields the exact register sequence of the dispatch handshake (PBDMA
+context load, TSG activation) on GM108 - the reference everything above approximates.
+It requires (a) the user's explicit confirmation, because the machine-safety rules
+forbid tracing the original driver without it (mmiotrace can oops on page-crossing
+copies, and panic_on_oops reboots the machine), and (b) a sudo rule or root shell for
+the ftrace/mmiotrace setup. Until then the REA chain above is the safe route.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
