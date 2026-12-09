@@ -426,7 +426,11 @@ Following them: `+0x140 = _nv055550rm` is the real channel-entry builder - it fi
 descriptor object at `param_1+0x90` (`+0x48 = arg5`, `+0x54 = arg6`, `+0x78 = arg4`) and
 continues into the entry formatting; `+0x148 = _nv055540rm` is TSG teardown (frees the
 group's retained channel slots). The entry word construction is below `_nv055550rm`'s
-first block.
+first block. `_nv015995rm` computes the timeslice/timeout inputs it passes on: defaults
+`2,000,000`/`1,000,000` ns (stored at `+0xdbcc/+0xdbd0`), or the caller's value clamped to
+`1,000,000..30,000,000` ns - these are the values that end up in the TSG header's
+timeslice field (`0x20e000` on the working GM200), so porting this computation replaces
+our hand-tuned constants.
 
 ## Tooling
 
