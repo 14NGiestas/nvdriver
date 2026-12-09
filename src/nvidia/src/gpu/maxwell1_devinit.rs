@@ -430,12 +430,12 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let data2 = rd32(self.rom, off + 9).ok_or(ExecError::Truncated(off as u16))?;
                     off += 13;
                     self.force_exec(true);
-                    let savepci19 = self.mask_reg(0x0018_4c, 0x0000_0f00, 0);
+                    let savepci19 = self.mask_reg(0x184c, 0x0000_0f00, 0);
                     self.wr32_reg(reg, data1);
                     self.io.delay_us(10);
                     self.wr32_reg(reg, data2);
-                    self.wr32_reg(0x0018_4c, savepci19);
-                    self.mask_reg(0x0018_50, 0x0000_0001, 0);
+                    self.wr32_reg(0x184c, savepci19);
+                    self.mask_reg(0x1850, 0x0000_0001, 0);
                     self.force_exec(false);
                 }
                 0x6b => {
@@ -504,7 +504,7 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let mut data =
                         rd32(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     off += 9;
-                    if addr == 0x0002_00 {
+                    if addr == 0x200 {
                         data |= 0x0000_0001;
                     }
                     self.wr32_reg(addr, data);

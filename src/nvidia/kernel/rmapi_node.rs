@@ -1636,6 +1636,8 @@ pub(crate) unsafe fn lookup_channel(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+
 /// Handle, USERD address, GPFIFO base, instance address, installed page directory, space
 /// handle and owner of a channel.
 pub(crate) unsafe fn channel_userd_by_id(
@@ -1651,6 +1653,8 @@ pub(crate) unsafe fn channel_userd_by_id(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+
 /// Page directory registered for an externally owned address space, if any.
 pub(crate) unsafe fn space_directory(client: u32, handle: u32) -> Option<(u64, bool)> {
     unsafe {
@@ -1665,6 +1669,8 @@ pub(crate) unsafe fn space_directory(client: u32, handle: u32) -> Option<(u64, b
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+
 /// NV2080 engine type of the first engine object on a channel, if any.
 pub(crate) unsafe fn channel_engine(client: u32, handle: u32) -> Option<u32> {
     unsafe {
@@ -1674,6 +1680,21 @@ pub(crate) unsafe fn channel_engine(client: u32, handle: u32) -> Option<u32> {
         }
         (*ptr).classes.channels.channel_engine(client, handle)
     }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn channel_userd_by_id(_: u32, _: u32) -> Option<(u32, u64, u64, u64, (u64, bool), u32, u32)> {
+    None
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn space_directory(_: u32, _: u32) -> Option<(u64, bool)> {
+    None
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn channel_engine(_: u32, _: u32) -> Option<u32> {
+    None
 }
 
 /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
