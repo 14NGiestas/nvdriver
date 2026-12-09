@@ -450,7 +450,8 @@ exhaustion) - so the unit conversion lives elsewhere and the out-params are fill
 different path. Its placement helper `_nv015983rm` is the software scheduler's
 bookkeeping: it takes the minimum age (`+0x18`) over active slots and rewrites each
 slot's deadline (`+0x20`), i.e. the timeslice-expiry ordering that decides which TSG is
-next.
+next. `_nv015984rm` computes the head slot's age as `interleave * timeslice` minus each
+other active slot's `weight / factor` - weighted-fair-queueing selection.
 
 ## Tooling
 
