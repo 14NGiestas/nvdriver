@@ -442,7 +442,9 @@ where the later TSG-header construction reads it.
 inputs this is `[0x1020_e007, 0]`. Our encoder now implements exactly this; our current
 timeslice inputs are `(timeout 0x80, scale 3)` while the GM200 header implies `(8, 3)` -
 same scale, timeout differs by 16x, so the timeslice unit conversion upstream of
-`encode_timeslice` still differs from the original.
+`encode_timeslice` still differs from the original. The two field values come from the
+method at `+0x58` of the object passed as `rsi` to `_nv055353rm` (the runlist owner), so
+that slot is the next hop for the unit question.
 
 ## Tooling
 
