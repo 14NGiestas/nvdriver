@@ -274,6 +274,12 @@ impl<'a, I: Io> ExecCtx<'a, I> {
         if end.is_none_or(|end| end > self.rom.len()) {
             return Err(ExecError::Truncated(table as u16));
         }
+        // The decoder reads a fixed number of bytes per version; an undersized
+        // record would otherwise borrow bytes from the next one.
+        let required = if version >= 0x40 { 5 } else { 2 };
+        if length < required {
+            return Err(ExecError::Truncated(table as u16));
+        }
         for index in 0..entries {
             let entry = table + header + index * length;
             let Some((pin, function, defs, log0, log1)) = dcb_gpio_entry(self.rom, entry, version)
@@ -827,8 +833,14 @@ fn dcb_gpio_entry(rom: &[u8], entry: usize, version: u8) -> Option<(u8, u8, u8, 
         // DCB 4.0: four-byte entry, init state at bit 24, logical states at 27..30
         // (`rom_dcb::DcbGpioEntry::decode_v40`).
         let word = rd32(rom, entry)?;
+        // `rom_dcb::DcbGpioEntry::decode_v40`: output hardware enum 1 means no pin.
+        let pin = if ((word >> 16) & 0x7) == 1 {
+            0xff
+        } else {
+            (word & 0x1f) as u8
+        };
         Some((
-            (word & 0x1f) as u8,
+            pin,
             ((word >> 8) & 0xff) as u8,
             ((word >> 24) & 1) as u8,
             ((word >> 27) & 0x3) as u8,
@@ -931,6 +943,56 @@ mod tests {
         exec_post(&rom, &mut io).unwrap();
         assert_eq!(io.nwrites, 1);
         assert_eq!(io.writes[0], (0x0061_9410, 0x2200));
+    }
+
+    #[test]
+    fn gpio_ne_rejects_undersized_records_and_skips_no_pin_entries() {
+        let base_rom = |script: &[u8]| {
+            let mut rom = [0u8; 768];
+            rom[0x20..0x26].copy_from_slice(b"\xff\xb8BIT\x00");
+            rom[0x28] = 12;
+            rom[0x29] = 6;
+            rom[0x2a] = 1;
+            let tok = 0x20 + 12;
+            rom[tok] = b'I';
+            rom[tok + 1] = 2;
+            rom[tok + 2..tok + 4].copy_from_slice(&0x12u16.to_le_bytes());
+            rom[tok + 4..tok + 6].copy_from_slice(&0x60u16.to_le_bytes());
+            rom[0x60..0x62].copy_from_slice(&0x80u16.to_le_bytes());
+            rom[0x80..0x82].copy_from_slice(&0x90u16.to_le_bytes());
+            rom[0x90..0x90 + script.len()].copy_from_slice(script);
+            rom[0x36..0x38].copy_from_slice(&0x100u16.to_le_bytes());
+            rom[0x100] = 0x41;
+            rom[0x101] = 0x0c;
+            rom[0x106..0x10a].copy_from_slice(&0x4edcbdcb_u32.to_le_bytes());
+            rom[0x10a..0x10c].copy_from_slice(&0x200u16.to_le_bytes());
+            rom[0x200] = 0x41;
+            rom[0x201] = 6;
+            rom[0x202] = 1;
+            rom[0x203] = 5;
+            rom
+        };
+        let mut io = MockIo {
+            writes: [(0, 0); 8],
+            nwrites: 0,
+            strap: 0,
+        };
+        // A record shorter than the fixed decoder read is an error, with no writes.
+        let mut rom = base_rom(&[0xa9, 1, 0x80, 0x71]);
+        rom[0x203] = 4;
+        rom[0x206..0x20a].copy_from_slice(&0x0000_0701_u32.to_le_bytes());
+        rom[0x20a] = 0xbf;
+        assert!(matches!(
+            exec_post(&rom, &mut io),
+            Err(ExecError::Truncated(_))
+        ));
+        assert_eq!(io.nwrites, 0);
+        // A v4.0 entry with output hardware enum 1 has no pin and is skipped.
+        let mut rom = base_rom(&[0xa9, 1, 0x80, 0x71]);
+        rom[0x200] = 0x40;
+        rom[0x206..0x20a].copy_from_slice(&0x0001_0701_u32.to_le_bytes());
+        exec_post(&rom, &mut io).unwrap();
+        assert_eq!(io.nwrites, 0);
     }
 
     #[test]
