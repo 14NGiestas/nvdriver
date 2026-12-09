@@ -540,6 +540,14 @@ impl Ga10xGpu {
         ]
     }
 
+    /// GB20x (Blackwell 2): PTEs may only carry PITCH / GENERIC_MEMORY(_COMPRESSIBLE) kinds
+    /// (`memmgrChooseKindZ_GB202`); see [`nv_rs_core::rmapi::memory::gmk_only_kind`].
+    pub fn gmk_only_kinds(&self) -> bool {
+        self.boot_id()
+            .profile()
+            .is_some_and(|p| p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2)
+    }
+
     /// Returns `(gpfifo_channel_class, gr_3d_class)` for golden context capture across all GSP-RM
     /// generations (Turing through Blackwell/Rubin).
     pub fn golden_classes(&self) -> (u32, u32) {
