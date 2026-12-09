@@ -2473,6 +2473,13 @@ mod tests {
         );
         // The GM200-working header: 4 members, scale 3, timeout 8, TSG 7.
         assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x1020_e007, 0]);
+        // Field edges: only the type bit with a single member and TSG 0.
+        assert_eq!(fifo::encode_runlist_tsg_v1(0, 1, 0, 0), [0x0400_2000, 0]);
+        // Every field at its maximum.
+        assert_eq!(
+            fifo::encode_runlist_tsg_v1(0xfff, 0x3f, 0xf, 0xff),
+            [0xffff_efff, 0]
+        );
         assert_eq!(
             fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80),
             Some([0x2201_2007, 0])
