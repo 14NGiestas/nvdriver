@@ -5963,6 +5963,10 @@ impl Engine for LiveEngine {
                 });
                 legacy_fifo::pascal_copy_runlists(words)?[(engine - 9) as usize].map(u32::from)
             }
+            // Maxwell 1 PTOP decode (GM108 [H], h4rm0n1c #856): CE0 is on runlist 4
+            // and CE2 (GRCE) shares runlist 0 with GR0.
+            9 if self.arch_mode.is_maxwell() => Some(4),
+            11 if self.arch_mode.is_maxwell() => Some(0),
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
             0x13 => Some(1),
@@ -6241,6 +6245,11 @@ impl Engine for LiveEngine {
         if let Some((handle, userd, gpfifo, instance, (pdb, pdb_sysmem), space, client)) =
             unsafe { crate::rmapi_node::channel_userd_by_id(self.gpu_id, channel) }
         {
+            // PBDMA runlist masks: `0x524c2800` (0x2390), `0x524c2801` (0x2394).
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x524c_2800, self.rd32(0x2390));
+                nv_rs_bringup_note(self.pci, 0x524c_2801, self.rd32(0x2394));
+            }
             // PBDMA presence and enable mask: `0x524c2700` NV_PFIFO_DEV_REFS (0x2004),
             // `0x524c2701` the programmed enable mask (0x204).
             unsafe {
