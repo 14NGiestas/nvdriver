@@ -430,7 +430,9 @@ first block. `_nv015995rm` computes the timeslice/timeout inputs it passes on: d
 `2,000,000`/`1,000,000` ns (stored at `+0xdbcc/+0xdbd0`), or the caller's value clamped to
 `1,000,000..30,000,000` ns - these are the values that end up in the TSG header's
 timeslice field (`0x20e000` on the working GM200), so porting this computation replaces
-our hand-tuned constants.
+our hand-tuned constants. `_nv055573rm` then selects between `+0xdbd0` and `+0xdbcc`
+(depending on `r12d < 9`, the channel index) and stores the result at channel `+0xac`,
+where the later TSG-header construction reads it.
 
 ## Tooling
 
