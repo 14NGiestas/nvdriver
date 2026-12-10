@@ -284,6 +284,10 @@ const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 const NOTE_RUNLIST_WAIT: u32 = 0x524c_0001;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
+/// Golden-context bind/save status and mailbox answer of the last run.
+static GOLDEN_ST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+static GOLDEN_MB: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+
 /// Promote calls seen (`0` = none, else entries + 1).
 static PROMOTE_SEEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
@@ -3541,6 +3545,8 @@ impl LiveEngine {
                         nv_rs_bringup_note(pci, NOTE_GOLDEN, out.status.0);
                         nv_rs_bringup_note(pci, NOTE_GOLDEN_STEP, step_note);
                         nv_rs_bringup_note(pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
+                GOLDEN_ST.store(out.status.0, core::sync::atomic::Ordering::Relaxed);
+                GOLDEN_MB.store(out.fecs_mailbox0, core::sync::atomic::Ordering::Relaxed);
                         nv_rs_bringup_note(pci, NOTE_GOLDEN_STAT, out.gr_status);
                     }
                     golden_ok = out.status == NvStatus::OK;
@@ -6461,6 +6467,18 @@ impl Engine for LiveEngine {
                     0x524c_7800,
                     PROMOTE_SEEN.load(core::sync::atomic::Ordering::Relaxed),
                 )
+            };
+            unsafe {
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x524c_7900,
+                    GOLDEN_ST.load(core::sync::atomic::Ordering::Relaxed),
+                );
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x524c_7901,
+                    GOLDEN_MB.load(core::sync::atomic::Ordering::Relaxed),
+                );
             };
             // MMU v1 context-image mapping stages: `0x524c7500 + ch`.
             for ch in 0..64u32 {
