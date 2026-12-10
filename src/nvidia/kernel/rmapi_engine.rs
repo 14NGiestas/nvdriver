@@ -6643,6 +6643,11 @@ impl Engine for LiveEngine {
                 nv_rs_bringup_note(self.pci, 0x524c_2508, self.rd32(0x40_0700));
                 nv_rs_bringup_note(self.pci, 0x524c_2509, self.rd32(0x40_060c));
                 nv_rs_bringup_note(self.pci, 0x524c_250a, self.rd32(0x40_9b00));
+                if let Some((_, _, _, instance, _, _, _)) =
+                    unsafe { crate::rmapi_node::channel_userd_by_id(self.gpu_id, 7) }
+                {
+                    nv_rs_bringup_note(self.pci, 0x524c_250b, self.pramin_read32(instance + 0x30));
+                }
             }
         }
         if intr == u32::MAX {
