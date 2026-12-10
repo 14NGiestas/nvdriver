@@ -23,6 +23,14 @@ if lsmod | grep -qE '^nvidia'; then
     echo "error: an nvidia module is already loaded" >&2
     exit 2
 fi
+# Reloading the stock driver in the same boot after a traced session oopsed the
+# kernel in vmap_range_noflush (2026-12-10): the mmiotrace ioremap hooks stay armed
+# even with tracing_on=0. Only a fresh boot is known good; require an override.
+if [ "${FORCE_RELOAD:-0}" != 1 ] && sudo -n dmesg 2>/dev/null | grep -q 'nvidia'; then
+    echo "error: nvidia was already loaded earlier this boot; reboot before retracing" >&2
+    echo "       (set FORCE_RELOAD=1 only if you accept the vmap oops risk)" >&2
+    exit 2
+fi
 sudo -n cp "$TRACE/available_tracers" "$OUT/available_tracers"
 sudo -n chmod 644 "$OUT/available_tracers"
 if ! grep -qw mmiotrace "$OUT/available_tracers"; then
