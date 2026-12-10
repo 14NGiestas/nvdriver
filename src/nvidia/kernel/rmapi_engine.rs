@@ -284,6 +284,9 @@ const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 const NOTE_RUNLIST_WAIT: u32 = 0x524c_0001;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
+/// VA promoted for the channel context by the last `promote_ctx`.
+static PROMOTE_VA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Golden-context bind/save status and mailbox answer of the last run.
 static GOLDEN_ST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
 static GOLDEN_MB: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
@@ -6479,6 +6482,10 @@ impl Engine for LiveEngine {
                     0x524c_7901,
                     GOLDEN_MB.load(core::sync::atomic::Ordering::Relaxed),
                 );
+                let pva = PROMOTE_VA.load(core::sync::atomic::Ordering::Relaxed);
+                nv_rs_bringup_note(self.pci, 0x524c_7902, pva as u32);
+                nv_rs_bringup_note(self.pci, 0x524c_7903, (pva >> 32) as u32);
+                nv_rs_bringup_note(self.pci, 0x524c_7904, self.gr_ctx_vram as u32);
             };
             // MMU v1 context-image mapping stages: `0x524c7500 + ch`.
             for ch in 0..64u32 {
@@ -7173,6 +7180,9 @@ impl Engine for LiveEngine {
         entries: &[PromoteEntry],
     ) -> NvStatus {
         PROMOTE_SEEN.store(entries.len() as u32 + 1, core::sync::atomic::Ordering::Relaxed);
+        if let Some(entry) = entries.first() {
+            PROMOTE_VA.store(entry.gpu_virt_addr, core::sync::atomic::Ordering::Relaxed);
+        }
         for entry in entries {
             if entry.buffer_id == 0 && entry.gpu_virt_addr != 0 {
                 // Commit NV_RAMIN_ENGINE_WFI_PTR_LO/HI (0x210/0x214): `_nv027693rm`
