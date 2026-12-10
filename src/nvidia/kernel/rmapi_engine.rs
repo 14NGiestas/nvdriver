@@ -284,6 +284,9 @@ const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 const NOTE_RUNLIST_WAIT: u32 = 0x524c_0001;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
+/// Buffer id (low 16) and size (high 16, truncated) of the last promoted entry.
+static PROMOTE_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// VA promoted for the channel context by the last `promote_ctx`.
 static PROMOTE_VA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -6494,6 +6497,11 @@ impl Engine for LiveEngine {
                 nv_rs_bringup_note(self.pci, 0x524c_7902, pva as u32);
                 nv_rs_bringup_note(self.pci, 0x524c_7903, (pva >> 32) as u32);
                 nv_rs_bringup_note(self.pci, 0x524c_7904, self.gr_ctx_vram as u32);
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x524c_7905,
+                    PROMOTE_ID.load(core::sync::atomic::Ordering::Relaxed),
+                );
             };
             // MMU v1 context-image mapping stages: `0x524c7500 + ch`.
             for ch in 0..64u32 {
@@ -7190,6 +7198,10 @@ impl Engine for LiveEngine {
         PROMOTE_SEEN.store(entries.len() as u32 + 1, core::sync::atomic::Ordering::Relaxed);
         if let Some(entry) = entries.first() {
             PROMOTE_VA.store(entry.gpu_virt_addr, core::sync::atomic::Ordering::Relaxed);
+            PROMOTE_ID.store(
+                entry.buffer_id as u32 | ((entry.size as u32) << 16),
+                core::sync::atomic::Ordering::Relaxed,
+            );
         }
         for entry in entries {
             if entry.buffer_id == 0 && entry.gpu_virt_addr != 0 {
