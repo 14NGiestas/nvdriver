@@ -5348,6 +5348,14 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             nv_rs_control_ring[nv_rs_control_ring_pos++ & 63] = cmd;
             if (cmd == 0xa06c0101)
                 pr_info("nvidia_rs: a06c0101 status=0x%x pos=%u\n", st, nv_rs_control_ring_pos);
+            if (cmd == 0x20801702) {
+                u32 p0 = 0xffffffff;
+                u32 __user *pp = (u32 __user *)(uintptr_t)*(u64 *)(top + 16);
+                if (pp)
+                    (void)get_user(p0, pp);
+                pr_info_ratelimited("nvidia_rs: 20801702 obj=0x%x st=0x%x p0=0x%x\n",
+                                    *(u32 *)(top + 4), st, p0);
+            }
             {
                 u32 probe;
                 for (probe = 0; probe < 256; probe++) {

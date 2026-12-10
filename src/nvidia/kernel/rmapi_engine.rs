@@ -6521,6 +6521,8 @@ impl Engine for LiveEngine {
                 nv_rs_bringup_note(self.pci, 0x524c_2501, intr);
                 nv_rs_bringup_note(self.pci, 0x524c_2502, self.rd32(0x40_9100));
                 nv_rs_bringup_note(self.pci, 0x524c_2503, self.rd32(0x2284));
+                nv_rs_bringup_note(self.pci, 0x524c_2504, self.rd32(0x40_9164));
+                nv_rs_bringup_note(self.pci, 0x524c_2505, self.rd32(0x40_910c));
             }
         }
         if intr == u32::MAX {
