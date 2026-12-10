@@ -526,6 +526,17 @@ and the GPU has no IOMMU group, so the VFIO/QEMU route is unavailable too. To do
 system would need a kernel with CONFIG_MMIOTRACE (a nixos-config kernel patch plus a
 reboot - the user's decision). Until then the REA chain above is the safe route.
 
+## FECS is alive during the hang
+
+Re-issuing FECS's documented image-size query while the CUDA context creation is hung
+returns `0x14e00` in mailbox 0. So FECS is running at the moment the channel's GR context
+fails to become valid - the wall is not a halted FECS (one of the GM107 report's
+candidates). During the hang the FIFO interrupt registers are also clean
+(`PMC_INTR_0 = 0`, `INTR_0 = 0`, `ENG_RUNLIST(0)` = LENGTH 9 with PENDING clear), the
+PBDMA has consumed the work (`GP_GET == GP_PUT`) and the pushbuffer is fetched
+(`PB_GET == PB_PUT`), while libcuda polls `MC_SERVICE_INTERRUPTS` once a second waiting
+for an event that is never posted.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):

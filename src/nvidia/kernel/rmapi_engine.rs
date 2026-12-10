@@ -284,6 +284,9 @@ const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 const NOTE_RUNLIST_WAIT: u32 = 0x524c_0001;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
+/// Mailbox answer to the FECS image-size query issued during the hang (`0` = none).
+static FECS_ANSWER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// Stage result of the last MMU v1 context-image mapping per channel
 /// (`0` = mapped, `1..=5` = failure stage, `u32::MAX` = not attempted).
 static MAP_STAGE: [core::sync::atomic::AtomicU32; 64] = {
@@ -6442,6 +6445,13 @@ impl Engine for LiveEngine {
                     nv_rs_bringup_note(self.pci, 0x524c_1000 + i as u32 * 0x40 + p, value)
                 };
             }
+            unsafe {
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x524c_7700,
+                    FECS_ANSWER.load(core::sync::atomic::Ordering::Relaxed),
+                )
+            };
             // MMU v1 context-image mapping stages: `0x524c7500 + ch`.
             for ch in 0..64u32 {
                 let stage = MAP_STAGE[ch as usize].load(core::sync::atomic::Ordering::Relaxed);
@@ -6529,7 +6539,7 @@ impl Engine for LiveEngine {
         let pmc = self.rd32(0x100);
         let intr = self.rd32(0x2100);
         let sample = SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if sample == 2 {
+        if sample == 0 {
             // Is FECS alive during the hang? Run its documented image-size query and
             // record the mailbox answer: `0x524c7600` (0 = no answer).
             let _ = self.wr32(0x40_9800, 0);
@@ -6547,9 +6557,9 @@ impl Engine for LiveEngine {
                 }
                 unsafe { nv_rs_os_busy_us(5) };
             }
-            unsafe { nv_rs_bringup_note(self.pci, 0x524c_7600, answer) };
+            FECS_ANSWER.store(answer, core::sync::atomic::Ordering::Relaxed);
         }
-        if sample == 2 {
+        if sample == 0 {
             // Live RAMFC context words: `0x524c7300 + ch` (0x210), `0x524c7380 + ch` (0x214).
             for idx in 0..self.tracked_channels.len() {
                 let ch = self.tracked_channels.as_slice()[idx].ch;
