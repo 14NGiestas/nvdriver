@@ -640,3 +640,35 @@ git-ignored).
   timestamp filtering of this trace.
 - The FIFO lead stands: `0x26a4=0xc242`, `0x26ac=0x100` at context creation are never
   written by our driver.
+
+### 0x26a4 / 0x26ac identified: GM108 FIFO clock-gating table entries
+
+Searching `nv-kernel.o_binary` for the aligned u32 values (the first attempt used the
+wrong byte order and matched inside pointers - a false positive) finds them adjacent
+in .rodata table entries, confirmed by dumping the neighbours:
+
+- `0xebfd30`: `(0x26a4, 0xc242)` - a BLCG (reg, value) pair.
+- `0xec0fe8`: `(0x26ac, 0x100, 0x1fffe)` - an SLCG (reg, load, unload) triple; the
+  unload value `0x1fffe` is exactly what the trace shows at teardown.
+
+They are the GM108 values of the FIFO-engine clock-gating tables for which our
+`src/nvidia/src/gpu/clock_gating_tables.rs` carries the GV100 variant
+(`0x26e0 = 0xc242` BLCG, `0x26ec = 0x0/0x1fffe` SLCG). So this is a per-chip table
+gap, not an unwritten bring-up step - our FIFO load already calls
+`clock_gating::load_blcg/load_slcg(FIFO_BLOCK)` (`src/nvidia/src/fifo/load.rs:569`),
+but the table data is GV100-only. `check_gpu_clock_gating_binary.py` validates
+against the GV100 tables only.
+
+Assessment: clock gating is power management and does not gate dispatch/completion,
+so it is unlikely to be the hang cause; it is a parity gap for GM108 bring-up.
+Fixing it faithfully needs the GM10x table set and the chip-family table selection
+(the closed driver selects per family; ours is a single static set).
+
+### GR window note
+
+After the FECS microcode load (~512.476s) the only GR writes before teardown are the
+teardown clears at 513.185s (`0x4001xx = 0`, `0x409c24`, `0x409048`, `0x409014`), so
+the channel-context GR writes are interleaved with the ucode load and cannot be
+separated by timestamp alone. A capture with a trace marker written immediately
+before `cuCtxCreate` (by rebuilding `cuda_ctx_test` with `trace_marker` writes) is
+the next step for the GR context sequence.
