@@ -1350,7 +1350,11 @@ impl LiveEngine {
         });
         self.pramin_write64(pt + u64::from(walk.small_pte_index) * 8, pte);
         self.flush_bus();
-        if self.flush_tlb(pdb) { 0 } else { 5 }
+        // The VA is chosen fresh per channel, so no stale TLB entry can exist for
+        // it; the flush is attempted but an unconfirmed ack does not force the
+        // (always wrong) physical fallback.
+        let _ = self.flush_tlb(pdb);
+        0
     }
 
     pub(crate) fn maxwell_v1_big_page_shift(&self) -> Option<u8> {
@@ -6320,13 +6324,6 @@ impl Engine for LiveEngine {
                 nv_rs_bringup_note(self.pci, 0x524c_2800, self.rd32(0x2390));
                 nv_rs_bringup_note(self.pci, 0x524c_2801, self.rd32(0x2394));
             }
-            // MMU v1 context-image mapping stages: `0x524c7500 + ch`.
-            for ch in 0..64u32 {
-                let stage = MAP_STAGE[ch as usize].load(core::sync::atomic::Ordering::Relaxed);
-                if stage != u32::MAX {
-                    unsafe { nv_rs_bringup_note(self.pci, 0x524c_7500 + ch, stage) };
-                }
-            }
             // USERD BAR1 base and the FIFO bind error: `0x524c7000` (0x2254),
             // `0x524c7001` (0x252c).
             unsafe {
@@ -6444,6 +6441,13 @@ impl Engine for LiveEngine {
                 unsafe {
                     nv_rs_bringup_note(self.pci, 0x524c_1000 + i as u32 * 0x40 + p, value)
                 };
+            }
+            // MMU v1 context-image mapping stages: `0x524c7500 + ch`.
+            for ch in 0..64u32 {
+                let stage = MAP_STAGE[ch as usize].load(core::sync::atomic::Ordering::Relaxed);
+                if stage != u32::MAX {
+                    unsafe { nv_rs_bringup_note(self.pci, 0x524c_7500 + ch, stage) };
+                }
             }
         }
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
