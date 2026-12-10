@@ -596,3 +596,47 @@ gap after the dispatch and context-load fixes.
   --bdf 0=0000:01:00.0 --user 1003:100 -- <cuda test>`, then `rmmod`.
   Userspace: nixpkgs rev `d83daba3` `nvidiaPackages.dc_580` (580.178.04,
   `allowUnfree`).
+
+## 2026-12-10: safe stock mmiotrace capture succeeded (no freeze)
+
+Earlier mmiotrace attempts oopsed the proprietary driver and froze the box (twice on
+the unload window). The safe method now lives in
+`tools/capture_stock_fifo_mmiotrace.sh` and is committed as `f4f81111`:
+
+- Arm the ioremap hook (`mmiotrace` tracer) while `tracing_on=0`, insmod the stock
+  driver quiet, then set `tracing_on=1` only around the CUDA run and back to 0 after.
+  The load-time MMIO flood is what made the fully-traced run unusably slow.
+- Extract `$TRACE/trace` **before** switching the tracer to `nop` (nop clears the ring).
+- Never unload the driver in the script; a reboot clears it. The unload window after
+  tracing is where the earlier attempts oopsed.
+- Smaller ring (64 MiB) keeps the copy fast.
+
+Result: `cuCtxCreate_v2=0` under trace, 745,489 entries, 0 lost events, no oops,
+driver left loaded. Output: `target/mmiotrace/stock-fifo-mmiotrace.txt` (~30 MB,
+git-ignored).
+
+### Findings from the stock trace (GM108, 940MX)
+
+- FIFO BAR (`dev 3`, base `0x91000000`) region `0x1000..0x4000`: 672 writes.
+- Two FIFO registers are written at context creation (t=510.728s) that our driver has
+  **no source reference** for:
+  - `0x26a4 = 0x0000c242` (once)
+  - `0x26ac = 0x00000100` (once, then `0x0001fffe` at teardown t=513.182s)
+  These sit in the GR-engine configuration window below `0x400000`; candidate for the
+  missing GR-context/config step. Cross-check against the GR region writes next.
+- GR region (`0x400000..0x410000`): 7,935 writes, dominated by the FECS/PM/GPCCS
+  microcode-load sequence and the `0x4000xx` padding/register init; the PGRAPH
+  context setup writes need to be isolated from the load-time burst by timestamp.
+
+### Trace-mining status (2026-12-10, follow-up)
+
+- `tools/mine_pgraph.py` / `tools/mine_gr_window.py` extract the PGRAPH-window writes.
+  The GR region after context creation is dominated by the FECS/GPCCS microcode load
+  (method pushes through `0x404488`/`0x40448c`, ending ~512.476s), so a raw unique-write
+  dump does not isolate the channel-context setup.
+- Next step for the GR sequence: REA the stock context-construction path in the closed
+  driver (or capture with a marker written immediately before `cuCtxCreate` so the
+  microcode-load and context-setup windows separate cleanly), rather than more
+  timestamp filtering of this trace.
+- The FIFO lead stands: `0x26a4=0xc242`, `0x26ac=0x100` at context creation are never
+  written by our driver.

@@ -23,7 +23,9 @@ if lsmod | grep -qE '^nvidia'; then
     echo "error: an nvidia module is already loaded" >&2
     exit 2
 fi
-if ! grep -qw mmiotrace "$TRACE/available_tracers"; then
+sudo -n cp "$TRACE/available_tracers" "$OUT/available_tracers"
+sudo -n chmod 644 "$OUT/available_tracers"
+if ! grep -qw mmiotrace "$OUT/available_tracers"; then
     echo "error: this kernel has no mmiotrace (boot the tracing kernel)" >&2
     exit 2
 fi
@@ -32,12 +34,15 @@ write() { # write <value-file> <tracefs-file>
     sudo -n cp "$1" "$TRACE/$2"
 }
 
-printf '262144' > "$OUT/bufkb"
+printf '65536' > "$OUT/bufkb"
 printf 'mmiotrace' > "$OUT/tracer"
 printf '1' > "$OUT/on"
 write "$OUT/bufkb" buffer_size_kb
 write "$OUT/tracer" current_tracer
-write "$OUT/on" tracing_on
+# Arm the ioremap hook but record nothing during driver load: the trace window
+# is the CUDA run only (the load's MMIO flood is what makes the run unusably slow).
+printf '0' > "$OUT/off"
+write "$OUT/off" tracing_on
 
 sudo -n insmod "$STOCK"
 if [ -e "$STOCK_UVM" ]; then sudo -n insmod "$STOCK_UVM"; fi
@@ -47,21 +52,24 @@ UVM=$(awk '/nvidia-uvm/{print $1}' /proc/devices)
 [ -n "$UVM" ] && { sudo -n mknod /dev/nvidia-uvm c "$UVM" 0 2>/dev/null || true; }
 sudo -n chmod 666 /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm
 
+write "$OUT/on" tracing_on
 printf 'X is up' > "$OUT/marker1"
 write "$OUT/marker1" trace_marker
-timeout 300 "${CUDA_TEST:-/tmp/nvrs-work/cuda_ctx_test}" || true
+timeout 180 "${CUDA_TEST:-/tmp/nvrs-work/cuda_ctx_test}" || true
 printf 'cuda done' > "$OUT/marker2"
 write "$OUT/marker2" trace_marker
+write "$OUT/off" tracing_on
 
-# Stop tracing and extract BEFORE unloading: the previous attempt hit the
-# documented oops in the unload window while tracing was active.
-printf 'nop' > "$OUT/nop"
-write "$OUT/nop" current_tracer
+# Extract BEFORE stopping: switching the tracer clears the ring buffer.
+# (Unloading stays outside the traced window, where the earlier attempt oopsed.)
 sudo -n cp "$TRACE/trace" "$OUT/stock-fifo-mmiotrace.txt"
 sudo -n chmod 644 "$OUT/stock-fifo-mmiotrace.txt"
+printf 'nop' > "$OUT/nop"
+write "$OUT/nop" current_tracer
 
-sudo -n rmmod nvidia_uvm 2>/dev/null || true
-sudo -n rmmod nvidia 2>/dev/null || true
+# The driver is deliberately left loaded: unloading after tracing is the window
+# where the earlier attempts oopsed and then froze the machine. A reboot clears it.
+echo "note: stock nvidia modules left loaded (reboot to clear)"
 
 LOST=$(grep -ci lost "$OUT/stock-fifo-mmiotrace.txt" || true)
 echo "wrote $OUT/stock-fifo-mmiotrace.txt (lost-event notes: $LOST)"
