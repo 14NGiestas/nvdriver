@@ -5246,6 +5246,13 @@ impl LiveEngine {
         } else {
             EngineArchMode::Pascal(profile.id)
         };
+        if self.arch_mode.is_maxwell() {
+            // [H] #856 (SAFry76, GM107): the FIFO BAR1 USERD base must be live before a
+            // channel can bind, or PFIFO raises SNOOP_WITHOUT_BAR1 (0x252c code 2) and
+            // the runlist never dispatches. USERD sits at BAR1 offset 0 in this pool.
+            self.wr32(0x2254, 0x1000_0000);
+            let _ = self.rd32(0x2254);
+        }
         self.num_channels = profile.max_channels;
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
@@ -6249,6 +6256,12 @@ impl Engine for LiveEngine {
             unsafe {
                 nv_rs_bringup_note(self.pci, 0x524c_2800, self.rd32(0x2390));
                 nv_rs_bringup_note(self.pci, 0x524c_2801, self.rd32(0x2394));
+            }
+            // USERD BAR1 base and the FIFO bind error: `0x524c7000` (0x2254),
+            // `0x524c7001` (0x252c).
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x524c_7000, self.rd32(0x2254));
+                nv_rs_bringup_note(self.pci, 0x524c_7001, self.rd32(0x252c));
             }
             // PBDMA presence and enable mask: `0x524c2700` NV_PFIFO_DEV_REFS (0x2004),
             // `0x524c2701` the programmed enable mask (0x204).
