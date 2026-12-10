@@ -755,7 +755,7 @@ pub(crate) fn run_runtime_hold(
         unsafe {
             crate::rmapi_node::activate_runtime(
                 pci,
-                main_ctx_size,
+                [main_ctx_size as u32, 0, 0],
                 mapped.unwrap_or(0),
                 computed.usable,
                 nvlink_ready,

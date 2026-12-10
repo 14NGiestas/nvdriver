@@ -3437,7 +3437,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let mut gm107_quarantine = false;
-    let init_res: Result<(u64, Option<Gm107NetlistAlloc>), i32> = (|| {
+    let init_res: Result<([u32; 3], Option<Gm107NetlistAlloc>), i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
         // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
@@ -3521,8 +3521,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
 
         // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
-        let main_ctx_size = if let Some(sz) = gm107_ctx_size {
-            sz
+        let mut ctx_sizes = [0u32; 3];
+        ctx_sizes[0] = if let Some(sz) = gm107_ctx_size {
+            sz as u32
         } else {
             let fecs_ops = pre_gsp_boot::fecs_method_push_mmio(
                 pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE,
@@ -3539,16 +3540,25 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     0,
                 );
                 let _ = exec_legacy_mmio_ops(&mut guard, &save_ops);
-                u64::from(fecs_size)
+                fecs_size
             } else {
                 0x18_0000
             }
         };
+        // Stock queries the zcull (0x16) and PM (0x25) image sizes as well.
+        for (index, method) in [(1usize, 0x16u32), (2, 0x25)] {
+            let ops = pre_gsp_boot::fecs_method_push_mmio(method, 0);
+            if let Ok(size) = exec_legacy_mmio_ops(&mut guard, &ops) {
+                if size != u32::MAX && (size & 0xfff0_0000) != 0xbad0_0000 {
+                    ctx_sizes[index] = size;
+                }
+            }
+        }
         unsafe {
-            nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
+            nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, ctx_sizes[0]);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
         }
-        Ok((main_ctx_size, gm107_netlist))
+        Ok((ctx_sizes, gm107_netlist))
     })();
     let (main_ctx_size, gm107_netlist) = match init_res {
         Ok(res) => res,

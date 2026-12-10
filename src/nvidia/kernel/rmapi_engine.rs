@@ -3460,7 +3460,7 @@ impl LiveEngine {
         &mut self,
         gpu_id: u32,
         pci: *mut c_void,
-        main_ctx_size: u64,
+        ctx_sizes: [u32; 3],
         bar1_base: u64,
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
@@ -3507,8 +3507,8 @@ impl LiveEngine {
             self.runlist_flip[rl] = 0;
             self.runlist_pending[rl] = [false; 2];
         }
-        let main_sz = if main_ctx_size != 0 {
-            main_ctx_size
+        let main_sz = if ctx_sizes[0] != 0 {
+            u64::from(ctx_sizes[0])
         } else {
             0x18_0000
         };
@@ -3517,10 +3517,14 @@ impl LiveEngine {
             alignment: 0x1000,
         };
         self.gr_ctx_sizes[1] = ContextBuffer {
-            size: 0x1000,
+            size: if ctx_sizes[1] != 0 { u64::from(ctx_sizes[1]) } else { 0x1000 },
             alignment: 0x1000,
         };
-        self.gr_ctx_count = 2;
+        self.gr_ctx_sizes[2] = ContextBuffer {
+            size: u64::from(ctx_sizes[2]),
+            alignment: 0x1000,
+        };
+        self.gr_ctx_count = if ctx_sizes[2] != 0 { 3 } else { 2 };
         let mut golden_ok = false;
         if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
@@ -5312,7 +5316,7 @@ impl LiveEngine {
         gpu_id: u32,
         pci: *mut c_void,
         profile: &'static LegacyChipProfile,
-        main_ctx_size: u64,
+        ctx_sizes: [u32; 3],
         vram_bytes: u64,
         vram_probed: bool,
         golden: Option<&nv_rs_core::gpu::gr_golden::GoldenRegions<'_>>,
@@ -5370,8 +5374,8 @@ impl LiveEngine {
             self.runlist_flip[rl] = 0;
             self.runlist_pending[rl] = [false; 2];
         }
-        let main_sz = if main_ctx_size != 0 {
-            main_ctx_size.div_ceil(0x1000) * 0x1000
+        let main_sz = if ctx_sizes[0] != 0 {
+            u64::from(ctx_sizes[0]).div_ceil(0x1000) * 0x1000
         } else {
             0x18_0000
         };
@@ -5380,10 +5384,14 @@ impl LiveEngine {
             alignment: 0x1000,
         };
         self.gr_ctx_sizes[1] = ContextBuffer {
-            size: 0x1000,
+            size: if ctx_sizes[1] != 0 { u64::from(ctx_sizes[1]) } else { 0x1000 },
             alignment: 0x1000,
         };
-        self.gr_ctx_count = 2;
+        self.gr_ctx_sizes[2] = ContextBuffer {
+            size: u64::from(ctx_sizes[2]),
+            alignment: 0x1000,
+        };
+        self.gr_ctx_count = if ctx_sizes[2] != 0 { 3 } else { 2 };
         if profile.id.is_maxwell_gen1() {
             let abort_gm107 = |this: &mut Self, err: i32, reset_gr: bool| -> Result<(), i32> {
                 if reset_gr && !this.confirm_pgraph_in_reset() {
@@ -7468,7 +7476,7 @@ impl LiveEnginePool {
         &mut self,
         gpu_id: u32,
         pci: *mut c_void,
-        main_ctx_size: u64,
+        ctx_sizes: [u32; 3],
         bar1_base: u64,
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
@@ -7504,7 +7512,7 @@ impl LiveEnginePool {
             self.engines[idx].activate(
                 gpu_id,
                 pci,
-                main_ctx_size,
+                ctx_sizes,
                 bar1_base,
                 vram_usable,
                 golden,
@@ -7625,7 +7633,7 @@ impl LiveEnginePool {
         gpu_id: u32,
         pci: *mut c_void,
         profile: &'static LegacyChipProfile,
-        main_ctx_size: u64,
+        ctx_sizes: [u32; 3],
         vram_bytes: u64,
         vram_probed: bool,
         golden: Option<&nv_rs_core::gpu::gr_golden::GoldenRegions<'_>>,
@@ -7675,7 +7683,7 @@ impl LiveEnginePool {
                 gpu_id,
                 pci,
                 profile,
-                main_ctx_size,
+                ctx_sizes,
                 vram_bytes,
                 vram_probed,
                 golden,
@@ -9225,7 +9233,7 @@ mod tests {
                 9,
                 core::ptr::null_mut(),
                 legacy_hal::chip::profile_for_chip(ChipId::Gm107),
-                0x18_0000,
+                [0x18_0000, 0x1000, 0],
                 2 << 30,
                 false,
                 None,
@@ -9249,7 +9257,7 @@ mod tests {
                 42,
                 core::ptr::null_mut(),
                 legacy_hal::chip::profile_for_chip(ChipId::Gm107),
-                0x18_0000,
+                [0x18_0000, 0x1000, 0],
                 2 << 30,
                 false,
                 None,

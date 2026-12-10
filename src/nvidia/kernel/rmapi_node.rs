@@ -2410,7 +2410,7 @@ unsafe fn populate_live_inforom(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_runtime(
     pci: *mut core::ffi::c_void,
-    main_ctx_size: u64,
+    ctx_sizes: [u32; 3],
     bar1_base: u64,
     vram_usable: u64,
     nvlink_ready: bool,
@@ -2445,7 +2445,7 @@ pub(crate) unsafe fn activate_runtime(
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate(
             gpu_id,
             pci,
-            main_ctx_size,
+            ctx_sizes,
             bar1_base,
             clamped_vram,
             golden,
@@ -2667,7 +2667,7 @@ pub(crate) unsafe fn update_live_telemetry(
 pub(crate) unsafe fn activate_legacy_runtime(
     pci: *mut core::ffi::c_void,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
-    main_ctx_size: u64,
+    ctx_sizes: [u32; 3],
     vram_bytes: u64,
     vram_probed: bool,
     golden: Option<&nv_rs_core::gpu::gr_golden::GoldenRegions<'_>>,
@@ -2701,7 +2701,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             gpu_id,
             pci,
             profile,
-            main_ctx_size,
+            ctx_sizes,
             total_vram,
             vram_probed,
             golden,
