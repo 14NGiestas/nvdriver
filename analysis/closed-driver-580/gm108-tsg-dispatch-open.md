@@ -687,3 +687,16 @@ with the mmiotrace ioremap hooks still armed (tracing_on=0) - the vmap oops is i
 ioremap-remap path, so stale mmiotrace/vmap state on reload is the leading suspect.
 Rule for next time: reload the stock driver only after a reboot, or reboot instead of
 rmmod+insmod when retracing in the same boot.
+
+### USERD BAR1 placement differs from stock (0x2254)
+
+From the run-4 trace, stock GM108 writes `0x2254 = 0x1000fee0` at channel setup. Our
+own encoding (`fifo::load::set_bar1_userd_base`: `(offset >> 12) | enable << 28`)
+decodes this as enable + BAR1 offset `0xfee0000` - consistent with the original's
+map-downward-from-the-aperture-top placement (`mmu/bar1_setup.rs`). Our Maxwell path
+(`rmapi_engine.rs:5342`, from #856) writes `0x2254 = 0x1000_0000`, i.e. USERD at BAR1
+offset 0 "in this pool". That is self-consistent only if our USERD is really mapped at
+BAR1 offset 0; the PBDMA validates this (SNOOP_WITHOUT_BAR1, 0x252c code 2). Since the
+remaining hang is exactly "completion never delivered" (PBDMA writes completion into
+USERD), aligning the USERD placement with the original's is the next hardware test
+once the machine is rebooted.
