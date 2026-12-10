@@ -417,7 +417,7 @@ pub trait Engine {
     fn service_runlist_event(&mut self, _gpu: u32) {}
 
     /// Services pending MC/FIFO interrupts (`NV2080_CTRL_CMD_MC_SERVICE_INTERRUPTS`).
-    fn service_mc_interrupts(&mut self) {}
+    fn service_mc_interrupts(&mut self, _gpu: u32) {}
 
     /// Starts the rebuild of `runlist`: the provider selects the buffer that is not the
     /// one last submitted (two 0x20000-byte buffers per runlist) and first writes the
@@ -3871,6 +3871,8 @@ impl<A: RmAlloc> Table<A> {
             Err(status) => return status,
         };
         let total = image::context_buffer_total(&buffers[..count]);
+        // `0x524c5006` records the reply; the engine samples FECS alongside it.
+        engine.note_schedule(channel.gpu, total as u32, 6);
         params[8..16].copy_from_slice(&total.to_le_bytes());
         status::OK
     }

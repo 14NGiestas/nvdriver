@@ -6289,6 +6289,14 @@ impl Engine for LiveEngine {
             let engine_type =
                 unsafe { crate::rmapi_node::channel_engine(client, handle) }.unwrap_or(0xffff_ffff);
             unsafe { nv_rs_bringup_note(self.pci, 0x524c_2200 + (channel & 0x3f), engine_type) };
+            // Pushbuffer fetcher progress and PGRAPH interrupts: `0x524c7100` PB_GET,
+            // `0x524c7101` PB_PUT, `0x524c7102` PGRAPH INTR, `0x524c7103` its trap word.
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x524c_7100, self.pramin_read32(userd + 0x40));
+                nv_rs_bringup_note(self.pci, 0x524c_7101, self.pramin_read32(userd + 0x44));
+                nv_rs_bringup_note(self.pci, 0x524c_7102, self.rd32(0x40_0100));
+                nv_rs_bringup_note(self.pci, 0x524c_7103, self.rd32(0x40_0104));
+            }
             let get = self.pramin_read32(userd + 0x88);
             let put = self.pramin_read32(userd + 0x8c);
             let base = 0x524c_0f00 + (channel & 0x3f);
@@ -6419,6 +6427,10 @@ impl Engine for LiveEngine {
 
     fn note_schedule(&mut self, _gpu: u32, group: u32, stage: u32) {
         unsafe { nv_rs_bringup_note(self.pci, 0x524c_5000 + stage, group) };
+        if stage == 6 {
+            // FECS CPUCTL sampled during the CUDA context setup.
+            unsafe { nv_rs_bringup_note(self.pci, 0x524c_6006, self.rd32(0x40_9100)) };
+        }
     }
 
     fn note_va_map(&mut self, space: u32, va: u64, length: u64) {
@@ -6434,7 +6446,7 @@ impl Engine for LiveEngine {
         }
     }
 
-    fn service_mc_interrupts(&mut self) {
+    fn service_mc_interrupts(&mut self, _gpu: u32) {
         // Samples only when NV_PFIFO_INTR_0 changes: `0x524c2500` PMC_INTR_0,
         // `+1` PFIFO INTR_0, `+2` FECS CPUCTL (0x409100), `+3` ENG_RUNLIST(0).
         static LAST_INTR: core::sync::atomic::AtomicU32 =
@@ -6442,9 +6454,6 @@ impl Engine for LiveEngine {
         static SAMPLES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         let pmc = self.rd32(0x100);
         let intr = self.rd32(0x2100);
-        if intr == u32::MAX {
-            return;
-        }
         let sample = SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if intr != LAST_INTR.load(core::sync::atomic::Ordering::Relaxed)
             || sample < 8
@@ -6457,6 +6466,9 @@ impl Engine for LiveEngine {
                 nv_rs_bringup_note(self.pci, 0x524c_2502, self.rd32(0x40_9100));
                 nv_rs_bringup_note(self.pci, 0x524c_2503, self.rd32(0x2284));
             }
+        }
+        if intr == u32::MAX {
+            return;
         }
         // The runlist event is acknowledged through 0x2a00 (the original's order).
         if intr & 0x4000_0000 != 0 {
@@ -8671,9 +8683,31 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn service_mc_interrupts(&mut self, gpu: u32) {
+        if let Some(engine) = self.by_gpu_mut(gpu) {
+            engine.service_mc_interrupts(gpu);
+            return;
+        }
+        for id in 0..MAX_LIVE_GPUS as u32 {
+            if let Some(engine) = self.by_gpu_mut(id) {
+                engine.service_mc_interrupts(gpu);
+                return;
+            }
+        }
+    }
+
     fn note_schedule(&mut self, gpu: u32, group: u32, stage: u32) {
         if let Some(engine) = self.by_gpu_mut(gpu) {
             engine.note_schedule(gpu, group, stage);
+            return;
+        }
+        // The caller's GPU id may not be the one the engine was registered under:
+        // fall back to any active engine so diagnostics are never silently lost.
+        for id in 0..MAX_LIVE_GPUS as u32 {
+            if let Some(engine) = self.by_gpu_mut(id) {
+                engine.note_schedule(gpu, group, stage);
+                return;
+            }
         }
     }
 
