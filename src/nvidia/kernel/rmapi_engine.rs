@@ -6530,6 +6530,26 @@ impl Engine for LiveEngine {
         let intr = self.rd32(0x2100);
         let sample = SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if sample == 2 {
+            // Is FECS alive during the hang? Run its documented image-size query and
+            // record the mailbox answer: `0x524c7600` (0 = no answer).
+            let _ = self.wr32(0x40_9800, 0);
+            let _ = self.wr32(0x40_9500, 0);
+            let _ = self.wr32(0x40_9504, 0x10);
+            let mut answer = 0u32;
+            for _ in 0..20_000 {
+                let mb0 = self.rd32(0x40_9800);
+                if mb0 == u32::MAX || (mb0 & 0xfff0_0000) == 0xbad0_0000 {
+                    break;
+                }
+                if mb0 != 0 {
+                    answer = mb0;
+                    break;
+                }
+                unsafe { nv_rs_os_busy_us(5) };
+            }
+            unsafe { nv_rs_bringup_note(self.pci, 0x524c_7600, answer) };
+        }
+        if sample == 2 {
             // Live RAMFC context words: `0x524c7300 + ch` (0x210), `0x524c7380 + ch` (0x214).
             for idx in 0..self.tracked_channels.len() {
                 let ch = self.tracked_channels.as_slice()[idx].ch;
