@@ -537,6 +537,16 @@ PBDMA has consumed the work (`GP_GET == GP_PUT`) and the pushbuffer is fetched
 (`PB_GET == PB_PUT`), while libcuda polls `MC_SERVICE_INTERRUPTS` once a second waiting
 for an event that is never posted.
 
+## Completion delivery on the legacy path
+
+During the hang the GR context is VALID, GR is idle (`0x40060c = 0`, current context set),
+PGRAPH and FIFO interrupt registers are clean, the pushbuffer is fetched, the GPFIFO entry
+consumed and the acquire word clean (`0x7ffff902`). The OS-event posting machinery
+(`nv_rs_rmapi_engine_events` -> `ga10x_events`) belongs to the GSP/Turing+ path; the
+legacy IRQ servicer is created PGRAPH-scoped (`PMC_BIT_PGRAPH`). So on Maxwell there is
+no FIFO non-stall event delivery to wake the waiting userspace, which is the remaining
+gap after the dispatch and context-load fixes.
+
 ## Tooling
 
 - Ghidra 12.1.2 through `tools/ghidra/flake.nix` (`ghidra-bin`):
