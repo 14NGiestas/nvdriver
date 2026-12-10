@@ -1290,6 +1290,62 @@ impl LiveEngine {
         }
     }
 
+    /// Maps the channel context image at `va` in the channel's MMU v1 page
+    /// directory, as the original does for CUDA channels (RAMFC 0x210/0x214 hold a
+    /// VA). Returns `false` when the mapping cannot be established.
+    fn map_ctx_va_v1(&mut self, pdb: u64, va: u64, ctx_phys: u64) -> bool {
+        let Some(big) = self.maxwell_v1_big_page_shift() else {
+            return false;
+        };
+        let Ok(walk) = mmu_v1::walk_va(va, big) else {
+            return false;
+        };
+        let pde_addr = pdb + u64::from(walk.pde_index) * 8;
+        let (pde_lo, pde_hi) = (self.pramin_read32(pde_addr), self.pramin_read32(pde_addr + 4));
+        if pde_lo == u32::MAX || pde_hi == u32::MAX {
+            return false;
+        }
+        let dec = mmu_v1::decode_pde_multi(u64::from(pde_lo) | (u64::from(pde_hi) << 32));
+        let pt = if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory && dec.addr_small != 0 {
+            dec.addr_small
+        } else {
+            let Some(pt) = self.alloc_vram(0x1000, 0x1000) else {
+                return false;
+            };
+            self.pramin_zero(pt, 0x1000);
+            let pde = mmu_v1::encode_pde_multi(mmu_v1::PdeMultiParams {
+                aperture_big: mmu_v1::PdeAperture::Invalid,
+                size: mmu_v1::PdeSize::Full,
+                addr_big: 0,
+                vol_big: false,
+                aperture_small: mmu_v1::PdeAperture::VideoMemory,
+                vol_small: true,
+                addr_small: pt,
+            });
+            self.pramin_write32(pde_addr, pde as u32);
+            self.pramin_write32(pde_addr + 4, (pde >> 32) as u32);
+            pt
+        };
+        let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+            valid: true,
+            privilege: false,
+            read_only: false,
+            encrypted: false,
+            phys_addr: ctx_phys,
+            peer_id: 0,
+            volatile: false,
+            aperture: mmu_v1::PteAperture::VideoMemory,
+            lock: false,
+            kind: 0,
+            comptagline: 0,
+            read_disable: false,
+            write_disable: false,
+        });
+        self.pramin_write64(pt + u64::from(walk.small_pte_index) * 8, pte);
+        self.flush_bus();
+        self.flush_tlb(pdb)
+    }
+
     pub(crate) fn maxwell_v1_big_page_shift(&self) -> Option<u8> {
         if !self.arch_mode.is_maxwell() {
             return None;
@@ -6942,8 +6998,19 @@ impl Engine for LiveEngine {
         let pdb_lo = self.pramin_read32(instance.address + 0x200);
         let pdb_hi = self.pramin_read32(instance.address + 0x204);
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
-        let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 {
-            let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
+        let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
+        let phys = ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff);
+        let (wfi_lo, wfi_hi) = if pde3 != 0 && self.arch_mode.is_maxwell() {
+            // Maxwell MMU v1: the original maps the context image at `va` and puts
+            // the VA in RAMFC 0x210/0x214. The old `(pdb_lo & 3) == 0` guard never
+            // held for a system-memory page directory and silently fell back to a
+            // physical address, which the engine reads as a VA.
+            if self.map_ctx_va_v1(pde3, va, ctx_phys) {
+                (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
+            } else {
+                phys
+            }
+        } else if pde3 != 0 && (pdb_lo & 0x3) == 0 {
             if let Some(pte4k) = self.walk_or_alloc_v2_pte4k(pde3, va) {
                 let pte_idx = (va >> 12) & 0x1ff;
                 self.pramin_write64(pte4k + pte_idx * 8, ((ctx_phys >> 12) << 8) | 0x01);
@@ -6960,6 +7027,10 @@ impl Engine for LiveEngine {
         } else {
             ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
         };
+        unsafe {
+            nv_rs_bringup_note(self.pci, 0x524c_7200 + (channel & 0x3f), wfi_lo);
+            nv_rs_bringup_note(self.pci, 0x524c_7280 + (channel & 0x3f), wfi_hi);
+        }
         self.pramin_write32(instance.address + 0x210, wfi_lo);
         self.pramin_write32(instance.address + 0x214, wfi_hi);
         let ramfc_ac = self.pramin_read32(instance.address + 0xac);
