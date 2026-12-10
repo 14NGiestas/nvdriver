@@ -7208,7 +7208,23 @@ impl Engine for LiveEngine {
                 // Commit NV_RAMIN_ENGINE_WFI_PTR_LO/HI (0x210/0x214): `_nv027693rm`
                 // writes `(va & !0xfff) | 4` (VIRTUAL=4, VID_MEM=0) and `(va >> 32) & 0xff`,
                 // and `_nv028292rm` sets RAMFC +0xac bit 16 (matching `_nv019334rm`).
-                let va = entry.gpu_virt_addr;
+                // EXPERIMENT: the channel context must derive from the golden image
+                // FECS saved (stock shares one golden-initialized image across all
+                // channels), not from UVM's blank buffer. Map the golden image at a
+                // fresh VA in the channel's page directory and promote that; fall
+                // back to UVM's VA if the mapping cannot be established.
+                let mut va = entry.gpu_virt_addr;
+                let pdb = u64::from(self.pramin_read32(instance.address + 0x200) & !0xfff)
+                    | (u64::from(self.pramin_read32(instance.address + 0x204) & 0xff) << 32);
+                if self.gr_ctx_vram != 0 && pdb != 0 {
+                    let golden_va = 0x7f_fff0_0000u64 + u64::from(_channel & 0xfff) * 0x1000;
+                    let stage = self.map_ctx_va_v1(pdb, golden_va, self.gr_ctx_vram);
+                    MAP_STAGE[(_channel & 0x3f) as usize]
+                        .store(stage, core::sync::atomic::Ordering::Relaxed);
+                    if stage == 0 {
+                        va = golden_va;
+                    }
+                }
                 let lo = ((va as u32) & !0xfff) | 0x4;
                 let hi = ((va >> 32) as u32) & 0xff;
                 self.pramin_write32(instance.address + 0x210, lo);
