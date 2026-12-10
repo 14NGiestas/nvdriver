@@ -284,6 +284,9 @@ const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 const NOTE_RUNLIST_WAIT: u32 = 0x524c_0001;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
+/// Promote calls seen (`0` = none, else entries + 1).
+static PROMOTE_SEEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// Mailbox answer to the FECS image-size query issued during the hang (`0` = none).
 static FECS_ANSWER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
@@ -6452,6 +6455,13 @@ impl Engine for LiveEngine {
                     FECS_ANSWER.load(core::sync::atomic::Ordering::Relaxed),
                 )
             };
+            unsafe {
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x524c_7800,
+                    PROMOTE_SEEN.load(core::sync::atomic::Ordering::Relaxed),
+                )
+            };
             // MMU v1 context-image mapping stages: `0x524c7500 + ch`.
             for ch in 0..64u32 {
                 let stage = MAP_STAGE[ch as usize].load(core::sync::atomic::Ordering::Relaxed);
@@ -7052,15 +7062,23 @@ impl Engine for LiveEngine {
         }
         // 2. Allocate 4 KiB zeroed Falcon engine context buffer in VRAM and map into the
         //    channel's VA space (`PDE3` at instance + 0x200).
-        let Some(ctx_phys) = self.alloc_vram(0x1000, 0x1000) else {
-            let cur_sched = self.rd32(SCHED_DISABLE_REG);
-            if cur_sched != u32::MAX {
-                self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
-                self.flush_bus();
-            }
-            return status::NO_MEMORY;
+        // The original points every channel at the shared golden context image
+        // (h4rm0n1c's stock VFIO trace: all channels use one context VA). A fresh
+        // zeroed page can never be a valid GR context.
+        let ctx_phys = if self.gr_ctx_vram != 0 {
+            self.gr_ctx_vram
+        } else {
+            let Some(page) = self.alloc_vram(0x1000, 0x1000) else {
+                let cur_sched = self.rd32(SCHED_DISABLE_REG);
+                if cur_sched != u32::MAX {
+                    self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
+                    self.flush_bus();
+                }
+                return status::NO_MEMORY;
+            };
+            self.pramin_zero(page, 0x1000);
+            page
         };
-        self.pramin_zero(ctx_phys, 0x1000);
         let pdb_lo = self.pramin_read32(instance.address + 0x200);
         let pdb_hi = self.pramin_read32(instance.address + 0x204);
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
@@ -7136,6 +7154,7 @@ impl Engine for LiveEngine {
         instance: Instance,
         entries: &[PromoteEntry],
     ) -> NvStatus {
+        PROMOTE_SEEN.store(entries.len() as u32 + 1, core::sync::atomic::Ordering::Relaxed);
         for entry in entries {
             if entry.buffer_id == 0 && entry.gpu_virt_addr != 0 {
                 // Commit NV_RAMIN_ENGINE_WFI_PTR_LO/HI (0x210/0x214): `_nv027693rm`
