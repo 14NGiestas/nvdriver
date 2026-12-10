@@ -284,6 +284,13 @@ const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 const NOTE_RUNLIST_WAIT: u32 = 0x524c_0001;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
+/// Stage result of the last MMU v1 context-image mapping per channel
+/// (`0` = mapped, `1..=5` = failure stage, `u32::MAX` = not attempted).
+static MAP_STAGE: [core::sync::atomic::AtomicU32; 64] = {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const INIT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+    [INIT; 64]
+};
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
 /// and PCE 1 + PCE 8 in NVLink mode (`GV100_NVLINK_PCE2LCE`). Reserved top TSG/ChID `0xffe`.
 const SCRUB_RUNLIST: u32 = 7;
@@ -1293,24 +1300,24 @@ impl LiveEngine {
     /// Maps the channel context image at `va` in the channel's MMU v1 page
     /// directory, as the original does for CUDA channels (RAMFC 0x210/0x214 hold a
     /// VA). Returns `false` when the mapping cannot be established.
-    fn map_ctx_va_v1(&mut self, pdb: u64, va: u64, ctx_phys: u64) -> bool {
+    fn map_ctx_va_v1(&mut self, pdb: u64, va: u64, ctx_phys: u64) -> u32 {
         let Some(big) = self.maxwell_v1_big_page_shift() else {
-            return false;
+            return 1;
         };
         let Ok(walk) = mmu_v1::walk_va(va, big) else {
-            return false;
+            return 2;
         };
         let pde_addr = pdb + u64::from(walk.pde_index) * 8;
         let (pde_lo, pde_hi) = (self.pramin_read32(pde_addr), self.pramin_read32(pde_addr + 4));
         if pde_lo == u32::MAX || pde_hi == u32::MAX {
-            return false;
+            return 3;
         }
         let dec = mmu_v1::decode_pde_multi(u64::from(pde_lo) | (u64::from(pde_hi) << 32));
         let pt = if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory && dec.addr_small != 0 {
             dec.addr_small
         } else {
             let Some(pt) = self.alloc_vram(0x1000, 0x1000) else {
-                return false;
+                return 4;
             };
             self.pramin_zero(pt, 0x1000);
             let pde = mmu_v1::encode_pde_multi(mmu_v1::PdeMultiParams {
@@ -1343,7 +1350,7 @@ impl LiveEngine {
         });
         self.pramin_write64(pt + u64::from(walk.small_pte_index) * 8, pte);
         self.flush_bus();
-        self.flush_tlb(pdb)
+        if self.flush_tlb(pdb) { 0 } else { 5 }
     }
 
     pub(crate) fn maxwell_v1_big_page_shift(&self) -> Option<u8> {
@@ -6313,6 +6320,13 @@ impl Engine for LiveEngine {
                 nv_rs_bringup_note(self.pci, 0x524c_2800, self.rd32(0x2390));
                 nv_rs_bringup_note(self.pci, 0x524c_2801, self.rd32(0x2394));
             }
+            // MMU v1 context-image mapping stages: `0x524c7500 + ch`.
+            for ch in 0..64u32 {
+                let stage = MAP_STAGE[ch as usize].load(core::sync::atomic::Ordering::Relaxed);
+                if stage != u32::MAX {
+                    unsafe { nv_rs_bringup_note(self.pci, 0x524c_7500 + ch, stage) };
+                }
+            }
             // USERD BAR1 base and the FIFO bind error: `0x524c7000` (0x2254),
             // `0x524c7001` (0x252c).
             unsafe {
@@ -6511,6 +6525,22 @@ impl Engine for LiveEngine {
         let pmc = self.rd32(0x100);
         let intr = self.rd32(0x2100);
         let sample = SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if sample == 2 {
+            // Live RAMFC context words: `0x524c7300 + ch` (0x210), `0x524c7380 + ch` (0x214).
+            for idx in 0..self.tracked_channels.len() {
+                let ch = self.tracked_channels.as_slice()[idx].ch;
+                if let Some((_, _, _, instance, _, _, _)) =
+                    unsafe { crate::rmapi_node::channel_userd_by_id(self.gpu_id, ch) }
+                {
+                    let lo = self.pramin_read32(instance + 0x210);
+                    let hi = self.pramin_read32(instance + 0x214);
+                    unsafe {
+                        nv_rs_bringup_note(self.pci, 0x524c_7300 + (ch & 0x3f), lo);
+                        nv_rs_bringup_note(self.pci, 0x524c_7380 + (ch & 0x3f), hi);
+                    }
+                }
+            }
+        }
         if intr != LAST_INTR.load(core::sync::atomic::Ordering::Relaxed)
             || sample < 8
             || sample % 16 == 0
@@ -7007,7 +7037,9 @@ impl Engine for LiveEngine {
             // the VA in RAMFC 0x210/0x214. The old `(pdb_lo & 3) == 0` guard never
             // held for a system-memory page directory and silently fell back to a
             // physical address, which the engine reads as a VA.
-            if self.map_ctx_va_v1(pde3, va, ctx_phys) {
+            let stage = self.map_ctx_va_v1(pde3, va, ctx_phys);
+            MAP_STAGE[(channel & 0x3f) as usize].store(stage, core::sync::atomic::Ordering::Relaxed);
+            if stage == 0 {
                 (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
             } else {
                 phys
