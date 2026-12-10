@@ -672,3 +672,18 @@ the channel-context GR writes are interleaved with the ucode load and cannot be
 separated by timestamp alone. A capture with a trace marker written immediately
 before `cuCtxCreate` (by rebuilding `cuda_ctx_test` with `trace_marker` writes) is
 the next step for the GR context sequence.
+
+### Incident 2026-12-10: oops in vmap_range_noflush during stock insmod
+
+Sequence: capture run 4 succeeded and left the stock driver loaded by design; after a
+health check (taint 4673, no oops bit, no D-state tasks) `nvidia_uvm`/`nvidia` were
+unloaded cleanly (rc=0), then the capture script was rerun with a marked CUDA binary.
+The `sudo insmod nvidia.ko` process segfaulted (exit 139) and dmesg shows an oops in
+`vmap_range_noflush+0x41c/0x710`, taint now 4801 (oops bit set). The `nvidia` module
+shows loaded (1 use) but is treated as wedged: no /dev/nvidia* access, no rmmod until
+the machine is rebooted (unloading an oopsed module froze this machine before).
+Difference from run 4: this was a reload within the same boot after a traced session,
+with the mmiotrace ioremap hooks still armed (tracing_on=0) - the vmap oops is in the
+ioremap-remap path, so stale mmiotrace/vmap state on reload is the leading suspect.
+Rule for next time: reload the stock driver only after a reboot, or reboot instead of
+rmmod+insmod when retracing in the same boot.
