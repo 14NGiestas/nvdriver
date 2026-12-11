@@ -700,3 +700,22 @@ BAR1 offset 0; the PBDMA validates this (SNOOP_WITHOUT_BAR1, 0x252c code 2). Sin
 remaining hang is exactly "completion never delivered" (PBDMA writes completion into
 USERD), aligning the USERD placement with the original's is the next hardware test
 once the machine is rebooted.
+
+### Next hardware reads for the GR context stall (from SAFry76, PR #856 comment 7614261974)
+
+SAFry76's M10 stalled in the same place after its copy channel ran: PBDMA
+fetched the pushbuffer but held CUDA's first `SET_OBJECT` (0xb0c0), FECS showed the
+channel instance current, and teardown found GR busy in CTXSW_LOAD. Their cause was
+a zero context image - no golden context to copy from. Two reads during our hang
+would test the same diagnosis on GM108:
+
+- `0x400100` bit 19 (FECS interrupt pending).
+- `0x409c18` (bit 0 is a firmware error in nouveau's reading; they saw 0x00080001).
+
+Checked offline: our FECS mailbox methods already match the reference exactly -
+bind writes `0x409840 = 0x30`, method 3, polls mailbox 0 for `0x10`
+(`gr_golden.rs:290` `fecs_bind_with_aperture`); golden save writes `0x409840 = 0x03`,
+method 9, polls for `0x01` (`gr_golden.rs:351` `fecs_golden_save`). GRFIFO enable
+`0x400500 = 0x10001` is also present (`adapter_start.rs:2173`). So the remaining
+difference is likely in what the golden image contains or how it is copied per TSG,
+not in the mailbox protocol.
