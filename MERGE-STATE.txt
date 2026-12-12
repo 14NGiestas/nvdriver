@@ -1,0 +1,105 @@
+Merge of origin/master (c1121e07) into gm108-merge-master
+Resolved and staged: HANDOFF.md, src/nvidia/Makefile, kernel-open/nvidia/pci_adapter.h
+Remaining conflicts:
+UU kernel-open/nvidia/gpu_owner.c
+UU kernel-open/nvidia/pci_driver.c
+UU kernel-open/nvidia/rmapi_node.c
+UU kernel-open/nvidia/uvm_iface_exports.c
+UU kernel-open/nvidia/uvm_node.c
+UU kernel-open/uvm_bridge/uvm_bridge.c
+UU src/nvidia/kernel/adapter_start.rs
+UU src/nvidia/kernel/kernel_vec.rs
+UU src/nvidia/kernel/rmapi_engine.rs
+UU src/nvidia/kernel/rmapi_node.rs
+UU src/nvidia/kernel/uvm_interface_ffi.rs
+UU src/nvidia/kernel/uvm_node.rs
+UU src/nvidia/src/gpu/gr_golden.rs
+UU src/nvidia/src/gpu/legacy_hal.rs
+UU src/nvidia/src/rmapi/channel.rs
+UU src/nvidia/src/uvm/interface_dispatch.rs
+
+Coupling note (2026-12-12):
+- gpu_owner.c/pci_driver.c/uvm_node.c/uvm_iface_exports.c must be decided together:
+  HEAD adds remove_quiesce + uvm notify/retained-backing; master reorganized remove()
+  (registry retire, HBM/P0 restore, dma-lease retry) and renamed symbols.
+- uvm_iface_exports.c was resolved keeping alloc_sys 7-arg and memory_free -> u32
+  (merged callers assign its result); revisit if the Rust side decides otherwise.
+- uvm_interface_ffi.rs, uvm_node.rs, uvm_bridge.c and rmapi_node.rs are the same web.
+- Resolved so far: HANDOFF.md, Makefile, pci_adapter.h, rmapi_node.c, uvm_iface_exports.c,
+  gr_golden.rs, legacy_hal.rs (took master's PRI_FIFO_EMPTY wait), kernel_vec.rs (union),
+  adapter_start.rs (took master's runtime-recovery guard).
+- pci_driver.c: took master's teardown (PM barrier, runtime stop, suspend cleanup, deferred dma unmap). Our remove_quiesce/UVM retained-backing block was dropped: master calls nv_rs_gpu_owner_remove() once and redesigned UVM backing cleanup (uvm_reclaim_backings). Re-evaluate on hardware if retained backings leak.
+- rmapi_node.rs: partial - activation hunk took master's (bar1_dynamic_ready). Remaining hunks unresolved: teardown deactivation (ours: gsp teardown + deactivate_gpu_with_pci -> quiesced; master: is_gpu_confirmed_quiesced + deactivate_runtime_gpu) needs a real design read to avoid double teardown. Keep both sides' independent facts updates (uuid capture + gv100 flag reset) when resolving.
+
+Compile wall (2026-12-12): after all conflicts resolved, the build fails because master's UVM/core callers need Engine/Pool methods our kept rmapi_engine.rs lacks:
+  LiveEnginePool: uvm_engine_with_lifetime, uvm_lifetime_retired, uvm_fb_backing_in_use, flush_gpu_tlb_completed, any_ce_topology_pending
+  LiveEngine: has_dynamic_bar1, field bar1_identity_bytes
+These need real semantics from master's engine design - do NOT shim them blindly (UVM memory-safety). Proper session: reconcile our engine with master's, or port our Maxwell bring-up onto master's engine.
+Fixed since: kernel_vec.rs (master's generics + our truncate), is_pri_error visibility, LegacyGrTopology re-added to interface_dispatch.rs with its LegacyChipId import.
+- Sizing (2026-12-12): distinct fn names - ours 266, master 563; ours-only 61, master-only 358. Data favors porting our 61 Maxwell/GM108 functions onto master's engine over extending ours to master's 358-function surface.
+      3 no method named `is_gpu_confirmed_quiesced`
+      2 no method named `retry_incomplete_teardown`
+      2 no method named `clear_gm107_quarantine`
+      2 missing field `maxwell_ramfc`
+      2 cannot find function `gpu_uuid_for_id`
+      1 no method named `uvm_unmap_global_ctx_in_pde3`
+      1 no method named `uvm_destroy_vas`
+      1 no method named `remove_uvm_runlist_channel`
+      1 no method named `record_gm107_quarantine`
+      1 no method named `maxwell_v1_big_page_shift`
+      1 no method named `mark_pci_quiesced`
+      1 no method named `is_gm107_quarantined`
+      1 no method named `has_mapped_global_root`
+      1 no method named `has_incomplete_teardown`
+      1 no method named `forget_mapped_global_root`
+      1 no method named `flush_gpu_tlb_exact`
+      1 cannot find function `register_live_legacy`
+- v1 group port inventory (2026-12-12): methods maxwell_v1_big_page_shift, uvm_destroy_vas, has/forget_mapped_global_root, uvm_unmap_global_ctx_in_pde3, flush_gpu_tlb_exact extracted from e72e1c57 into /tmp/v1_methods.rs. Missing deps in master engine: maxwell_uvm_roots, mapped_global_roots, retry_pending_uvm_roots, uvm_unmap_v1_range, uvm_clear_v2_ptes, MaxwellUvmRootState (plus their fields/types). Present: flush_tlb, global_ctx_buffers_phys, flush_bus, is_maxwell, read_pascal_register. Next: port the v1 subsystem as one unit (methods + fields + types), then rebuild.
+- Port progress (2026-12-12 late): ported is_gm107_quarantined, the quiesce group (clear/record_quiesced, has_pending/incomplete_teardown, is_gpu_confirmed_quiesced, mark_pci_quiesced), record/retry/clear GM107 quarantine trio, confirm_pgraph_in_reset_pci, and the v1 unit (maxwell_v1_big_page_shift, map_ctx_va_v1, rollback_v1_range, uvm_map_v1_range_no_flush, uvm_unmap_v1_range, uvm_clear_v1/v2_ptes, uvm_destroy_vas, has/forget_mapped_global_root, uvm_unmap_global_ctx_in_pde3, flush_gpu_tlb_exact moved to pool, remove_uvm_runlist_channel both levels) + UvmMapOutcome/SetPageDirOutcome enums + pramin_*_ok adapters. Remaining: duplicate uvm_hw_set_page_directory/uvm_hw_retire_abandoned_pd_migrations (ours vs master's signature bridge needed), gpu_uuid_for_id/register_live_legacy helpers in uvm_interface_ffi, RamfcPolicy.maxwell_ramfc initializers, main_ctx_size variable, 6-vs-7 arg call, mismatched types. Latest build log: /tmp/build_port12.log
+- register_live_legacy: needs a rewrite onto master's new UVM registration API (register_gpu(uuid) -> UvmGpuPlatformInfo + RegisteredGpu fields), not a copy: our version calls register_live_legacy_gpu which no longer exists. gpu_uuid_for_id was added (iface_mut().gpu_uuid_by_id).
+- activate_legacy signature: master takes (gpu_id, pci, profile, main_ctx_size u64, vram_bytes, vram_probed); ours took ctx_sizes[3] + golden regions and created the golden context there. The merged caller (ours) passes 7 args and references main_ctx_size. Port delta: extend master's activate_legacy with the golden block from our engine (5317-5530 region) or route golden creation separately.
+- activate_legacy port plan (final item): change signature to (gpu_id, pci, profile, ctx_sizes [u32;3], vram_bytes, vram_probed, golden &GoldenRegions), derive main_ctx_size, insert our is_maxwell_gen1 golden block before the tail self.active=true, and first port setup_golden_instance_block_v1 + the LatchingGrIo struct/impl from our engine. After that: uvm_hw_set_page_directory bridge. Both need a full porting pass.
+- Bridge chain (final): 7 exported-without-definition nv_rs_uvm_bridge_* symbols -> defined in our dropped uvm_interface_ffi.rs -> call 8 interface methods (mark_gpu_removing, gpu_bar0_epoch, gpu_is_quiesced, purge_quiesced_channels, channel_is_retained, channel_is_live, vas_gpu_uuid, tsg_gpu_uuid) that master's interface_dispatch lacks. This is our UVM lifecycle layer vs master's redesign: reintegrate deliberately or drop the bridge calls in uvm_iface_exports.c.
+
+FINAL (2026-12-12, merge concluded):
+- Build: `make modules` (KERNEL_SOURCES=6.18.42) green; kernel-open/nvidia_rs.ko produced;
+  tools/check_kernel_module.py passes (no memcpy/memset/memmove, no GOT relocs, stack 1016).
+- Tests: `cargo test --workspace` green (nv-rs-core 2625 passed, 158 ignored; all workspace crates ok).
+
+Decisions made in this session (appended, all in the merge commit):
+- gpu_owner.c: restored nv_rs_gpu_owner_unregister_open() body (smp_store_release
+  open_removing + misc_deregister) from master's side. The merged tree kept calls from
+  pci_driver.c and nv_rs_gpu_owner_remove() but lost the definition. nv_rs_gpu_owner_remove_quiesce()
+  stays defined (with our UUID notify path) but is currently called by nobody: pci_driver.c uses
+  nv_rs_gpu_owner_remove(). Re-evaluate on hardware if retained backings leak.
+- UVM bridge chain (the 7 C-exported nv_rs_uvm_bridge_* plus gpu_uuid_by_id/vas/tsg resolvers):
+  implemented in uvm_interface_ffi.rs on top of master's registry instead of re-porting our
+  dropped lifecycle layer:
+  * gpu_uuid_by_id: registry gpu_uuid_by_id, else RM node facts uuid.
+  * channel_is_retained: channel_slot_index(channel).is_some().
+  * channel_is_live: new registry channel_is_live(channel, tsg) (tracked, same TSG, !hw_retiring).
+  * vas_gpu_uuid / tsg_gpu_uuid: new registry lookups through device_uuid.
+  * gpu_is_quiesced: registry gpu_id_by_uuid -> rmapi_node::is_gpu_confirmed_quiesced.
+  * purge_quiesced_channels: only after confirmed quiescence; reclaim_pending_fb_frees(|_,_| false)
+    and purge_quiesced_retired_rm_channels; sysmem/page-directory backings stay with master's
+    reclaim worker (which owns their unmap).
+  * mark_gpu_removing: no-op. Master's registry has no "removing" flag; removal is serialized by
+    the GPU-owner teardown (unregister under the RM API lock). Documented at the definition.
+  * gpu_bar0_epoch: returns 0 = NOT_SUPPORTED / fail-closed. Master's registry has no bind
+    epochs, so no live BAR0 binding can be certified. Documented at the definition.
+- interface_dispatch.rs keeps OUR gpus storage model ([RegisteredGpu; MAX] with a `present`
+  flag) instead of master's [Option<RegisteredGpu>; MAX]: nv_rs_core forbids unsafe, and the
+  Option store of the 200-byte RegisteredGpu lowered to a memcpy call (kernel gate). Helpers
+  gpu_slot/gpu_slot_mut replace the .as_ref()/.as_mut()/.flatten() sites; copy_uvm_desc_no_libc
+  was restored for the descriptor copy so add_probed_gpu has no aggregate move.
+- gpu_tests.rs: removed leftover duplicated `maxwell_ramfc: false,` lines (one stray before the
+  RamfcPolicy literal) from three mock impls.
+- channel.rs: finalize_retired_on_runlist_with mixed master's inline finalize (free_channel_instance
+  clears the slot) with our trailing finalize_retired_slot (then a no-op), so displaced-root pins
+  were never released. Now it captures installed_directory/instance before the clear and runs
+  release_displaced_root_slot + remove_secondary_roots_for_instance + evict_retired_displaced_roots.
+- channel.rs tests: OomVec mock gained VecStorage::pop/reserve_total; Channel literals gained
+  group_id/pending_xid/system_roots/installed_directory from master's struct.
+- Known leftovers: gpu_bar0_epoch and mark_gpu_removing are deliberately reduced (above);
+  nv_rs_uvm_free_pt_bytes_for_dev frees page-sized allocations with coherent=false (no Rust caller
+  remains, documented in uvm_node.c); nvidia_rs.ko not run on hardware in this session.

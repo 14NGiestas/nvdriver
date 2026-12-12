@@ -6,6 +6,7 @@
  * standalone nvidia_rs_uvm_bridge.ko module to expose all 76 nvUvmInterface*
  * symbols with exact 580.178.04 C prototypes and modversions CRCs to stock
  * nvidia-uvm.ko. */
+#include <linux/gfp.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -29,6 +30,7 @@ extern bool nv_rs_uvm_bridge_vas_gpu_uuid(u64 va_space, u8 *uuid_out);
 extern bool nv_rs_uvm_bridge_tsg_gpu_uuid(u64 tsg, u8 *uuid_out);
 extern u32 nv_rs_uvm_iface_session_create(u64 *session_out, void *platform_out);
 extern u32 nv_rs_uvm_iface_session_destroy(u64 session);
+extern void nv_rs_uvm_iface_release_session_completions(void);
 extern u32 nv_rs_uvm_iface_device_create(u64 session, const u8 *uuid, u64 *device_out);
 extern u32 nv_rs_uvm_iface_device_destroy(u64 device);
 extern u32 nv_rs_uvm_iface_get_gpu_info(const u8 *uuid, const void *client_info, void *out_info);
@@ -38,8 +40,8 @@ extern u32 nv_rs_uvm_iface_get_nvlink_info(u64 device, void *out_info);
 extern u32 nv_rs_uvm_iface_query_caps(u64 device, void *out_caps);
 extern u32 nv_rs_uvm_iface_query_copy_engines_caps(u64 device, void *out_caps);
 extern u32 nv_rs_uvm_iface_memory_alloc_fb(u64 va_space, u64 length, u64 *gpu_va_out, void *alloc_info);
-extern u32 nv_rs_uvm_iface_memory_alloc_sys(u64 va_space, u64 length, const u64 *page_phys_list, u64 page_count, u64 *gpu_va_out, void *alloc_info);
-extern u32 nv_rs_uvm_iface_memory_free(u64 va_space, u64 gpu_va);
+extern u32 nv_rs_uvm_iface_memory_alloc_sys(u64 va_space, u64 length, const u64 *page_phys_list, u64 page_count, u64 *gpu_va_out, void *alloc_info, size_t cpu_ptr);
+extern void nv_rs_uvm_iface_memory_free(u64 va_space, u64 gpu_va);
 extern u32 nv_rs_uvm_iface_service_device_interrupts_rm(u64 device);
 extern u32 nv_rs_uvm_iface_own_page_fault_intr(u64 device, bool own);
 extern u32 nv_rs_uvm_iface_address_space_create(u64 device, u64 va_base, u64 va_size, bool enable_ats, u64 *va_space_out, void *info_out);
@@ -52,6 +54,9 @@ extern u32 nv_rs_uvm_iface_tsg_allocate(u64 va_space, const void *params, u64 *t
 extern u32 nv_rs_uvm_iface_tsg_destroy(u64 tsg);
 extern u32 nv_rs_uvm_iface_channel_allocate(u64 tsg, const void *params, u64 userd_phys, u64 gpfifo_phys, u64 gpfifo_bytes, u64 *channel_out, u32 *hw_runlist_out, u32 *hw_chid_out, u64 *bar0_vaddr_out, u32 *host_class_out);
 extern u32 nv_rs_uvm_iface_channel_destroy(u64 channel);
+extern u32 nv_rs_uvm_iface_filter_live_channels(const u64 *handles, size_t count, u8 *live_out);
+extern u32 nv_rs_uvm_iface_retain_channel_pages(u64 channel, size_t userd_cpu, size_t userd_size,
+                                               size_t gpfifo_cpu, size_t gpfifo_size);
 extern u32 nv_rs_uvm_iface_paging_channel_allocate(u64 device, const void *params, u64 *channel_out);
 extern u32 nv_rs_uvm_iface_paging_channel_destroy(u64 channel);
 extern u32 nv_rs_uvm_iface_toggle_prefetch_faults(u64 device, bool enable);
@@ -110,6 +115,13 @@ extern u32 nv_rs_uvm_iface_access_bits_buf_push_hw_word(u64 device, u64 handle,
 extern u32 nv_rs_uvm_iface_register_uvm_events(size_t cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_events(void);
 
+void nv_rs_uvm_free_pages_exact(size_t ptr, size_t size);
+void nv_rs_uvm_free_pages_exact(size_t ptr, size_t size)
+{
+	if (ptr && size)
+		free_pages_exact((void *)ptr, size);
+}
+
 EXPORT_SYMBOL(nv_rs_uvm_iface_register_uvm_callbacks);
 EXPORT_SYMBOL(nv_rs_uvm_iface_deregister_uvm_ops);
 EXPORT_SYMBOL(nv_rs_uvm_iface_register_gpu);
@@ -123,6 +135,7 @@ EXPORT_SYMBOL(nv_rs_uvm_bridge_vas_gpu_uuid);
 EXPORT_SYMBOL(nv_rs_uvm_bridge_tsg_gpu_uuid);
 EXPORT_SYMBOL(nv_rs_uvm_iface_session_create);
 EXPORT_SYMBOL(nv_rs_uvm_iface_session_destroy);
+EXPORT_SYMBOL(nv_rs_uvm_iface_release_session_completions);
 EXPORT_SYMBOL(nv_rs_uvm_iface_device_create);
 EXPORT_SYMBOL(nv_rs_uvm_iface_device_destroy);
 EXPORT_SYMBOL(nv_rs_uvm_iface_get_gpu_info);
@@ -146,6 +159,8 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_tsg_allocate);
 EXPORT_SYMBOL(nv_rs_uvm_iface_tsg_destroy);
 EXPORT_SYMBOL(nv_rs_uvm_iface_channel_allocate);
 EXPORT_SYMBOL(nv_rs_uvm_iface_channel_destroy);
+EXPORT_SYMBOL(nv_rs_uvm_iface_filter_live_channels);
+EXPORT_SYMBOL(nv_rs_uvm_iface_retain_channel_pages);
 EXPORT_SYMBOL(nv_rs_uvm_iface_paging_channel_allocate);
 EXPORT_SYMBOL(nv_rs_uvm_iface_paging_channel_destroy);
 EXPORT_SYMBOL(nv_rs_uvm_iface_toggle_prefetch_faults);
