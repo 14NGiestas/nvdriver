@@ -969,3 +969,7 @@ gm108-merge-master). Resolved and staged there: HANDOFF.md, src/nvidia/Makefile
 kernel-open/nvidia/rmapi_node.c; one hunk of uvm_iface_exports.c. Fifteen
 conflicts remain, documented in /home/agent/merge-wt/MERGE-STATE.txt. The main
 tree is untouched and clean.
+
+### REA: original set-page-directory handler _nv022170rm (control 0x801813)
+
+Located via the NVOC export (.rodata+0x4daa5d0: 0x801813, size 0x20, validator _nv002907rm, handler _nv022170rm). The handler issues the 7-argument call as _nv054734rm(gpu, obj, *puVar2, puVar2[1], puVar2[2], *(u64*)(puVar2+4), puVar2[6]) where puVar2 = *(*(lVar9+0x48)+0x70) is a GPU-settings structure, not the ioctl params. This is the reference for mapping master (old,new,default,recovery_pde3) onto our uvm_set_page_directory arguments; the mapping is NOT yet established and must not be guessed.
