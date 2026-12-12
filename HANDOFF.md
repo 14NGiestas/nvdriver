@@ -6,6 +6,20 @@ file is the current entry point; go to the history file for detail on any item.
 
 ## 0. Latest status (2026-12-12)
 
+### 2026-12-12 late - where the GM108 CUDA line stands
+
+- Local build works: `KERNEL_SOURCES=/nix/store/45hkw9dwc3wckrpfxmys9ba7pidwml1f-linux-6.18.42-dev/lib/modules/6.18.42/build make modules` (the store `-dev` output is a real prepared tree; a hand-prepared tree produced a module the loader rejected). cargo comes from `$HOME/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu/bin`.
+- Preempt-wait fix (working tree, rmapi_engine.rs): services FIFO interrupts and uses the configured timeout like `_nv028338rm`; the `GPFIFO_SCHEDULE 0x65` failure is gone. Module loads, cuInit/cuDeviceGet pass, cuCtxCreate waits for a GR interrupt that never arrives (MC_SERVICE_INTERRUPTS retried 544x; stock never calls it).
+- Golden context is created and promoted on Maxwell (PROMOTE_SEEN=2), but the channel's context image is still not executed by GR.
+- The bringup-note flood causes kmsg overruns that drop the diagnostic notes we need; reducing the notes (or gating them on value change) is the prerequisite for the next hardware cycle.
+- The 0x65 REA is complete (see the brief). Next targets: why GR never executes the promoted context, and the RAMFC NEW-header/flush-page walls already carried in the tree.
+
+### 2026-12-12 - earlier in the day (mmiotrace, stock baseline)
+
+- Safe stock mmiotrace capture method committed (record only the CUDA window; never unload after tracing). Same-boot reload under armed hooks oopsed the kernel in vmap_range_noflush - the capture script now refuses it.
+- GM108 FIFO clock-gating tables differ from the GV100 ones in the repo (0x26a4 = 0xc242, 0x26ac = 0x100/0x1fffe).
+- Stock places USERD at BAR1 offset 0xfee0000; our Maxwell path uses offset 0.
+
 ### 2026-12-12 - TSG dispatch solved; stock FIFO trace captured; hardware now fails at CE preempt
 
 - **TSG dispatch fixed on GM108:** programming FIFO BAR1 USERD base `0x2254 = 0x10000000` at Maxwell activation cleared the dispatch stall (`0x252c` bind error clears, PBDMA consumes work, `GP_GET` reaches `GP_PUT`, TSG 0 loads). Stock places USERD at BAR1 `0xfee0000`; ours at offset 0 - self-consistent with our pool, recorded in the brief.
