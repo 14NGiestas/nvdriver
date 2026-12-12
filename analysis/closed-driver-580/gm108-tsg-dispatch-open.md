@@ -902,3 +902,20 @@ The engine object at `Graphics+0x1fd8+i*8` embeds callable pointers at +0xd20,
 +0xdc8, +0xdd0 and +0x1158. How that object relates to the `_nv021335rm` table copied
 by `_nv020150rm` is still open (the decompiler cannot render the 0xd3f0-byte
 constructor: response buffer exceeded).
+
+### REA: the original's TSG preempt wait services interrupts; ours does not
+
+From the full-analysis decompile (ghidra-full project):
+
+- `_nv040364rm` only triggers the preempt: it writes 0x2634 = `0x1000000 | (chid/tsgid)` through `_nv053912rm`, no wait.
+- `_nv028338rm` is the wait: it polls 0x2634 while bit 20 is set, and on every
+  iteration it calls the FIFO ISR `_nv037739rm`, yields (`_nv049819rm`), and checks
+  the timeout record `_nv059505rm`; it returns 0x65 when the timeout expires.
+- Our `preempt_wait_loop` (rmapi_engine.rs:6000) is a bare poll with a hardcoded
+  50 ms budget: it services no interrupts and never yields. On GM108 the pending bit
+  takes ~80-90 ms to clear even in stock teardown, and the ISR may be needed for the
+  context switch to finish at all. This is the leading root-cause candidate for the
+  observed 0x65 (both the budget and the missing service are wrong vs the original).
+- Faithful fix (needs a kernel build tree, unavailable here): service FIFO
+  interrupts and yield inside the wait, and take the budget from the GPU's
+  wait-timeout property (0x1e0c) as the original does.
