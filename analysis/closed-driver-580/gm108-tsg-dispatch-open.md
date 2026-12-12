@@ -919,3 +919,5 @@ From the full-analysis decompile (ghidra-full project):
 - Faithful fix (needs a kernel build tree, unavailable here): service FIFO
   interrupts and yield inside the wait, and take the budget from the GPU's
   wait-timeout property (0x1e0c) as the original does.
+
+- `_nv037739rm` (the ISR the preempt wait calls) drains and dispatches all pending vectors under the ISR lock (`_nv013843rm`/`_nv037630rm`/`_nv013844rm`) and then runs the bottom half (`_nv054075rm`), so the wait services FIFO interrupts completely on each iteration.
