@@ -835,3 +835,23 @@ the FIFO load as `wait_timeout_us`); the engine does not currently have that val
 Planned fix when a kernel build tree is available: read 0x1e0c in the engine at
 attach and use it as the default preempt budget instead of the hardcoded 50 ms.
 Cannot be built or tested in this environment (no kernel tree).
+
+### Decompile chain for the context-property sizing (fast Ghidra pass, -noanalysis)
+
+Using the on-demand project at /home/agent/ghidra-fast (full auto-analysis is not needed;
+note /tmp on this host fills the root filesystem - keep projects on /home):
+
+- `_nv057935rm` loops ids 0..0x19, calls `_nv032909rm` per id and copies {size, align};
+  statuses 0x56 and 0x1f are treated as "leave 0xffffffff defaults" and continue.
+  When `Graphics+0x1fc8` is set there is an alternative path that walks a
+  0x54-byte structure (`_nv017887rm`/`_nv017898rm`/`_nv017885rm`) and calls
+  `_nv034063rm` + `_nv033983rm` per entry (index < 8).
+- `_nv032931rm` zeroes the outputs, validates via `_nv041187rm(sub_id, *(u8)(obj+0x160c))`,
+  then tail-calls `*(obj+0xd20)` with the sub-id.
+- `_nv041187rm` accepts sub-id < 10 when (byte != 0 || sub-id in 6..9).
+- `_nv000333rm` returns `*(Graphics+0x1fd8 + i*8)` for `i = _nv034037rm(...)` (<= 7), i.e.
+  one of eight per-engine HAL objects; that object carries the +0xd20/+0xdd0 sizing vtables.
+
+Next hops: `_nv034037rm` (which index) and the constructor of the +0x1fd8 objects
+(fills the vtables) - or find the Maxwell implementation by decompiling the
++0xd20 slot of each object once the constructor is known.
