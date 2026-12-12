@@ -942,3 +942,12 @@ kernel-module gate; then hardware.
 ### The cuCtxCreate hang loop is on MC_SERVICE_INTERRUPTS (0x20801702)
 
 After the preempt-wait fix the module loads and `cuInit`/`cuDeviceGet` succeed; `cuCtxCreate` then loops. The driver's control table dumped at module exit shows `0x20801702` called 544 times (ring: repeated 20801702), i.e. libcuda retries MC_SERVICE_INTERRUPTS while some engine event it waits for never arrives. Our handler forwards to `engine.service_mc_interrupts` (gpu.rs:7680). The in-kernel sampler notes (0x524c25xx) did not appear in dmesg, so either the notes are rate-limited away or the service path returns before sampling - to check. Also seen: 0xd01 x162, 0x80170d x72, 0x906f0101 x120, 0xa06f0103 x24, 0x20801218 x48.
+
+### Stock never calls MC_SERVICE_INTERRUPTS in cuCtxCreate
+
+The golden baseline (`captures/golden/stock-580-gm108-cuCtxCreate-controls.txt`)
+contains zero `0x20801702` controls. The 544-call retry loop therefore only happens
+because libcuda is waiting for a GR interrupt/completion that our driver never
+delivers (PGRAPH INTR reads 0 during the hang; the GR context load never finishes).
+The loop is a symptom, not the cause: the root remains the GR context load (context
+image contents / per-TSG copy, SAFry76's diagnosis).
