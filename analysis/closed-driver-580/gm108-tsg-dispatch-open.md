@@ -823,3 +823,15 @@ engine acks (`0x1100005` appears at 512.8919, then clears). Stock keeps waiting
 across the whole window. Any software preempt timeout shorter than ~100 ms would
 report 0x65 on a healthy GM108; worth checking `wait_timeout_us` (GPU+0x1e0c) if the
 CE preempt timeout recurs.
+
+### Candidate cause of the 0x65: our preempt budget is 50 ms
+
+`preempt_wait_loop` (`rmapi_engine.rs:6000`) uses `timeout_us.unwrap_or(50_000)` -
+a 50 ms budget - and the `uvm_disable_preempt_ce_channel` preempt passes `None`.
+Stock's TSG preempt on this GM108 (trace above) keeps pending bit 20 set for
+~80-90 ms before the ack. So a healthy preempt can exceed our budget and we report
+0x65. The original derives its FIFO wait from the GPU property at +0x1e0c (read by
+the FIFO load as `wait_timeout_us`); the engine does not currently have that value.
+Planned fix when a kernel build tree is available: read 0x1e0c in the engine at
+attach and use it as the default preempt budget instead of the hardcoded 50 ms.
+Cannot be built or tested in this environment (no kernel tree).
