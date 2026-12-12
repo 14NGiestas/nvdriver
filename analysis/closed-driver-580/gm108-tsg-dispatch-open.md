@@ -936,3 +936,5 @@ PBDMA interrupts, and PGRAPH interrupts/SW methods, so no new ISR code is needed
 `preempt_wait_loop` stays for the pure-poll callers or gains a service callback.
 Verify with `cargo test -p nv-rs-core` (engine tests use the mock HAL) and the
 kernel-module gate; then hardware.
+
+- `_nv059505rm` returns 0x65 when the timeout record expires (or immediately when the GPU-loss flags +0x917/+0x918/+0x926 are set), confirming 0x65 = wait expiry in the original.
