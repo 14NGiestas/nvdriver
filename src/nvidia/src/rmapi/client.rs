@@ -87,6 +87,8 @@ pub const IMPLEMENTED: [u32; 20] = [
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
+use crate::rmapi::abi;
+
 /// Strings the original returns for 0x13e and 0x101 (read from its replies under emulation).
 /// A driver that presents the 580.178.04 interface has to report this identity: the
 /// userspace libraries compare the driver version string with their own.
@@ -225,13 +227,15 @@ impl VersionStore {
             let s2 = self.seq.load(Ordering::Relaxed);
             if s1 == s2 {
                 if len == 0 {
+                    // nothing configured: the version of the interface presented (580.178.04 / 615.71.09)
+                    let version = abi::identity(abi::current()).driver_version;
                     let mut j = 0usize;
-                    while j < DRIVER_VERSION.len() {
-                        out[j] = core::hint::black_box(DRIVER_VERSION[j]);
+                    while j < version.len() {
+                        out[j] = core::hint::black_box(version[j]);
                         j += 1;
                     }
-                    out[DRIVER_VERSION.len()] = 0;
-                    return DRIVER_VERSION.len();
+                    out[version.len()] = 0;
+                    return version.len();
                 }
                 let mut j = 0usize;
                 while j < len {
@@ -302,6 +306,17 @@ impl VersionStore {
         }
         self.set_override(PRE_GSP_AUTO_DRIVER_VERSION);
         true
+    }
+
+    pub fn sync_auto_booted(&self, version: &[u8]) {
+        if !self.is_auto_mode() || version.is_empty() {
+            return;
+        }
+        // Keep the configured firmware preference untouched so later adapter starts do not
+        // inherit another card's fallback; only update the unnegotiated reported version.
+        if !self.auto_negotiated.load(Ordering::Acquire) {
+            self.set_override(version);
+        }
     }
 
     pub fn set_auto_mode(&self, auto: bool) {
@@ -474,7 +489,11 @@ impl VersionStore {
                 break;
             }
         }
-        if !matched {
+        if matched {
+            if !record_negotiated(active_ver) {
+                return -12; // ENOMEM
+            }
+        } else {
             Self::rewrite_mismatch_reply(&mut request.version_string, active_ver);
         }
         if nv_rs_abi::Wire::encode(&request, bytes).is_err() {
@@ -514,6 +533,30 @@ pub fn copy_configured_driver_version(out: &mut [u8; 64]) -> usize {
     GLOBAL_VERSION_STORE.copy_configured(out)
 }
 
+/// Whether `version` names a userspace major this build has an ABI for. Empty and
+/// `auto` are valid; the supported majors are 580 (R580), 615 (GMC profile), 620
+/// (R620) and 621 (the compiled-in 621 profile). Unsupported majors such as 595 are
+/// rejected before a device opens rather than being reported to userspace and
+/// stalling it.
+pub fn driver_version_major_supported(version: &[u8]) -> bool {
+    let end = version
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(version.len());
+    let v = &version[..end];
+    if v.is_empty() || v == b"auto" {
+        return true;
+    }
+    v == b"580"
+        || v.starts_with(b"580.")
+        || v == b"615"
+        || v.starts_with(b"615.")
+        || v == b"620"
+        || v.starts_with(b"620.")
+        || v == b"621"
+        || v.starts_with(b"621.")
+}
+
 /// Sets an optional runtime override for the reported driver version string (e.g.
 /// `driver_version=580.196.07` for hosts running newer 580.x userspace). Pass an empty
 /// slice to revert to the default `580.178.04`.
@@ -541,6 +584,26 @@ pub fn set_auto_driver_version(auto: bool) {
 
 pub fn is_auto_driver_version() -> bool {
     GLOBAL_VERSION_STORE.is_auto_mode()
+}
+
+/// Returns the default `driver_version=auto` string for the active GSP path.
+/// When `ga10x_gsp` is enabled, GA10x GSP-RM always boots an R580 image regardless of `gsp_abi`.
+pub fn default_auto_driver_version(
+    ga10x_gsp_enabled: bool,
+    gsp_abi: crate::gpu::gsp_rpc::GspAbiVersion,
+) -> &'static [u8] {
+    if ga10x_gsp_enabled {
+        return PRE_GSP_AUTO_DRIVER_VERSION;
+    }
+    match gsp_abi {
+        crate::gpu::gsp_rpc::GspAbiVersion::R580 => PRE_GSP_AUTO_DRIVER_VERSION,
+        crate::gpu::gsp_rpc::GspAbiVersion::R620 => b"620.73.04",
+    }
+}
+
+/// Updates the global auto-configured/reported version when GSP-RM boots a fallback 580 release.
+pub fn sync_auto_booted_driver_version(version: &[u8]) {
+    GLOBAL_VERSION_STORE.sync_auto_booted(version);
 }
 
 /// One entry of the GPU manager's probed table (`gpumgr+0x48`, 0x48 bytes each, 32 slots).
@@ -822,14 +885,32 @@ fn get(params: &[u8], offset: usize) -> u32 {
     crate::le::u32(params, offset)
 }
 
-/// 0x1f0 `NV0000_CTRL_CMD_SYSTEM_GET_FEATURES` (4 bytes). Bit 0 is always set by the closed
+/// `NVreg_ImexChannelCount`'s default of the active GMCAPI release (`nv-reg.h`; 2048 in 615.71.09), what
+/// `os_imex_channel_count` returns in the stock open-kernel driver unless the parameter is changed.
+pub fn imex_channel_count_gmc() -> u32 {
+    crate::profile::current().defaults.imex_channel_count
+}
+
+/// 0x1f0 `NV0000_CTRL_CMD_SYSTEM_GET_FEATURES` (4 bytes). Bit 0 is always set by the closed 580
 /// handler; bit 3 needs IMEX channels; bit 4 the test-only-code property.
+///
+/// Under 615 the open-kernel `cliresCtrlCmdSystemGetFeatures_IMPL` (client_resource.c) starts from 0
+/// (no SLI bit) and sets bit 3 when `osImexChannelIsSupported()` (always true in the open kernel
+/// interface, os-interface.c) and `osImexChannelCount()` (= `NVreg_ImexChannelCount`, default 2048)
+/// is not 0; the stock reply on the RTX 4090 is 8 [O]. nvidia_rs has no `ImexChannelCount` parameter,
+/// so the default applies.
 pub fn features<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let mut mask = 1;
-    if system.imex_channel_count() != 0 {
+    let r615 = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc;
+    let imex = if r615 {
+        imex_channel_count_gmc()
+    } else {
+        system.imex_channel_count()
+    };
+    let mut mask = if r615 { 0 } else { 1 };
+    if imex != 0 {
         mask |= 8;
     }
     if system.test_only_code() {
@@ -1289,12 +1370,13 @@ pub fn build_version_v2_with_version(
     }
     let mut ver = [0u8; 64];
     let ver_len = store.copy_effective(&mut ver, negotiated);
+    let id = abi::identity(abi::current());
     put_string(params, 0, &ver[..ver_len]);
-    put_string(params, 256, VERSION);
-    put_string(params, 512, DRIVER_BRANCH);
-    put_string(params, 768, TITLE);
-    put(params, 1024, CHANGELIST);
-    put(params, 1028, CHANGELIST);
+    put_string(params, 256, id.version);
+    put_string(params, 512, id.branch);
+    put_string(params, 768, id.title);
+    put(params, 1024, id.changelist);
+    put(params, 1028, id.official_changelist);
     status::OK
 }
 
@@ -1376,8 +1458,9 @@ pub fn build_version_with_version(
     }
     writes.driver_version[ver_len] = 0;
     writes.driver_version_len = ver_len;
-    let texts = [DRIVER_VERSION_Z, VERSION_Z, TITLE_Z];
-    let required = TITLE_Z.len().max(VERSION_Z.len()).max(ver_len + 1);
+    let id = abi::identity(abi::current());
+    let texts = [id.driver_version_z, id.version_z, id.title_z];
+    let required = id.title_z.len().max(id.version_z.len()).max(ver_len + 1);
     let mut addresses = [0u64; 3];
     for (index, address) in addresses.iter_mut().enumerate() {
         let field = 8 + 8 * index;
@@ -1409,8 +1492,8 @@ pub fn build_version_with_version(
         };
     }
     writes.count = 3;
-    put(params, 32, CHANGELIST);
-    put(params, 36, CHANGELIST);
+    put(params, 32, id.changelist);
+    put(params, 36, id.official_changelist);
     status::OK
 }
 
@@ -1586,6 +1669,16 @@ pub(crate) mod tests {
         let mut mask = [0u8; 4];
         assert_eq!(features(&ONE, &mut mask), status::OK);
         assert_eq!(mask, [1, 0, 0, 0]);
+    }
+    #[test]
+    fn features_of_the_615_open_kernel_rm() {
+        // stock 615.71.09 on the RTX 4090 answers 8: no SLI bit, IMEX channels at the default count [O]
+        crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+        let mut mask = [0xa5u8; 4];
+        let st = features(&ONE, &mut mask);
+        crate::rmapi::abi::set_thread_override(None);
+        assert_eq!(st, status::OK);
+        assert_eq!(mask, [8, 0, 0, 0]);
     }
     #[test]
     fn id_flags_of_the_captured_v100() {
@@ -2302,5 +2395,72 @@ pub(crate) mod tests {
             store.perform_version_check(&mut bad, Some(b"580.999.99"), |_| true),
             -22
         );
+    }
+
+    #[test]
+    fn auto_default_tracks_ga10x_gsp_and_sync_booted_release() {
+        use crate::gpu::gsp_rpc::GspAbiVersion;
+
+        assert_eq!(
+            default_auto_driver_version(true, GspAbiVersion::R620),
+            b"580.178.04"
+        );
+        assert_eq!(
+            default_auto_driver_version(false, GspAbiVersion::R620),
+            b"620.73.04"
+        );
+        assert_eq!(
+            default_auto_driver_version(false, GspAbiVersion::R580),
+            b"580.178.04"
+        );
+
+        let store = VersionStore::new();
+        store.set_auto_mode(true);
+        store.set_configured(b"580.178.04");
+        store.set_override(b"580.178.04");
+        store.sync_auto_booted(b"580.196.07");
+        let mut buf = [0u8; 64];
+        let n = store.copy_version(&mut buf);
+        assert_eq!(&buf[..n], b"580.196.07");
+        let cn = store.copy_configured(&mut buf);
+        assert_eq!(&buf[..cn], b"580.178.04");
+
+        // Once a client negotiates a version via 0xd2, syncing the booted release preserves
+        // both the negotiated reported version and the configured firmware preference.
+        let mut req = make_version_ioctl(0, b"580.180.01");
+        assert_eq!(store.perform_version_check(&mut req, None, |_| true), 0);
+        store.sync_auto_booted(b"580.178.04");
+        let n2 = store.copy_version(&mut buf);
+        assert_eq!(&buf[..n2], b"580.180.01");
+        let cn2 = store.copy_configured(&mut buf);
+        assert_eq!(&buf[..cn2], b"580.178.04");
+    }
+    #[test]
+    fn driver_version_major_supported_rejects_unknown_majors() {
+        for ok in [
+            &b""[..],
+            b"auto",
+            b"580",
+            b"580.178.04",
+            b"580.196.07",
+            b"615",
+            b"615.71.09",
+            b"620",
+            b"620.73.04",
+            b"621",
+            b"621.73.03",
+        ] {
+            assert!(super::driver_version_major_supported(ok), "{ok:?}");
+        }
+        for bad in [
+            &b"595.99.02"[..],
+            b"590.0",
+            b"570.178.04",
+            b"619.0",
+            b"580x",
+            b"1620.1",
+        ] {
+            assert!(!super::driver_version_major_supported(bad), "{bad:?}");
+        }
     }
 }
