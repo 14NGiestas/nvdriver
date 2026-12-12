@@ -938,3 +938,7 @@ Verify with `cargo test -p nv-rs-core` (engine tests use the mock HAL) and the
 kernel-module gate; then hardware.
 
 - `_nv059505rm` returns 0x65 when the timeout record expires (or immediately when the GPU-loss flags +0x917/+0x918/+0x926 are set), confirming 0x65 = wait expiry in the original.
+
+### The cuCtxCreate hang loop is on MC_SERVICE_INTERRUPTS (0x20801702)
+
+After the preempt-wait fix the module loads and `cuInit`/`cuDeviceGet` succeed; `cuCtxCreate` then loops. The driver's control table dumped at module exit shows `0x20801702` called 544 times (ring: repeated 20801702), i.e. libcuda retries MC_SERVICE_INTERRUPTS while some engine event it waits for never arrives. Our handler forwards to `engine.service_mc_interrupts` (gpu.rs:7680). The in-kernel sampler notes (0x524c25xx) did not appear in dmesg, so either the notes are rate-limited away or the service path returns before sampling - to check. Also seen: 0xd01 x162, 0x80170d x72, 0x906f0101 x120, 0xa06f0103 x24, 0x20801218 x48.
