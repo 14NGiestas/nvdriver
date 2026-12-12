@@ -10524,11 +10524,24 @@ impl Engine for LiveEngine {
         }
         self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
         if wait {
-            let st = preempt_wait_loop(
-                timeout_us,
-                || self.rd32(TSG_PREEMPT_REG),
-                || unsafe { nv_rs_os_busy_us(1) },
-            );
+            // _nv028338rm: poll 0x2634 bit 20 while servicing FIFO interrupts
+            // (_nv037739rm) and yielding; the budget is the caller's or the GPU
+            // wait property (0x1e0c). A bare 50 ms poll reported 0x65 on a
+            // healthy GM108 preempt (stock keeps the bit set ~80-90 ms).
+            let budget = timeout_us.unwrap_or_else(|| self.rd32(0x1e0c));
+            let mut elapsed = 0u32;
+            let st = loop {
+                let v = self.rd32(TSG_PREEMPT_REG);
+                if v == u32::MAX || elapsed >= budget {
+                    break NvStatus(0x65);
+                }
+                if (v & (1 << 20)) == 0 {
+                    break status::OK;
+                }
+                self.service_interrupts();
+                unsafe { nv_rs_os_busy_us(1000) };
+                elapsed = elapsed.saturating_add(1000);
+            };
             self.flush_bus();
             return st;
         }
