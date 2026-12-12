@@ -41,7 +41,7 @@ public class DecompileNamed extends GhidraScript {
                     continue;
                 }
                 out.write("entry " + f.getEntryPoint() + "\n");
-                DecompileResults res = ifc.decompileFunction(f, 60, monitor);
+                DecompileResults res = ifc.decompileFunction(f, 600, monitor);
                 if (res.decompileCompleted()) {
                     out.write(res.getDecompiledFunction().getC());
                 } else {
