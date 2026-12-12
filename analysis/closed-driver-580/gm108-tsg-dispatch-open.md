@@ -719,3 +719,28 @@ method 9, polls for `0x01` (`gr_golden.rs:351` `fecs_golden_save`). GRFIFO enabl
 `0x400500 = 0x10001` is also present (`adapter_start.rs:2173`). So the remaining
 difference is likely in what the golden image contains or how it is copied per TSG,
 not in the mailbox protocol.
+
+### Hardware session 2026-12-12: GPFIFO_SCHEDULE now fails with 0x65 (preempt timeout)
+
+Environment: base system booted, switched into the nvdriver-test specialisation
+(`nixos-rebuild switch --flake ... --specialisation nvdriver-test`); running kernel is
+the non-tracing 6.18.42 (no mmiotrace available on this boot). Stock 580.178.04 ran
+CUDA on the GM108 again (cuCtxCreate_v2 = 0, twice), so the card is healthy.
+
+nvidia_rs results (three attempts: direct load, reload, and a stock-restore cycle
+between reloads): `cuInit=0`, `cuDeviceGet=0`, then `cuCtxCreate_v2=999`.
+Failing RM controls in dmesg: `0x2080012f` -> `0x56` and `0xa06c0101`
+(`GPFIFO_SCHEDULE`) -> `0x65`.
+
+- `0x2080012f` is `GPU_QUERY_ECC_STATUS`; `0x56` = `NV_ERR_NOT_SUPPORTED`, a
+  documented benign Maxwell answer (`rmapi/gpu.rs:2690`), not the blocker.
+- `0x65` is the preempt-wait timeout status of `preempt_group`
+  (`rmapi/channel.rs` doc: "timeout status 0x65"). So the schedule call now fails
+  while waiting for a TSG preempt pending bit, earlier than the previous session's
+  stall (schedule returned 0, context VALID, completion never delivered).
+- The M10 first-load trap (first load hangs, reload after stock passes) did not
+  resolve it on this boot; all three sequences gave the same 0x65.
+
+Note: the modules/guest_build steps of validate_all cannot run in this environment
+(no kernel build tree, no static libc); everything else in the gate passes with the
+rustup toolchain on PATH.
