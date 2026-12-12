@@ -6565,6 +6565,8 @@ impl Engine for LiveEngine {
         if stage == 6 {
             // FECS CPUCTL sampled during the CUDA context setup.
             unsafe { nv_rs_bringup_note(self.pci, 0x524c_6006, self.rd32(0x40_9100)) };
+            unsafe { nv_rs_bringup_note(self.pci, 0x524c_6007, self.rd32(0x40_0100)) };
+            unsafe { nv_rs_bringup_note(self.pci, 0x524c_6008, self.rd32(0x40_9c18)) };
         }
     }
 
