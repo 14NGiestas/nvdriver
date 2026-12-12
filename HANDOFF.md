@@ -4,7 +4,17 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
-## 0. Latest status (2026-12-09)
+## 0. Latest status (2026-12-12)
+
+### 2026-12-12 - TSG dispatch solved; stock FIFO trace captured; hardware now fails at CE preempt
+
+- **TSG dispatch fixed on GM108:** programming FIFO BAR1 USERD base `0x2254 = 0x10000000` at Maxwell activation cleared the dispatch stall (`0x252c` bind error clears, PBDMA consumes work, `GP_GET` reaches `GP_PUT`, TSG 0 loads). Stock places USERD at BAR1 `0xfee0000`; ours at offset 0 - self-consistent with our pool, recorded in the brief.
+- **GR context reaches VALID** with the golden MAIN context promoted; PGRAPH INTR clean; completion still never delivered in the earlier session (PB fetched, GPFIFO consumed, acquire word clean).
+- **Safe stock mmiotrace capture method** (`tools/capture_stock_fifo_mmiotrace.sh`, `f4f81111` + `356982d6`): arm the tracer with `tracing_on=0`, record only the CUDA window, extract before switching to `nop`, never unload after tracing. Captured `cuCtxCreate_v2=0` with 745,489 MMIO entries and 0 lost events. Two earlier attempts oopsed and froze the machine; a same-boot reload under armed hooks oopsed again in `vmap_range_noflush` (2026-12-10) - the script now refuses that unless `FORCE_RELOAD=1`. Known upstream issue: mmiotrace+nvidia is fragile on hugepage/unaligned ioremaps.
+- **From the stock trace:** `0x26a4=0xc242` and `0x26ac=0x100/0x1fffe` are the GM108 FIFO clock-gating table entries (BLCG pair at `.rodata 0xebfd30`, SLCG triple at `0xec0fe8`), where our tables are GV100-only - a parity gap, not the hang cause. GR context setup is interleaved with the ucode load and needs marker-separated capture.
+- **Current hardware failure (2026-12-12):** after a boot into the base system (switched into `nvdriver-test` specialisation manually) `GPFIFO_SCHEDULE` returns `0x65` (TSG preempt-wait timeout in the UVM CE-channel teardown); `cuCtxCreate_v2=999` on three load sequences (the M10 first-load trap did not clear it). `0x2080012f -> 0x56` is the benign Maxwell ECC query answer. Stock 580 CUDA works on the card throughout.
+- **REA hop:** `0x20800a32` (STATIC_KGR_GET_CONTEXT_BUFFERS_INFO) -> handler `_nv057935rm` (.text 0x61f670) -> `_nv032909rm` (0x61f310) -> FIFO engine HAL vtable at engine+0xdd0; located with the new `tools/find_method_export.py`. A local Ghidra project of `nvk.rel.o` is being analyzed headlessly at `/tmp/nvrs-work/ghidra-580`.
+- **Environment:** this session's shell has no kernel build tree (validate_all `modules`/`guest_build` cannot run) and no mmiotrace on the booted kernel; `cargo` comes from `$HOME/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu/bin`.
 
 ### 2026-12-09 - GM108 CUDA context: stock baseline, root-cause chain, and the dispatch stall
 
