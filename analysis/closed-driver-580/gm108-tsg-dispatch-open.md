@@ -744,3 +744,18 @@ Failing RM controls in dmesg: `0x2080012f` -> `0x56` and `0xa06c0101`
 Note: the modules/guest_build steps of validate_all cannot run in this environment
 (no kernel build tree, no static libc); everything else in the gate passes with the
 rustup toolchain on PATH.
+
+### 0x65 origin: CE TSG preempt, not a new FIFO bug
+
+The `0xa06c0101` -> `0x65` failure comes from the UVM CE-channel teardown path
+(`uvm_disable_preempt_ce_channel` in rmapi_engine: disable, `preempt_group(wait)`,
+bus flush - each step returns 0x65 on timeout). `preempt_group` already routes Maxwell
+CE runlists (4/5) to the hardware TSG preempt and only skips video runlists 1..=3, so
+SAFry76's Maxwell preempt fix is in this tree. The wait then times out because the CE
+TSG never acks - the same "copy channel fetches but never runs" wall the M10 hit.
+Checked against the M10 wall list: RAMFC FEATURE_ENABLE (0x9c = 0x100) is present
+(`maxwell_ramfc`), the 0x100c10 flush page is handled (`acr_bringup`), the CE enable
+bits 6/21 were set during the stall, and the TLB invalidate bit-15 semantics match
+the fixed form (`rm_tlb.rs`). The remaining suspect list from that comparison is the
+golden-context contents (SAFry76's steps: sw_nonctx init, global buffers, replay of
+sw_ctx/bundle_init/method_init, golden save) and the RAMFC NEW-header flag.
