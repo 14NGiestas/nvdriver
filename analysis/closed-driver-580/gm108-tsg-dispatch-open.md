@@ -814,3 +814,12 @@ NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID): 0 GRAPHICS, 8 ZCULL,
 resolves through `+0xd20` sub 2, BUNDLE_CB (0x11) sub 0, and FECS_EVENT (0x17)
 sub 6. The next REA hop is the HAL table that fills engine object slots
 0xd20 / 0xdd0 for GM107/GM108.
+
+### Stock TSG preempt timing from the trace
+
+Teardown writes `0x2634 = 0x01000000 | tsgid` (seen for tsg 5 at 512.8119) and the
+pending bit 20 stays set (`0x1000005`) for ~80-90 ms of host polling before the
+engine acks (`0x1100005` appears at 512.8919, then clears). Stock keeps waiting
+across the whole window. Any software preempt timeout shorter than ~100 ms would
+report 0x65 on a healthy GM108; worth checking `wait_timeout_us` (GPU+0x1e0c) if the
+CE preempt timeout recurs.
