@@ -48,13 +48,26 @@ def main(argv=None) -> int:
     seen = {}
     samples = 0
     try:
-        descriptor = os.open(resource, os.O_RDONLY | os.O_SYNC)
+        descriptor = os.open(resource, os.O_RDONLY)
     except FileNotFoundError:
         raise SystemExit(f"{resource} does not exist: check --pci and that BAR0 is present")
     except OSError as exc:
         raise SystemExit(f"cannot open {resource}: {exc.strerror or exc}")
     try:
-        with mmap.mmap(descriptor, 0x1000000, mmap.MAP_SHARED, mmap.PROT_READ) as bar:
+        bar = None
+        last_error = None
+        for length in (0x1000000, 0x410000):
+            for flags in (mmap.MAP_SHARED, mmap.MAP_PRIVATE):
+                try:
+                    bar = mmap.mmap(descriptor, length, flags, mmap.PROT_READ)
+                    break
+                except OSError as exc:
+                    last_error = exc
+            if bar is not None:
+                break
+        if bar is None:
+            raise last_error or OSError("cannot map BAR0")
+        with bar:
             deadline = time.monotonic() + arguments.seconds
             while time.monotonic() < deadline:
                 for first, count in REGISTERS:
