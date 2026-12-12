@@ -921,3 +921,18 @@ From the full-analysis decompile (ghidra-full project):
   wait-timeout property (0x1e0c) as the original does.
 
 - `_nv037739rm` (the ISR the preempt wait calls) drains and dispatches all pending vectors under the ISR lock (`_nv013843rm`/`_nv037630rm`/`_nv013844rm`) and then runs the bottom half (`_nv054075rm`), so the wait services FIFO interrupts completely on each iteration.
+
+#### Patch plan for the preempt wait (do not commit unverified)
+
+In `preempt_group` (rmapi_engine.rs, the `if wait {}` branch), replace the
+`preempt_wait_loop` call with an inline loop that mirrors `_nv028338rm`:
+- budget = `timeout_us.unwrap_or(self.read_pascal_register(0x1e0c).unwrap_or(0x3f_ffff))`;
+- each iteration: read 0x2634; PRI error -> 0x65; pending bit 20 clear -> done;
+  otherwise `self.service_interrupts()`, a short delay (the original yields), and
+  elapsed accounting;
+- on budget expiry flush the bus and return 0x65.
+`service_interrupts` (rmapi_engine.rs:5880) already acks runlist events (0x2a00),
+PBDMA interrupts, and PGRAPH interrupts/SW methods, so no new ISR code is needed.
+`preempt_wait_loop` stays for the pure-poll callers or gains a service callback.
+Verify with `cargo test -p nv-rs-core` (engine tests use the mock HAL) and the
+kernel-module gate; then hardware.
