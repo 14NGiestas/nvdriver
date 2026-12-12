@@ -879,3 +879,12 @@ slot 1 `_nv021084rm` decompiles as a destructor-like function (calls
 `_nv034037rm` selects the index from a masked runtime topology value. The exact
 meaning of the subsequent `mov 0xdd0(%rsi),%rax` (what object/interface rsi really
 is) remains open and needs the full decompiler output.
+
+### MAIN context size (id 0): _nv032884rm
+
+For id 0 it selects `*(Graphics+0x2018 + *(engine+0x1600)*8)` (when the index < 8),
+calls `_nv029329rm(*(engine+0x15f8), 0x18)`, then `_nv033633rm` (FECS start) and
+`_nv041031rm(uVar4, 0, 0)`, and reports `*(object+0x154)` as the size. So the MAIN
+size is read from a runtime object field, consistent with the FECS-reported
+0x14e00 - not a static GM108 table. The same pattern (engine object fields) keeps
+repeating for the other ids; the exact object graph is the remaining REA.
