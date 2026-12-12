@@ -869,3 +869,13 @@ Next hops: `_nv034037rm` (which index) and the constructor of the +0x1fd8 object
   bases (no relocations exist at +0xd20/+0xdd0 of each, so not a dense vtable).
   Resolving this needs the object construction read in full - a Ghidra session
   with the full analysis, not the fast pass.
+
+### Correction: _nv021335rm is one vtable, not eight objects
+
+The entries dumped at `_nv021335rm` are consecutive slots of a single vtable:
+slot 1 `_nv021084rm` decompiles as a destructor-like function (calls
+`_nv021096rm`, zeroes `+0x74`). `_nv020150rm` copies those slots one by one into
+`Graphics+0x1fd8`, `+0x1fe0`, ... so `Graphics+0x1fd8+i*8` is vtable slot i, and
+`_nv034037rm` selects the index from a masked runtime topology value. The exact
+meaning of the subsequent `mov 0xdd0(%rsi),%rax` (what object/interface rsi really
+is) remains open and needs the full decompiler output.
