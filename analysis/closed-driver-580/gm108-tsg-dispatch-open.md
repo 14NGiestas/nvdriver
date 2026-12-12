@@ -951,3 +951,14 @@ because libcuda is waiting for a GR interrupt/completion that our driver never
 delivers (PGRAPH INTR reads 0 during the hang; the GR context load never finishes).
 The loop is a symptom, not the cause: the root remains the GR context load (context
 image contents / per-TSG copy, SAFry76's diagnosis).
+
+### Merge of origin/master into the GM108 dev line: deferred
+
+`origin/master` is `c1121e07` (fetched 2026-12-12). The dev line (`gm108-full-test`,
+HEAD 132f24de) is 1329 ahead / 453 behind. A trial merge produced 19 conflicted
+files (~170 hunks; largest: rmapi_engine.rs 47, uvm/interface_dispatch.rs 30,
+uvm_bridge.c 22, uvm_interface_ffi.rs 15, rmapi_node.rs 14, channel.rs 12,
+uvm_node.rs 12). Aborted to keep the tree clean; the merge deserves its own
+session with a rebuild + test pass after resolution. The PR branches (#693, #856)
+matter more for divergence than the dev line and should be checked against master
+first.
