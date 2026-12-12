@@ -787,3 +787,11 @@ zcull `0x102c0`, PM `0x1200`; golden bind `0x409840 = 0x30` + instance word
 `fecs_golden_save` implement exactly this (poll `0x10` / `0x01`). Main `0x14e00`
 matches what our driver's FECS query reads, so the image sizes are data-driven and
 not a GM108-specific table.
+
+### Doorbell question: no doorbell writes in stock GM108 context creation
+
+The stock trace has zero accesses to the usermode doorbell window (BAR0 0x810000) and
+none to 0x30090 during cuCtxCreate. Stock's kicks in this window are the runlist
+semaphore writes at 0x2270/0x2274 and the TSG preempt at 0x2634, i.e. the kernel
+channel path. Whatever userspace does later, context creation does not ring a
+doorbell on GM108.
