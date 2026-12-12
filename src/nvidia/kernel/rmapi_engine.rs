@@ -6643,6 +6643,7 @@ impl Engine for LiveEngine {
                 nv_rs_bringup_note(self.pci, 0x524c_2508, self.rd32(0x40_0700));
                 nv_rs_bringup_note(self.pci, 0x524c_2509, self.rd32(0x40_060c));
                 nv_rs_bringup_note(self.pci, 0x524c_250a, self.rd32(0x40_9b00));
+                nv_rs_bringup_note(self.pci, 0x524c_250c, self.rd32(0x40_9c18));
                 if let Some((_, _, _, instance, _, _, _)) =
                     unsafe { crate::rmapi_node::channel_userd_by_id(self.gpu_id, 7) }
                 {
@@ -7025,14 +7026,29 @@ impl Engine for LiveEngine {
             return NvStatus(0x65);
         }
         if wait {
-            let st = preempt_wait_loop(
-                timeout_us,
-                || {
-                    self.read_pascal_register(TSG_PREEMPT_REG as u32)
-                        .unwrap_or(u32::MAX)
-                },
-                || unsafe { nv_rs_os_busy_us(1) },
-            );
+            // _nv028338rm: poll 0x2634 bit 20 while servicing FIFO interrupts
+            // (_nv037739rm) and yielding, until the timeout record (_nv059505rm)
+            // expires. The budget is the caller's or the GPU wait property
+            // (0x1e0c), as the original derives it; a bare poll with a short
+            // fixed budget reported 0x65 on a healthy GM108 preempt.
+            let budget = timeout_us
+                .unwrap_or_else(|| self.read_pascal_register(0x1e0c).unwrap_or(0x3f_ffff));
+            let mut elapsed = 0u32;
+            let st = loop {
+                let v = match self.read_pascal_register(TSG_PREEMPT_REG as u32) {
+                    Some(v) if v != u32::MAX => v,
+                    _ => break NvStatus(0x65),
+                };
+                if (v & (1 << 20)) == 0 {
+                    break status::OK;
+                }
+                if elapsed >= budget {
+                    break NvStatus(0x65);
+                }
+                self.service_interrupts();
+                unsafe { nv_rs_os_busy_us(1000) };
+                elapsed = elapsed.saturating_add(1000);
+            };
             if st != status::OK {
                 let _ = self.flush_bus_checked();
                 return st;
