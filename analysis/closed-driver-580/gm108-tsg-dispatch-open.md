@@ -962,3 +962,10 @@ uvm_node.rs 12). Aborted to keep the tree clean; the merge deserves its own
 session with a rebuild + test pass after resolution. The PR branches (#693, #856)
 matter more for divergence than the dev line and should be checked against master
 first.
+
+Update: the merge is in progress in the worktree /home/agent/merge-wt (branch
+gm108-merge-master). Resolved and staged there: HANDOFF.md, src/nvidia/Makefile
+(export list union, 468 symbols), kernel-open/nvidia/pci_adapter.h,
+kernel-open/nvidia/rmapi_node.c; one hunk of uvm_iface_exports.c. Fifteen
+conflicts remain, documented in /home/agent/merge-wt/MERGE-STATE.txt. The main
+tree is untouched and clean.
