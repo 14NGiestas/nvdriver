@@ -775,3 +775,15 @@ Using the new `tools/find_method_export.py` (relocation-aware .rodata scan) and
   `ctrl_ext5.rs` (GV100-verified implementation). The next hop is the vtable target
   at engine+0xdd0 - the Maxwell context-property function whose values decide the
   per-buffer sizes (attribute CB included).
+
+### GM108 FECS protocol confirmed from the stock trace
+
+The stock GM108 trace shows the same FECS sequence as the GM107 VFIO extract
+(h4rm0n1c, PR #856): start clears `0x409840 = 0xffffffff`, query `0x3fffffff` with
+method `0x21`, then methods `0x10`, `0x16`, `0x25` answering main `0x14e00`,
+zcull `0x102c0`, PM `0x1200`; golden bind `0x409840 = 0x30` + instance word
+`0x8007fc44` (video aperture) + method `3` (answered `0x10`); golden save
+`0x409840 = 0x03` + same instance word + method `9`. Our `fecs_bind_with_aperture` /
+`fecs_golden_save` implement exactly this (poll `0x10` / `0x01`). Main `0x14e00`
+matches what our driver's FECS query reads, so the image sizes are data-driven and
+not a GM108-specific table.
