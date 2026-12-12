@@ -795,3 +795,16 @@ none to 0x30090 during cuCtxCreate. Stock's kicks in this window are the runlist
 semaphore writes at 0x2270/0x2274 and the TSG preempt at 0x2634, i.e. the kernel
 channel path. Whatever userspace does later, context creation does not ring a
 doorbell on GM108.
+
+### Buffer-id map of _nv032909rm (from the disassembly)
+
+The 26 context-buffer ids switch as follows (id -> route):
+0 -> `_nv032884rm`; 8 -> `_nv033155rm`; 9 -> `_nv033034rm`; 0xa -> engine vtable `+0xdc8`
+(arguments swapped: rcx = align, rdx = size); 0xb -> `+0xdd0` sub 3; 0xc -> `+0xdd0` sub 4;
+0xd -> `+0xdd0` sub 6; 0xe -> `+0xdd0` sub 5; 0xf -> `+0xdd0` sub 7; 0x10 -> `+0x1158`
+(align 0x1000); 0x11..0x18 -> `_nv032931rm` sub 0..7; 0x19 -> `+0xdd0` sub 9; anything
+else -> error (status 0x1f). `_nv032931rm` itself forwards to engine vtable `+0xd20`
+with the sub-id. Per `uvm.md`, the global buffers start at id 16 (BUNDLE_CB), so
+ATTRIBUTE_CB (id 18 = 0x12) resolves through `+0xd20` sub 1, and FECS_EVENT (id 23)
+through `+0xd20` sub 6. The next REA hop is the HAL table that fills engine object
+slots 0xd20 / 0xdd0 for GM107/GM108.
