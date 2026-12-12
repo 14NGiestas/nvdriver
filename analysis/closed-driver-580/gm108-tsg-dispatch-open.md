@@ -855,3 +855,17 @@ note /tmp on this host fills the root filesystem - keep projects on /home):
 Next hops: `_nv034037rm` (which index) and the constructor of the +0x1fd8 objects
 (fills the vtables) - or find the Maxwell implementation by decompiling the
 +0xd20 slot of each object once the constructor is known.
+
+### Follow-up: where +0x1fd8 is filled
+
+- The store `mov %rax,0x1fd8(%rbx)` is inside `_nv020150rm` (huge constructor,
+  0xd3f0 bytes; decompile times out, so read the disassembly around
+  .text 0x2051a8). Each entry is loaded from consecutive pointers of the
+  `.rodata` table `_nv021335rm` (0x4c45f40), whose 8 relocated entries are
+  `_nv021335rm, _nv021084rm, _nv020591rm, _nv020596rm, _nv021053rm, _nv020115rm,
+  _nv020875rm, _nv019883rm` (tools/dump_symbol_table.py).
+- Open: whether those 8 entries are the HAL objects themselves (with embedded
+  function pointers at +0xd20/+0xdd0, matching `mov 0xdd0(%rsi),%rax`) or vtable
+  bases (no relocations exist at +0xd20/+0xdd0 of each, so not a dense vtable).
+  Resolving this needs the object construction read in full - a Ghidra session
+  with the full analysis, not the fast pass.
