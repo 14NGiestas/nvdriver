@@ -1007,8 +1007,21 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
+    /* Diagnostic notes flooded the kmsg ring and dropped the samples we needed
+     * (GM108 session, 2026-12-12): print each (code, value) pair once per ring. */
+    static u32 last_code[64];
+    static u32 last_value[64];
+    static unsigned pos;
+    unsigned i;
+
     if (!pci)
         return;
+    for (i = 0; i < 64; i++)
+        if (last_code[i] == code && last_value[i] == value)
+            return;
+    pos = (pos + 1) % 64;
+    last_code[pos] = code;
+    last_value[pos] = value;
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
 }
 void nv_rs_open_trace(const char *where)
