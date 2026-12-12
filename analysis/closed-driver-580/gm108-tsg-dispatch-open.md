@@ -804,7 +804,13 @@ The 26 context-buffer ids switch as follows (id -> route):
 0xd -> `+0xdd0` sub 6; 0xe -> `+0xdd0` sub 5; 0xf -> `+0xdd0` sub 7; 0x10 -> `+0x1158`
 (align 0x1000); 0x11..0x18 -> `_nv032931rm` sub 0..7; 0x19 -> `+0xdd0` sub 9; anything
 else -> error (status 0x1f). `_nv032931rm` itself forwards to engine vtable `+0xd20`
-with the sub-id. Per `uvm.md`, the global buffers start at id 16 (BUNDLE_CB), so
-ATTRIBUTE_CB (id 18 = 0x12) resolves through `+0xd20` sub 1, and FECS_EVENT (id 23)
-through `+0xd20` sub 6. The next REA hop is the HAL table that fills engine object
-slots 0xd20 / 0xdd0 for GM107/GM108.
+with the sub-id.
+
+Correcting an earlier reading with the open-source header (`ctrl0080fifo.h`,
+NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID): 0 GRAPHICS, 8 ZCULL,
+9 PM, 0xa COMPUTE_PREEMPT, 0x10 PATCH, 0x11 BUNDLE_CB, 0x12 PAGEPOOL_GLOBAL,
+**0x13 ATTRIBUTE_CB**, 0x14 RTV_CB_GLOBAL, 0x15 GFXP_POOL, 0x16 GFXP_CTRL_BLK,
+0x17 FECS_EVENT, 0x18 PRIV_ACCESS_MAP, 0x19 SETUP. So ATTRIBUTE_CB (0x13)
+resolves through `+0xd20` sub 2, BUNDLE_CB (0x11) sub 0, and FECS_EVENT (0x17)
+sub 6. The next REA hop is the HAL table that fills engine object slots
+0xd20 / 0xdd0 for GM107/GM108.
