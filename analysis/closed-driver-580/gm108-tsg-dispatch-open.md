@@ -888,3 +888,17 @@ calls `_nv029329rm(*(engine+0x15f8), 0x18)`, then `_nv033633rm` (FECS start) and
 size is read from a runtime object field, consistent with the FECS-reported
 0x14e00 - not a static GM108 table. The same pattern (engine object fields) keeps
 repeating for the other ids; the exact object graph is the remaining REA.
+
+### Confirmed by full-analysis decompile (ghidra-full project)
+
+`_nv032931rm` fully resolves as: zero both outputs, validate
+`_nv041187rm(sub_id, *(u8)(engine+0x160c))`, then
+`(*(engine+0xd20))(param_1, engine, sub_id, &size, &align)`. `_nv032909rm`'s map is
+confirmed: MAIN 0 -> `_nv032884rm`; ZCULL 8 -> `_nv033155rm`; PM 9 -> `_nv033034rm`;
+COMPUTE_PREEMPT 0xa -> `+0xdc8`; PATCH 0x10 -> `+0x1158`; SPILL/BETACB/PAGEPOOL/RTV
+(0xc..0xf) -> `+0xdd0` subs 4/5/6/7; BUNDLE_CB 0x11 .. PRIV_ACCESS_MAP 0x18 ->
+`_nv032931rm` subs 0..7 (ATTRIBUTE_CB 0x13 -> sub 2); SETUP 0x19 -> `+0xdd0` sub 9.
+The engine object at `Graphics+0x1fd8+i*8` embeds callable pointers at +0xd20,
++0xdc8, +0xdd0 and +0x1158. How that object relates to the `_nv021335rm` table copied
+by `_nv020150rm` is still open (the decompiler cannot render the 0xd3f0-byte
+constructor: response buffer exceeded).
