@@ -759,3 +759,19 @@ bits 6/21 were set during the stall, and the TLB invalidate bit-15 semantics mat
 the fixed form (`rm_tlb.rs`). The remaining suspect list from that comparison is the
 golden-context contents (SAFry76's steps: sw_nonctx init, global buffers, replay of
 sw_ctx/bundle_init/method_init, golden save) and the RAMFC NEW-header flag.
+
+### REA hop: STATIC_KGR_GET_CONTEXT_BUFFERS_INFO handler located in nv-kernel.o_binary
+
+Using the new `tools/find_method_export.py` (relocation-aware .rodata scan) and
+`tools/dump_section_window.py` on the 580 object:
+
+- NVOC export entry at `.rodata+0x4dad030`: method `0x20800a32`, paramSize `0x680`,
+  handler relocation `_nv057935rm` (.text 0x61f670). Entry neighbours:
+  `0x20800a30` -> `_nv057942rm`, `0x20800a31` -> `_nv058191rm`, `0x20800a33` -> `_nv058201rm`.
+- `_nv057935rm` loops per engine calling `_nv032909rm` (.text 0x61f310), which switches
+  on buffer id and dispatches through the FIFO engine object's HAL vtable at
+  `+0xdd0` (`__x86_indirect_thunk_rax`), returning {size, alignment} pairs.
+- This matches the existing chain in `uvm.md:627` (26 pairs, ids 0..25) and
+  `ctrl_ext5.rs` (GV100-verified implementation). The next hop is the vtable target
+  at engine+0xdd0 - the Maxwell context-property function whose values decide the
+  per-buffer sizes (attribute CB included).
