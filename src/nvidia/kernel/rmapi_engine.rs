@@ -5778,17 +5778,22 @@ impl LiveEngine {
         if self.pci.is_null() {
             return;
         }
+        // Only the PBDMAs the chip has exist (GM10x: PBDMA 0/1). Absent units
+        // answer with a PRI error word (0xbad0_xxxx) or all ones; the stock
+        // driver never reads or writes them (h4rm0n1c, #1337), so skip them
+        // instead of writing the sentinel back.
+        let absent = |v: u32| v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000;
         for p in 0..14u64 {
             let i0 = self.rd32(0x4_0108 + p * 0x2000);
-            if i0 == u32::MAX {
-                return;
+            if absent(i0) {
+                continue;
             }
             if i0 != 0 {
                 self.wr32(0x4_0108 + p * 0x2000, i0);
             }
             let i1 = self.rd32(0x4_0148 + p * 0x2000);
-            if i1 == u32::MAX {
-                return;
+            if absent(i1) {
+                continue;
             }
             if i1 != 0 {
                 self.wr32(0x4_0148 + p * 0x2000, i1);
@@ -5802,7 +5807,7 @@ impl LiveEngine {
             self.wr32(0x2100, intr);
         }
         let fstat = self.rd32(0x10_0e60);
-        if fstat != 0 && fstat != u32::MAX {
+        if !absent(fstat) && fstat != 0 {
             self.wr32(0x10_0e60, 0x8000_0000);
         }
         let fid = self.rd32(0x259c);
