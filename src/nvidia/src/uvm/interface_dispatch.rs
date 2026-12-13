@@ -7,8 +7,8 @@
 use super::device::{ARCH_VOLTA, ARCH_VOLTA2};
 use super::va_space::GpuProperties;
 use crate::gpu::chip_arch::ArchFamily;
-use crate::gpu::legacy_hal::chip::{ChipId as LegacyChipId, ChipProfile as LegacyChipProfile};
 use crate::gpu::gv11b_gr::{GV11B_GPC_COUNT, GV11B_TPC_PER_GPC};
+use crate::gpu::legacy_hal::chip::{ChipId as LegacyChipId, ChipProfile as LegacyChipProfile};
 use crate::gpu::multi_gpu::PeerLink;
 use crate::rmapi::{memory::heapsort_by_key, status};
 use crate::uvm::interface_abi::{

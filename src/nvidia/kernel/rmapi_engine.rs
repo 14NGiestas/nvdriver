@@ -1298,6 +1298,195 @@ impl LiveEngine {
         self.flush_bus_checked().is_ok()
     }
 
+    /// Installs `new_pde3` as the channel's MMU v1 PDB on Maxwell, copying the RM branch
+    /// (PDE 0) and the GPFIFO window from `copy_src_vram_pde3` when given. Only Maxwell
+    /// reaches it; a sysmem root is `Unsupported` (MMU v1 PDBs are VRAM-backed).
+    pub(crate) fn maxwell_set_page_dir_v1(
+        &mut self,
+        old_pde3: u64,
+        old_vidmem: bool,
+        copy_src_vram_pde3: u64,
+        new_pde3: u64,
+        vidmem: bool,
+        channel_insts: &[u64],
+    ) -> SetPageDirOutcome {
+        // Serialized under `nv_rs_rm_api_lock`; keeps rollback scratch off the kernel stack.
+        static mut SAVED_INST_WORDS: [[u32; 4]; 256] = [[0; 4]; 256];
+        // Up to 9 PDE copies on Maxwell (index 0 + 8 entries for 64 KiB GPFIFO window `64..72`).
+        static mut SAVED_PDE_COPIES: [(u64, u32, u32, u32, u32); 9] = [(0, 0, 0, 0, 0); 9];
+
+        if !self.active || self.pci.is_null() || new_pde3 == 0 {
+            return SetPageDirOutcome::Ok;
+        }
+        let EngineArchMode::Maxwell(chip) = self.arch_mode else {
+            return SetPageDirOutcome::Unsupported;
+        };
+        if !vidmem || (old_pde3 != 0 && !old_vidmem) {
+            return SetPageDirOutcome::Unsupported;
+        }
+        let Some(big_shift) = self.maxwell_v1_big_page_shift() else {
+            return SetPageDirOutcome::FailedRolledBack;
+        };
+        let Some((gpfifo_start, gpfifo_end)) = Self::maxwell_v1_gpfifo_pde_range(big_shift) else {
+            return SetPageDirOutcome::FailedRolledBack;
+        };
+        if !channel_insts.is_empty() && copy_src_vram_pde3 == 0 {
+            return SetPageDirOutcome::FailedRolledBack;
+        }
+        if channel_insts.len() > 256 {
+            return SetPageDirOutcome::FailedRolledBack;
+        }
+
+        let saved_pdes = unsafe { &mut *core::ptr::addr_of_mut!(SAVED_PDE_COPIES) };
+        let mut copy_count = 0usize;
+        let should_copy = copy_src_vram_pde3 != 0 && copy_src_vram_pde3 != new_pde3;
+        if should_copy {
+            let mut copied_gpfifo = false;
+            let mut try_stage_pde = |pde_idx: u64, is_gpfifo: bool| -> bool {
+                let off = pde_idx * 8;
+                let (Some(src_lo), Some(src_hi)) = (
+                    self.pramin_read32_checked(copy_src_vram_pde3 + off),
+                    self.pramin_read32_checked(copy_src_vram_pde3 + off + 4),
+                ) else {
+                    return false;
+                };
+                if src_lo == 0 && src_hi == 0 {
+                    return true;
+                }
+                let (Some(prev_lo), Some(prev_hi)) = (
+                    self.pramin_read32_checked(new_pde3 + off),
+                    self.pramin_read32_checked(new_pde3 + off + 4),
+                ) else {
+                    return false;
+                };
+                if copy_count >= saved_pdes.len() {
+                    return false;
+                }
+                saved_pdes[copy_count] = (off, src_lo, src_hi, prev_lo, prev_hi);
+                copy_count += 1;
+                if is_gpfifo {
+                    copied_gpfifo = true;
+                }
+                true
+            };
+            if !try_stage_pde(0, false) {
+                return SetPageDirOutcome::FailedRolledBack;
+            }
+            for pde_idx in gpfifo_start..gpfifo_end {
+                if !try_stage_pde(pde_idx, true) {
+                    return SetPageDirOutcome::FailedRolledBack;
+                }
+            }
+            if !channel_insts.is_empty() && !copied_gpfifo {
+                return SetPageDirOutcome::FailedRolledBack;
+            }
+        }
+
+        let saved_insts = unsafe { &mut *core::ptr::addr_of_mut!(SAVED_INST_WORDS) };
+        for (idx, &inst) in channel_insts.iter().enumerate() {
+            if inst == 0 {
+                continue;
+            }
+            let (Some(w0), Some(w1)) = (
+                self.pramin_read32_checked(inst + 0x200),
+                self.pramin_read32_checked(inst + 0x204),
+            ) else {
+                return SetPageDirOutcome::FailedRolledBack;
+            };
+            saved_insts[idx] = [w0, w1, 0, 0];
+        }
+
+        let mut written_pdes = 0usize;
+        let mut written_insts = 0usize;
+        let mut failed = false;
+
+        for idx in 0..copy_count {
+            let (off, src_lo, src_hi, _, _) = saved_pdes[idx];
+            written_pdes = idx + 1;
+            if !self.pramin_write32_ok(new_pde3 + off, src_lo)
+                || !self.pramin_write32_ok(new_pde3 + off + 4, src_hi)
+            {
+                failed = true;
+                break;
+            }
+        }
+
+        let pdb = mmu_v1::encode_inst_pdb(
+            chip,
+            new_pde3,
+            mmu_v1::PdeAperture::VideoMemory,
+            false,
+            big_shift == 16,
+            0,
+            (1u64 << 40) - 1,
+        );
+        let (pdb_lo, pdb_hi) = (pdb.word_200, pdb.word_204);
+        if !failed {
+            for (idx, &inst) in channel_insts.iter().enumerate() {
+                if inst == 0 {
+                    continue;
+                }
+                written_insts = idx + 1;
+                if !self.pramin_write32_ok(inst + 0x200, pdb_lo)
+                    || !self.pramin_write32_ok(inst + 0x204, pdb_hi)
+                {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+
+        if !failed {
+            let bus_ok = self.flush_pascal_bar1().is_ok();
+            let old_tlb_ok = !(old_pde3 != 0 && old_vidmem) || self.flush_tlb(old_pde3);
+            let copy_src_tlb_ok = !(copy_src_vram_pde3 != 0
+                && copy_src_vram_pde3 != old_pde3
+                && copy_src_vram_pde3 != new_pde3)
+                || self.flush_tlb(copy_src_vram_pde3);
+            let new_tlb_ok = !vidmem || self.flush_tlb(new_pde3);
+            if !bus_ok || !old_tlb_ok || !copy_src_tlb_ok || !new_tlb_ok {
+                failed = true;
+            }
+        }
+
+        if failed {
+            let mut rollback_ok = true;
+            for (idx, &inst) in channel_insts[..written_insts].iter().enumerate() {
+                if inst == 0 {
+                    continue;
+                }
+                let [w0, w1, _, _] = saved_insts[idx];
+                if !self.pramin_write32_ok(inst + 0x200, w0)
+                    || !self.pramin_write32_ok(inst + 0x204, w1)
+                {
+                    rollback_ok = false;
+                }
+            }
+            for idx in 0..written_pdes {
+                let (off, _, _, prev_lo, prev_hi) = saved_pdes[idx];
+                let lo_ok = self.pramin_write32_ok(new_pde3 + off, prev_lo);
+                let hi_ok = self.pramin_write32_ok(new_pde3 + off + 4, prev_hi);
+                if !(lo_ok && hi_ok) {
+                    rollback_ok = false;
+                }
+            }
+            if self.flush_pascal_bar1().is_err() {
+                rollback_ok = false;
+            }
+            let old_tlb_ok = !(old_pde3 != 0 && old_vidmem) || self.flush_tlb(old_pde3);
+            let new_tlb_ok = !vidmem || self.flush_tlb(new_pde3);
+            if !(old_tlb_ok && new_tlb_ok) {
+                rollback_ok = false;
+            }
+            return if rollback_ok {
+                SetPageDirOutcome::FailedRolledBack
+            } else {
+                SetPageDirOutcome::FailedUnconfirmed
+            };
+        }
+        SetPageDirOutcome::Ok
+    }
+
     fn pramin_write64_ok(&mut self, addr: u64, value: u64) -> bool {
         self.pramin_write64_checked(addr, value).is_ok()
     }
@@ -5363,6 +5552,21 @@ impl LiveEngine {
         }
         if old.phys == 0 || new.phys == 0 {
             return status::INVALID_ARGUMENT;
+        }
+        if matches!(self.arch_mode, EngineArchMode::Maxwell(_)) {
+            return match self.maxwell_set_page_dir_v1(
+                old.phys,
+                old.vidmem,
+                copy_pde3_src.unwrap_or(0),
+                new.phys,
+                new.vidmem,
+                channel_insts,
+            ) {
+                SetPageDirOutcome::Ok => status::OK,
+                SetPageDirOutcome::Unsupported => status::NOT_SUPPORTED,
+                SetPageDirOutcome::FailedRolledBack => NvStatus(0xffff),
+                SetPageDirOutcome::FailedUnconfirmed => NvStatus(0x65),
+            };
         }
         let mut migration = UnresolvedPdMigration {
             va_space,
@@ -10806,6 +11010,16 @@ impl Engine for LiveEngine {
                                 nv_rs_bringup_note(self.pci, 0x524c_6111, pde_hi);
                             }
                         }
+                        let alt = if big == 17 { 16 } else { 17 };
+                        if let Ok(walk2) = mmu_v1::walk_va(va, alt) {
+                            let a2 = pdb_phys + u64::from(walk2.pde_index) * 8;
+                            let lo2 = self.pramin_read32(a2);
+                            let hi2 = self.pramin_read32(a2 + 4);
+                            unsafe {
+                                nv_rs_bringup_note(self.pci, 0x524c_6112, lo2);
+                                nv_rs_bringup_note(self.pci, 0x524c_6113, hi2);
+                            }
+                        }
                     }
                 }
             }
@@ -15543,6 +15757,94 @@ mod tests {
     }
 
     #[test]
+    fn maxwell_page_directory_binds_the_v1_pdb_and_copies_the_gpfifo_window() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
+        // NV_PFB_PRI_MMU_CTRL bit 0: 64 KiB big pages.
+        mock.with(|m| m.mmu_ctrl_val |= 1);
+
+        let old = 0x2000_0000u64;
+        let new = 0x3000_0000u64;
+        let inst = 0x4000_0000u64;
+        eng.pramin_write64(old, 0x1111_2222_3333_4444);
+        // A GPFIFO-window PDE (slots 64..72 at 64 KiB big pages) must exist for a channel bind.
+        eng.pramin_write64(old + 64 * 8, 0x5555_6666_7777_8888);
+        eng.pramin_write64(new, 0xaaaa_bbbb_cccc_dddd);
+        eng.pramin_write32(inst + 0x200, 0xdead_beef);
+        eng.pramin_write32(inst + 0x204, 0xfeed_face);
+
+        assert_eq!(
+            eng.uvm_set_page_directory(1, video_root(old), video_root(new), Some(old), old, &[inst]),
+            status::OK
+        );
+
+        let pdb = mmu_v1::encode_inst_pdb(
+            ChipId::Gm204,
+            new,
+            mmu_v1::PdeAperture::VideoMemory,
+            false,
+            true,
+            0,
+            (1u64 << 40) - 1,
+        );
+        let expected_inst = u64::from(pdb.word_200) | (u64::from(pdb.word_204) << 32);
+        mock.with(|m| {
+            assert_eq!(m.read64(new), 0x1111_2222_3333_4444);
+            assert_eq!(m.read64(new + 64 * 8), 0x5555_6666_7777_8888);
+            assert_eq!(m.read64(inst + 0x200), expected_inst);
+            assert_eq!(m.read64(inst + 0x2a0), 0);
+        });
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn maxwell_page_directory_rejects_sysmem_roots() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
+        assert_eq!(
+            eng.uvm_set_page_directory(1, video_root(0x2000_0000), system_root(0x3000_0000), None, 0, &[]),
+            status::NOT_SUPPORTED
+        );
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn maxwell_page_directory_rolls_back_a_failed_v1_tlb_invalidate() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
+        mock.with(|m| m.mmu_ctrl_val |= 1);
+
+        let old = 0x2000_0000u64;
+        let new = 0x3000_0000u64;
+        let inst = 0x4000_0000u64;
+        eng.pramin_write64(old, 0x1111_2222_3333_4444);
+        eng.pramin_write64(old + 64 * 8, 0x5555_6666_7777_8888);
+        eng.pramin_write64(new, 0xaaaa_bbbb_cccc_dddd);
+        eng.pramin_write32(inst + 0x200, 0xdead_beef);
+        eng.pramin_write32(inst + 0x204, 0xfeed_face);
+        mock.with(|m| m.fail_tlb_remaining = 1);
+
+        assert_eq!(
+            eng.uvm_set_page_directory(1, video_root(old), video_root(new), Some(old), old, &[inst]),
+            NvStatus(0xffff)
+        );
+        mock.with(|m| {
+            assert_eq!(m.read64(new), 0xaaaa_bbbb_cccc_dddd);
+            assert_eq!(m.read64(inst + 0x200), 0xfeed_face_dead_beef);
+        });
+        eng.clear_and_free();
+    }
+
+    #[test]
     fn quarantine_capacity_prereserved_before_link_publish_and_unmap_reclaim() {
         let mock = MockPraminGuard::install();
         let mut eng = LiveEngine::new();
@@ -17062,7 +17364,7 @@ mod tests {
         });
 
         mock.with(|m| m.bar1_block = 0x8000_0004);
-        let activate = |pool: &mut LiveEnginePool| pool.activate_legacy(GPU, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false);
+        let activate = |pool: &mut LiveEnginePool| pool.activate_legacy(GPU, mock.pci(), gp100, [0x1000, 0, 0], 0x1_0000_0000, false, None);
         assert_eq!(activate(&mut pool), Err(-16));
         assert_eq!(pool.engines[0].gpu_id, GPU);
         assert!(!pool.uvm_lifetime_retired(old_lifetime));
@@ -17236,7 +17538,7 @@ mod tests {
         assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, gpu_id, replacement.pci(), 2), Ok(false));
         assert!(replacement.with(|m| m.tlb_commands.is_empty() && m.bar1_block == 0 && m.bus_flushes == 0));
         let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-        assert_eq!(pool.activate_legacy(gpu_id, replacement.pci(), profile, 0x1000, 0x1_0000_0000, false), Ok(()));
+        assert_eq!(pool.activate_legacy(gpu_id, replacement.pci(), profile, [0x1000, 0, 0], 0x1_0000_0000, false, None), Ok(()));
         assert_ne!(pool.uvm_engine(gpu_id).unwrap().0, lifetime);
         pool.clear_and_free();
     }
@@ -17481,7 +17783,7 @@ mod tests {
         assert_eq!(eng.vram_floor, floor_at_deactivate);
         assert!(!eng.unresolved_pt_detaches.is_empty());
         assert_eq!(
-            eng.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1000_0000, false),
+            eng.activate_legacy(7, mock.pci(), gp100, [0x1000, 0, 0], 0x1000_0000, false, None),
             Err(-16)
         );
         assert!(!eng.active);
@@ -17496,7 +17798,7 @@ mod tests {
 
         let mut pool = LiveEnginePool::new();
         assert_eq!(
-            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            pool.activate_legacy(7, mock.pci(), gp100, [0x1000, 0, 0], 0x1_0000_0000, false, None),
             Ok(())
         );
         let pool_eng = pool.by_gpu_mut(7).unwrap();
@@ -17517,12 +17819,12 @@ mod tests {
 
         mock.with(|m| m.fail_tlb_flush = false);
         assert_eq!(
-            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            pool.activate_legacy(7, mock.pci(), gp100, [0x1000, 0, 0], 0x1_0000_0000, false, None),
             Err(-16)
         );
         // A different GPU still activates in another pool slot.
         assert_eq!(
-            pool.activate_legacy(8, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            pool.activate_legacy(8, mock.pci(), gp100, [0x1000, 0, 0], 0x1_0000_0000, false, None),
             Ok(())
         );
         assert!(pool.deactivate_gpu(8));
@@ -17538,7 +17840,7 @@ mod tests {
         let gpu = 7;
         let generation = 1;
         let activate = |pool: &mut LiveEnginePool| {
-            pool.activate_legacy(gpu, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false)
+            pool.activate_legacy(gpu, mock.pci(), gp100, [0x1000, 0, 0], 0x1_0000_0000, false, None)
         };
 
         assert_eq!(activate(&mut pool), Ok(()));
@@ -22404,7 +22706,7 @@ mod tests {
             assert_eq!(eng.bar1_ext_dir_end, 5);
             assert_eq!(eng.bar1_ext_bytes, 0x8000_0000);
             assert_eq!(
-                pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+                pool.activate_legacy(7, mock.pci(), gp100, [0x1000, 0, 0], 0x1_0000_0000, false, None),
                 Err(-16)
             );
         }
@@ -23292,7 +23594,7 @@ mod tests {
         // Seed stale runlist_bufs to verify failed reuse clears them and restores vram_cursor.
         let mut legacy = LiveEngine::new();
         legacy.runlist_bufs = [[0xdead_0000; 2]; MAX_RUNLISTS];
-        let err = legacy.activate_legacy(70, mock.pci(), gp100, 0x1000, 32 * 1024 * 1024, false);
+        let err = legacy.activate_legacy(70, mock.pci(), gp100, [0x1000, 0, 0], 32 * 1024 * 1024, false, None);
         assert_eq!(err, Err(-12));
         assert!(!legacy.active);
         assert!(legacy.pci.is_null());

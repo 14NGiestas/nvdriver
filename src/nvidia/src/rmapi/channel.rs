@@ -8048,6 +8048,7 @@ mod unit_tests {
             &[(gpu, root_a), (gpu, root_c), (gpu, root_b)]
         );
     }
+    #[test]
     fn uvm_stop_keeps_a_sibling_teardown_from_re_enabling_the_channel() {
         // A client killed mid-work: UVM stops its channels (`stop_channel_context`: disable,
         // preempt, `mark_stopped`) before RM frees them. Freeing one member of a group
