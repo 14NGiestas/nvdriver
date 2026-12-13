@@ -365,11 +365,18 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     off += 3;
                     if self.is_exec() {
                         let wait = (u32::from(retry) * 50).min(100);
-                        for _ in 0..wait {
-                            if self.condition_met(cond) {
-                                break;
-                            }
+                        let mut met = self.condition_met(cond);
+                        let mut tries = 0;
+                        while !met && tries < wait {
                             self.io.delay_us(20_000);
+                            tries += 1;
+                            met = self.condition_met(cond);
+                        }
+                        if !met {
+                            // Stock turns execution off on expiry and continues with the
+                            // next opcode (no error, no abort; same as nouveau
+                            // init_exec_set(init, false)).
+                            self.set_exec(false);
                         }
                     }
                 }
