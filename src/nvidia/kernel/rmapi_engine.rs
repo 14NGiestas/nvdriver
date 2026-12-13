@@ -10894,7 +10894,22 @@ impl Engine for LiveEngine {
         let pdb_lo = self.pramin_read32(instance.address + 0x200);
         let pdb_hi = self.pramin_read32(instance.address + 0x204);
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
-        let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 {
+        let phys = ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff);
+        let (wfi_lo, wfi_hi) = if pde3 != 0 && self.arch_mode.is_maxwell() {
+            // Maxwell MMU v1: map the context image at `va` and put the VA in
+            // RAMFC 0x210/0x214. The v2 `(pdb_lo & 3) == 0` guard never holds
+            // for a v1 PDB, and the engine reads the physical address as a VA.
+            let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
+            let stage = self.map_ctx_va_v1(pde3, va, ctx_phys);
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x524c_6114, stage);
+            }
+            if stage == 0 {
+                (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
+            } else {
+                phys
+            }
+        } else if pde3 != 0 && (pdb_lo & 0x3) == 0 {
             let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
             let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
             if let Ok(pte4k) = self.walk_or_alloc_v2_pte4k_checked(pde3, va, &mut created_links.0) {
@@ -10906,14 +10921,14 @@ impl Engine for LiveEngine {
                 } else {
                     self.pramin_write64(pte4k + pte_idx * 8, 0);
                     self.retire_created_pt_links(pde3, &mut created_links.0);
-                    ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
+                    phys
                 }
             } else {
                 self.retire_created_pt_links(pde3, &mut created_links.0);
-                ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
+                phys
             }
         } else {
-            ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
+            phys
         };
         self.pramin_write32(instance.address + 0x210, wfi_lo);
         self.pramin_write32(instance.address + 0x214, wfi_hi);
@@ -10966,7 +10981,7 @@ impl Engine for LiveEngine {
         &mut self,
         _gpu: u32,
         _group: u32,
-        _channel: u32,
+        channel: u32,
         instance: Instance,
         entries: &[PromoteEntry],
     ) -> NvStatus {
@@ -10983,7 +10998,27 @@ impl Engine for LiveEngine {
                 // Commit NV_RAMIN_ENGINE_WFI_PTR_LO/HI (0x210/0x214): `_nv027693rm`
                 // writes `(va & !0xfff) | 4` (VIRTUAL=4, VID_MEM=0) and `(va >> 32) & 0xff`,
                 // and `_nv028292rm` sets RAMFC +0xac bit 16 (matching `_nv019334rm`).
-                let va = entry.gpu_virt_addr;
+                // The context FECS saved (the golden image, shared by every channel on
+                // stock) is what the channel must execute, not UVM's blank buffer: on
+                // Maxwell map it at a fresh VA in the channel's page directory and
+                // promote that VA when the mapping can be established, else fall back
+                // to UVM's VA.
+                let mut va = entry.gpu_virt_addr;
+                let pdb_lo = self.pramin_read32(instance.address + 0x200);
+                if self.gr_ctx_vram != 0 && pdb_lo != u32::MAX {
+                    let pdb_hi = self.pramin_read32(instance.address + 0x204);
+                    let pdb = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
+                    if pdb != 0 {
+                        let golden_va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
+                        let stage = self.map_ctx_va_v1(pdb, golden_va, self.gr_ctx_vram);
+                        unsafe {
+                            nv_rs_bringup_note(self.pci, 0x524c_6115, stage);
+                        }
+                        if stage == 0 {
+                            va = golden_va;
+                        }
+                    }
+                }
                 let lo = ((va as u32) & !0xfff) | 0x4;
                 let hi = ((va >> 32) as u32) & 0xff;
                 self.pramin_write32(instance.address + 0x210, lo);
@@ -10997,7 +11032,6 @@ impl Engine for LiveEngine {
                     nv_rs_bringup_note(self.pci, 0x524c_610e, self.pramin_read32(instance.address + 0x200));
                     nv_rs_bringup_note(self.pci, 0x524c_610f, self.pramin_read32(instance.address + 0x204));
                 }
-                let pdb_lo = self.pramin_read32(instance.address + 0x200);
                 if pdb_lo != u32::MAX {
                     let pdb_phys = u64::from(pdb_lo & 0xffff_ff00) << 4;
                     if let Some(big) = self.maxwell_v1_big_page_shift() {
@@ -15841,6 +15875,87 @@ mod tests {
             assert_eq!(m.read64(new), 0xaaaa_bbbb_cccc_dddd);
             assert_eq!(m.read64(inst + 0x200), 0xfeed_face_dead_beef);
         });
+        eng.clear_and_free();
+    }
+
+    /// A Maxwell engine with a v1 PDB root and an instance block holding it.
+    fn maxwell_ctx_engine(mock: &MockPraminGuard) -> (LiveEngine, u64, u64) {
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        mock.with(|m| m.mmu_ctrl_val |= 1); // NV_PFB_PRI_MMU_CTRL bit 0: 64 KiB big pages
+        let pdb = eng.alloc_vram(0x2_0000, 0x1000).unwrap();
+        eng.pramin_zero(pdb, 0x2_0000);
+        let inst = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        eng.pramin_zero(inst, 0x1000);
+        let pdb_word = mmu_v1::encode_inst_pdb(
+            ChipId::Gm204,
+            pdb,
+            mmu_v1::PdeAperture::VideoMemory,
+            false,
+            true,
+            0,
+            (1u64 << 40) - 1,
+        );
+        eng.pramin_write32(inst + 0x200, pdb_word.word_200);
+        eng.pramin_write32(inst + 0x204, pdb_word.word_204);
+        (eng, pdb, inst)
+    }
+
+    fn v1_pte_at(mock: &MockPraminGuard, pdb: u64, va: u64) -> u64 {
+        let walk = mmu_v1::walk_va(va, 16).unwrap();
+        let pde = mock.with(|m| m.read64(pdb + u64::from(walk.pde_index) * 8));
+        let dec = mmu_v1::decode_pde_multi(pde);
+        assert_eq!(dec.aperture_small, mmu_v1::PdeAperture::VideoMemory);
+        mock.with(|m| m.read64(dec.addr_small + u64::from(walk.small_pte_index) * 8))
+    }
+
+    #[test]
+    fn maxwell_video_object_alloc_maps_the_context_va_in_the_v1_pdb() {
+        let mock = MockPraminGuard::install();
+        let (mut eng, pdb, inst) = maxwell_ctx_engine(&mock);
+        let instance = Instance {
+            address: inst,
+            aperture: Aperture::Video,
+        };
+        assert_eq!(eng.video_object_alloc(0, 1, 0, instance, 0), status::OK);
+
+        let va = 0x7f_fff0_0000u64 + 0x1000;
+        assert_ne!(v1_pte_at(&mock, pdb, va), 0);
+        // RAMFC 0x210/0x214 carry the VA, not the context's physical address.
+        assert_eq!(eng.pramin_read32(inst + 0x210), ((va as u32) & !0xfff) | 4);
+        assert_eq!(eng.pramin_read32(inst + 0x214), ((va >> 32) as u32) & 0xff);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn maxwell_promote_ctx_maps_the_golden_image_and_promotes_its_va() {
+        let mock = MockPraminGuard::install();
+        let (mut eng, pdb, inst) = maxwell_ctx_engine(&mock);
+        eng.gr_ctx_vram = 0x3000_0000;
+        let instance = Instance {
+            address: inst,
+            aperture: Aperture::Video,
+        };
+        let entry = PromoteEntry {
+            gpu_phys_addr: 0,
+            gpu_virt_addr: 0x8_0020_0000,
+            size: 0x1000,
+            phys_attr: 0,
+            buffer_id: 0,
+            initialize: false,
+            nonmapped: false,
+        };
+        assert_eq!(eng.promote_ctx(0, 0, 1, instance, &[entry]), status::OK);
+
+        let golden_va = 0x7f_fff0_0000u64 + 0x1000;
+        assert_ne!(v1_pte_at(&mock, pdb, golden_va), 0);
+        assert_eq!(eng.pramin_read32(inst + 0x210), ((golden_va as u32) & !0xfff) | 4);
+        assert_eq!(eng.pramin_read32(inst + 0x214), ((golden_va >> 32) as u32) & 0xff);
         eng.clear_and_free();
     }
 
