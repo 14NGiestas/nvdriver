@@ -10733,6 +10733,13 @@ impl Engine for LiveEngine {
         _group: u32,
         buffers: &mut [ContextBuffer; CONTEXT_BUFFERS],
     ) -> Result<usize, NvStatus> {
+        // This control repeats while libcuda waits for the GR context: sample
+        // FECS state here (PGRAPH INTR, firmware error word) during the hang.
+        unsafe {
+            nv_rs_bringup_note(self.pci, 0x524c_6100, self.rd32(0x40_0100));
+            nv_rs_bringup_note(self.pci, 0x524c_6101, self.rd32(0x40_9c18));
+            nv_rs_bringup_note(self.pci, 0x524c_6102, self.rd32(0x40_9100));
+        }
         let count = self.gr_ctx_count.min(CONTEXT_BUFFERS);
         for (dst, src) in buffers.iter_mut().zip(self.gr_ctx_sizes.iter()).take(count) {
             *dst = *src;
