@@ -1516,13 +1516,14 @@ impl LiveEngine {
             return 3;
         }
         let dec = mmu_v1::decode_pde_multi(u64::from(pde_lo) | (u64::from(pde_hi) << 32));
+        let full_pt_bytes = 1u64 << (big + 1);
         let pt = if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory && dec.addr_small != 0 {
             dec.addr_small
         } else {
-            let Some(pt) = self.alloc_vram(0x1000, 0x1000) else {
+            let Some(pt) = self.alloc_vram(full_pt_bytes, 0x1000) else {
                 return 4;
             };
-            self.pramin_zero(pt, 0x1000);
+            self.pramin_zero(pt, full_pt_bytes);
             let pde = mmu_v1::encode_pde_multi(mmu_v1::PdeMultiParams {
                 aperture_big: mmu_v1::PdeAperture::Invalid,
                 size: mmu_v1::PdeSize::Full,
