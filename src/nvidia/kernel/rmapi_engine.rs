@@ -818,7 +818,7 @@ pub(crate) enum SetPageDirOutcome {
 
 /// Lifecycle state of an engine-owned Maxwell UVM root VRAM allocation tracked in place
 /// so destroy/retry paths never allocate heap memory under OOM.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaxwellUvmRootState {
     Active,
     PendingInvalidate,
@@ -2617,10 +2617,37 @@ impl LiveEngine {
             return None;
         }
         if self.arch_mode.is_maxwell() {
-            // Maxwell MMU v1: 2-level 40-bit VA, 8-byte dual PDE table (16 KiB = 2048 PDEs).
-            let pde = self.alloc_vram(0x4000, 0x1000)?;
-            self.pramin_zero(pde, 0x4000);
-            self.flush_bus();
+            self.retry_pending_uvm_roots();
+            // Maxwell MMU v1: full 40-bit VA 2-level dual PDE table sized for the live
+            // big-page shift (64 KiB big pages: 16384 PDEs in 128 KiB, 128 KiB: 8192 in 64 KiB).
+            // Roots are recycled in place and their tracking storage is reserved before the
+            // VRAM allocation, so destroy/retry never allocates under OOM.
+            let big_shift = self.maxwell_v1_big_page_shift()?;
+            let root_bytes = (1u64 << (40 - (big_shift + 10))) * 8;
+            let reuse_idx = self.maxwell_uvm_roots.iter().position(|r| {
+                r.root != 0 && r.bytes == root_bytes && r.state == MaxwellUvmRootState::Free
+            });
+            let (slot_idx, pde) = if let Some(idx) = reuse_idx {
+                let slot = &mut self.maxwell_uvm_roots.as_mut_slice()[idx];
+                slot.state = MaxwellUvmRootState::Active;
+                (idx, slot.root)
+            } else {
+                if !self.maxwell_uvm_roots.reserve_one() {
+                    return None;
+                }
+                let pde = self.alloc_vram(root_bytes, 0x1000)?;
+                let idx = self.maxwell_uvm_roots.len();
+                self.maxwell_uvm_roots.push(MaxwellUvmRoot {
+                    root: pde,
+                    bytes: root_bytes,
+                    state: MaxwellUvmRootState::Active,
+                })?;
+                (idx, pde)
+            };
+            if self.pramin_zero_checked(pde, root_bytes).is_err() || self.flush_bus_checked().is_err() {
+                self.maxwell_uvm_roots.as_mut_slice()[slot_idx].state = MaxwellUvmRootState::Free;
+                return None;
+            }
             return Some((pde, pde));
         }
         let pde3 = self.alloc_vram(0x1000, 0x1000)?;
@@ -13579,6 +13606,12 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn destroy_uvm_vas(&mut self, gpu: u32, root: u64) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.uvm_destroy_vas(root);
+        }
+    }
+
     fn scrub_video_memory(
         &mut self,
         gpu: u32,
@@ -15966,6 +15999,37 @@ mod tests {
         assert_ne!(v1_pte_at(&mock, pdb, golden_va), 0);
         assert_eq!(eng.pramin_read32(inst + 0x210), ((golden_va as u32) & !0xfff) | 4);
         assert_eq!(eng.pramin_read32(inst + 0x214), ((golden_va >> 32) as u32) & 0xff);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn maxwell_uvm_create_vas_tracks_and_recycles_its_root() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        mock.with(|m| m.mmu_ctrl_val |= 1); // 64 KiB big pages: a 128 KiB root
+
+        let (root, pde0) = eng.uvm_create_vas().unwrap();
+        assert_eq!(root, pde0);
+        assert_eq!(eng.maxwell_uvm_roots.as_slice()[0].bytes, 0x2_0000);
+        assert_eq!(
+            eng.maxwell_uvm_roots.as_slice()[0].state,
+            MaxwellUvmRootState::Active
+        );
+
+        eng.uvm_destroy_vas(root);
+        assert_eq!(
+            eng.maxwell_uvm_roots.as_slice()[0].state,
+            MaxwellUvmRootState::Free
+        );
+        let cursor_after = eng.vram_cursor;
+        assert_eq!(eng.uvm_create_vas(), Some((root, root)));
+        assert_eq!(eng.vram_cursor, cursor_after);
         eng.clear_and_free();
     }
 
