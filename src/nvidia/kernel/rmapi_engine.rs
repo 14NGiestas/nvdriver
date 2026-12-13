@@ -2825,7 +2825,8 @@ impl LiveEngine {
 
     fn unmap_leaf_checked(&self, pdb: u64, pde0: u64, va: u64) -> Result<(u64, u64, u64), NvStatus> {
         if self.arch_mode.is_maxwell() {
-            let walk = mmu_v1::walk_va(va, 16)?;
+            let big_shift = self.maxwell_v1_big_page_shift().ok_or(status::INVALID_STATE)?;
+            let walk = mmu_v1::walk_va(va, big_shift)?;
             let pde = self.uvm_read_pde_checked(pdb + u64::from(walk.pde_index) * 8)?;
             let pde = mmu_v1::decode_pde_multi(pde);
             let table = match pde.aperture_small {
@@ -2833,7 +2834,9 @@ impl LiveEngine {
                 mmu_v1::PdeAperture::VideoMemory if pde.addr_small != 0 => pde.addr_small,
                 _ => return Err(status::INVALID_STATE),
             };
-            Ok((table, u64::from(walk.small_pte_index), 0x4000))
+            // 4 KiB PTEs of one big page, halved by the PDE's size field.
+            let entries = (1u64 << (big_shift - 2)) >> (pde.size as u32);
+            Ok((table, u64::from(walk.small_pte_index), entries))
         } else {
             let table = if pde0 == 0 {
                 self.walk_v2_pte4k_with_slot_checked(pdb, va)?.map_or(0, |(_, table)| table)
@@ -2862,8 +2865,13 @@ impl LiveEngine {
             Err(st) => return st,
         };
         let va_end = va_base + pages * 0x1000;
-        if self.arch_mode.is_maxwell() && let Err(st) = mmu_v1::walk_va(va_end - 0x1000, 16) {
-            return st;
+        if self.arch_mode.is_maxwell() {
+            let Some(big_shift) = self.maxwell_v1_big_page_shift() else {
+                return status::INVALID_STATE;
+            };
+            if let Err(st) = mmu_v1::walk_va(va_end - 0x1000, big_shift) {
+                return st;
+            }
         }
         let maxwell = self.arch_mode.is_maxwell();
         let prior_pte = |r: &FailedPteRestore| {
@@ -15999,6 +16007,33 @@ mod tests {
         assert_ne!(v1_pte_at(&mock, pdb, golden_va), 0);
         assert_eq!(eng.pramin_read32(inst + 0x210), ((golden_va as u32) & !0xfff) | 4);
         assert_eq!(eng.pramin_read32(inst + 0x214), ((golden_va >> 32) as u32) & 0xff);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn maxwell_uvm_unmap_uses_the_128k_big_page_geometry() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| m.mmu_ctrl_val &= !1); // 128 KiB big pages
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+        let (pde3, pde0) = eng.uvm_create_vas().unwrap();
+        let va = (2u64 << 27) | (0x7fff << 12);
+        assert_eq!(
+            eng.uvm_map_range(pde3, pde0, va, 0x8000, 0x1000, false),
+            Some(Ok(()))
+        );
+        let pte_addr = mock.with(|m| {
+            let walk = mmu_v1::walk_va(va, 17).unwrap();
+            let pde = mmu_v1::decode_pde_multi(m.read64(pde3 + u64::from(walk.pde_index) * 8));
+            pde.addr_small + u64::from(walk.small_pte_index) * 8
+        });
+        assert_ne!(mock.with(|m| m.read64(pte_addr)), 0);
+        assert_eq!(eng.uvm_unmap_range(pde3, pde0, va, 0x1000, pde3), status::OK);
+        assert_eq!(mock.with(|m| m.read64(pte_addr)), 0);
         eng.clear_and_free();
     }
 
