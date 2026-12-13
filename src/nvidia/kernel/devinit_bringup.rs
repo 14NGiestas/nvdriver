@@ -881,15 +881,32 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
     use nv_rs_core::gpu::{timeout, vbios_devinit::gm107_gpio as gpio};
 
     const MAX_POST_DELAY_US: u32 = 5_000_000;
-    if guard.devinit_progress().get() == DevinitProgress::LaunchIncomplete {
+    let previous_progress = guard.devinit_progress().get();
+    if previous_progress == DevinitProgress::LaunchIncomplete {
         return Err(-5);
     }
-    if gm108_readiness_ok(guard)? {
-        return Ok(true);
+    // Claim this GPU's POST before the first read. The claim is device state,
+    // not the register window, so it remains held while `GuardIo::delay_us`
+    // releases that window: only one entrance runs INIT_RESET and the rest of
+    // POST at a time. A read-only exit below restores the previous state so
+    // such a failure stays retryable; from the first hardware write on, the
+    // claim is the partial-POST marker and only success plus readiness clears it.
+    guard.devinit_progress().set(DevinitProgress::LaunchIncomplete);
+    match gm108_readiness_ok(guard) {
+        Ok(true) => {
+            guard.devinit_progress().set(previous_progress);
+            return Ok(true);
+        }
+        Ok(false) => {}
+        Err(error) => {
+            guard.devinit_progress().set(previous_progress);
+            return Err(error);
+        }
     }
 
     let pci = guard.pci_token();
     let Some(mut rom) = HeapBuf::alloc(0x1_0000) else {
+        guard.devinit_progress().set(previous_progress);
         return Ok(false);
     };
     unsafe extern "C" {
@@ -920,6 +937,7 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
         rom_len = pg + 4096;
     }
     if rom_len == 0 {
+        guard.devinit_progress().set(previous_progress);
         return Ok(false);
     }
     let rom_slice = &rom.as_slice()[..rom_len];
@@ -982,11 +1000,8 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
                     -22
                 }
             })?;
-            // Prevent another first-open from replaying GPIO after a partial
-            // update. Clear the state only on successful POST and readiness.
-            self.guard
-                .devinit_progress()
-                .set(DevinitProgress::LaunchIncomplete);
+            // The POST claim already marks a partial update; it is cleared
+            // only on successful POST and readiness.
             match primary.apply_defaults(self, excluded) {
                 Ok(gpio::Outcome::Latched) => Ok(()),
                 Ok(gpio::Outcome::TriggerFailed) | Err(gpio::Error::PollLimit) => Err(-110),

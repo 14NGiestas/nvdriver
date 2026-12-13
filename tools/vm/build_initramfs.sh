@@ -3,7 +3,6 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 OUT="$ROOT/target/vm"
 FS="$OUT/root"
-rm -rf "$FS"
 mkdir -p "$OUT"
 # One build per output directory at a time, from the first change to the staging tree until the archive is
 # published: the tree is shared between builds (and links in it are replaced), so an overlapping build could archive
@@ -47,6 +46,8 @@ while :; do
     sleep 1
     lock_waited=$((lock_waited + 1))
 done
+# The staging tree is shared, so it is cleared only under the lock.
+rm -rf "$FS"
 mkdir -p "$FS/bin" "$FS/dev" "$FS/proc" "$FS/sys" "$FS/tmp"
 
 # A static busybox needs nothing else in the initramfs: prefer it when installed (Void: busybox-static installs

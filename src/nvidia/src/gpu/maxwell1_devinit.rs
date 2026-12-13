@@ -133,23 +133,36 @@ pub fn ramcfg_index(rom: &[u8], strap: u8) -> Result<u8, ExecError> {
     if bit_m.version == 1 && bit_m.length >= 5 {
         xlat = rd16(rom, off + 3).unwrap_or(0);
     } else if bit_m.version == 2 && bit_m.length >= 3 {
-        if bit_m.length >= 7
-            && let Some(m0203) = rd16(rom, off + 3).filter(|&p| p != 0)
-            && rd8(rom, usize::from(m0203)) == Some(0x10)
-        {
-            let base = usize::from(m0203);
-            let hdr = usize::from(rd8(rom, base + 1).unwrap_or(0));
-            let len = usize::from(rd8(rom, base + 2).unwrap_or(0));
-            let cnt = usize::from(rd8(rom, base + 3).unwrap_or(0));
-            let tbl_type = rd8(rom, base + 4).unwrap_or(0xff);
-            if tbl_type == 0x00 && len >= 2 {
-                for idx in 0..cnt {
-                    let e = base + hdr + idx * len;
-                    let b0 = rd8(rom, e).ok_or(ExecError::Truncated(e as u16))?;
-                    let e_strap = (b0 & 0xf0) >> 4;
-                    if e_strap == strap {
-                        let b1 = rd8(rom, e + 1).ok_or(ExecError::Truncated((e + 1) as u16))?;
-                        return Ok(b1 & 0x0f);
+        if bit_m.length >= 7 {
+            // A nonzero pointer declares a strap table: an unreadable pointer or
+            // header must fail rather than fall back to an inferred group.
+            let m0203 = rd16(rom, off + 3).ok_or(ExecError::Truncated((off + 3) as u16))?;
+            if m0203 != 0 {
+                let base = usize::from(m0203);
+                let version = rd8(rom, base).ok_or(ExecError::Truncated(base as u16))?;
+                if version == 0x10 {
+                    let hdr = usize::from(
+                        rd8(rom, base + 1).ok_or(ExecError::Truncated((base + 1) as u16))?,
+                    );
+                    let len = usize::from(
+                        rd8(rom, base + 2).ok_or(ExecError::Truncated((base + 2) as u16))?,
+                    );
+                    let cnt = usize::from(
+                        rd8(rom, base + 3).ok_or(ExecError::Truncated((base + 3) as u16))?,
+                    );
+                    let tbl_type =
+                        rd8(rom, base + 4).ok_or(ExecError::Truncated((base + 4) as u16))?;
+                    if tbl_type == 0x00 && len >= 2 {
+                        for idx in 0..cnt {
+                            let e = base + hdr + idx * len;
+                            let b0 = rd8(rom, e).ok_or(ExecError::Truncated(e as u16))?;
+                            let e_strap = (b0 & 0xf0) >> 4;
+                            if e_strap == strap {
+                                let b1 =
+                                    rd8(rom, e + 1).ok_or(ExecError::Truncated((e + 1) as u16))?;
+                                return Ok(b1 & 0x0f);
+                            }
+                        }
                     }
                 }
             }
@@ -440,6 +453,14 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                         rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     let count = rd8(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     off += 6;
+                    // The whole payload is checked before the first write, so a
+                    // truncated sequence applies nothing.
+                    let end = off
+                        .checked_add(usize::from(count) * 4)
+                        .ok_or(ExecError::Truncated(off as u16))?;
+                    if self.rom.get(off..end).is_none() {
+                        return Err(ExecError::Truncated(off as u16));
+                    }
                     for _ in 0..count {
                         let data = rd32(self.rom, off).ok_or(ExecError::Truncated(off as u16))?;
                         off += 4;
@@ -606,20 +627,36 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                                 offset: op_off,
                             });
                         }
-                        Some(idx)
+                        Some(usize::from(idx))
                     } else {
                         None
                     };
-                    for _ in 0..num {
-                        for j in 0..count {
-                            let data =
-                                rd32(self.rom, off).ok_or(ExecError::Truncated(off as u16))?;
-                            off += 4;
-                            if index == Some(j) {
-                                self.wr32_reg(addr, data)?;
-                            }
+                    let group_words = usize::from(count);
+                    let words = usize::from(num) * group_words;
+                    let end = off
+                        .checked_add(words * 4)
+                        .ok_or(ExecError::Truncated(off as u16))?;
+                    // The declared payload is checked before it is counted, read
+                    // or skipped: a short group is Truncated in both modes.
+                    if self.rom.get(off..end).is_none() {
+                        return Err(ExecError::Truncated(off as u16));
+                    }
+                    if let Some(index) = index {
+                        // Operand work counts against the execution limit, not
+                        // only the opcode dispatch.
+                        self.steps = self.steps.saturating_add(words);
+                        if self.steps > 100_000 {
+                            return Err(ExecError::DepthExceeded(off as u16));
                         }
-                        addr = addr.wrapping_add(u32::from(incr));
+                        for _ in 0..num {
+                            let data = rd32(self.rom, off + index * 4)
+                                .ok_or(ExecError::Truncated(off as u16))?;
+                            self.wr32_reg(addr, data)?;
+                            addr = addr.wrapping_add(u32::from(incr));
+                            off += group_words * 4;
+                        }
+                    } else {
+                        off = end;
                     }
                 }
                 0x90 => {
@@ -635,6 +672,12 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let addr = rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
                     let count = rd8(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     off += 6;
+                    let end = off
+                        .checked_add(usize::from(count) * 4)
+                        .ok_or(ExecError::Truncated(off as u16))?;
+                    if self.rom.get(off..end).is_none() {
+                        return Err(ExecError::Truncated(off as u16));
+                    }
                     for _ in 0..count {
                         let data = rd32(self.rom, off).ok_or(ExecError::Truncated(off as u16))?;
                         off += 4;
@@ -904,6 +947,83 @@ mod tests {
             ramcfg_index(&rom[..0x88], 5),
             Err(ExecError::Truncated(0x88))
         );
+        // A nonzero pointer whose target cannot be read is an error, not a
+        // reason to infer the group from the xlat table.
+        assert_eq!(
+            ramcfg_index(&rom[..0x80], 5),
+            Err(ExecError::Truncated(0x80))
+        );
+        // A readable zero pointer keeps the xlat fallback (cleared here).
+        rom[0x63..0x65].fill(0);
+        rom[tok + 1..tok + 3].fill(0);
+        assert_eq!(ramcfg_index(&rom, 5), Ok(5));
+    }
+
+    #[test]
+    fn ram_group_reads_only_the_selected_word() {
+        let mut rom = make_bit_i_rom(0x90);
+        rom[0x2a] = 2; // a second token, 6 bytes each
+        rom[0x32] = b'M';
+        rom[0x33] = 2;
+        rom[0x34..0x36].copy_from_slice(&7u16.to_le_bytes());
+        rom[0x36..0x38].copy_from_slice(&0x70u16.to_le_bytes());
+        rom[0x70] = 2; // ramcfg_count
+        rom[0x71..0x73].copy_from_slice(&0x78u16.to_le_bytes()); // xlat table
+        rom[0x78] = 0;
+        rom[0x79] = 1;
+        // INIT_RAM_RESTRICT_ZM_REG_GROUP: addr 0x00100000, incr 0, num 1, two words.
+        rom[0x90] = 0x8f;
+        rom[0x91..0x95].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        rom[0x95] = 0;
+        rom[0x96] = 1;
+        rom[0x97..0x9b].copy_from_slice(&0x1111_1111u32.to_le_bytes());
+        rom[0x9b..0x9f].copy_from_slice(&0x2222_2222u32.to_le_bytes());
+        rom[0x9f] = 0x71;
+
+        // Strap bits are 5:2 of 0x101000, so raw 4 selects xlat index 1.
+        for (strap, expected) in [(0u32, 0x1111_1111u32), (4, 0x2222_2222)] {
+            let mut io = MockIo {
+                writes: [(0, 0); 8],
+                nwrites: 0,
+                strap,
+            };
+            exec_post(&rom, &mut io).unwrap();
+            assert_eq!(io.nwrites, 1);
+            assert_eq!(io.writes[0], (0x0010_0000, expected));
+        }
+
+        // A short group is Truncated before any write, even when the payload
+        // would only be read for one destination.
+        let mut io = MockIo {
+            writes: [(0, 0); 8],
+            nwrites: 0,
+            strap: 0,
+        };
+        assert_eq!(
+            exec_post(&rom[..0x9b], &mut io),
+            Err(ExecError::Truncated(0x97))
+        );
+        assert_eq!(io.nwrites, 0);
+    }
+
+    #[test]
+    fn truncated_register_sequence_applies_no_writes() {
+        let mut rom = make_bit_i_rom(0x90);
+        // INIT_ZM_REG_SEQUENCE: base 0x00100000, count 2, one word present.
+        rom[0x90] = 0x58;
+        rom[0x91..0x95].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        rom[0x95] = 2;
+        rom[0x96..0x9a].copy_from_slice(&0x1111_1111u32.to_le_bytes());
+        let mut io = MockIo {
+            writes: [(0, 0); 8],
+            nwrites: 0,
+            strap: 0,
+        };
+        assert_eq!(
+            exec_post(&rom[..0x9a], &mut io),
+            Err(ExecError::Truncated(0x96))
+        );
+        assert_eq!(io.nwrites, 0);
     }
 
     fn make_bit_i_rom(script_off: u16) -> [u8; 256] {
