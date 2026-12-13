@@ -3684,6 +3684,7 @@ impl<A: RmAlloc> Table<A> {
             touched += 1;
         }
         if let Some(err) = bind_err {
+            engine.note_schedule(group.gpu, err.0, 3);
             self.rollback_schedule_state(
                 engine,
                 client,
@@ -3703,6 +3704,7 @@ impl<A: RmAlloc> Table<A> {
             group.in_use = true;
         }
         let (st, _, submit_attempted) = self.submit_runlist_internal(engine, group.gpu, runlist);
+        engine.note_schedule(group.gpu, st.0, 4);
         if st == status::OK && submit_attempted {
             engine.service_runlist_event(group.gpu);
         }

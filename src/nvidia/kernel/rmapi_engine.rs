@@ -10305,6 +10305,17 @@ impl Engine for LiveEngine {
         let _ = self.rd32(0x2100);
     }
 
+    fn note_schedule(&mut self, _gpu: u32, group: u32, stage: u32) {
+        unsafe { nv_rs_bringup_note(self.pci, 0x524c_5000 + stage, group) };
+        if stage >= 3 {
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x524c_5100, self.rd32(TSG_PREEMPT_REG));
+                nv_rs_bringup_note(self.pci, 0x524c_5101, self.rd32(0x2284));
+                nv_rs_bringup_note(self.pci, 0x524c_5102, self.rd32(0x2100));
+            }
+        }
+    }
+
     fn runlist_wait(&mut self, _gpu: u32, runlist: u32) -> NvStatus {
         if (runlist as usize) >= MAX_RUNLISTS {
             return status::INVALID_ARGUMENT;
