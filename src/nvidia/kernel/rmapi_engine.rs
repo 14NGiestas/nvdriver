@@ -2702,21 +2702,30 @@ impl LiveEngine {
         physical_page: impl Fn(u64) -> u64,
     ) -> Result<(), NvStatus> {
         if self.arch_mode.is_maxwell() {
+            let Some(big_shift) = self.maxwell_v1_big_page_shift() else {
+                return Err(status::INVALID_STATE);
+            };
+            // The small page table holds one 8-byte PTE per 4 KiB page of a big page.
+            let full_pt_bytes = 1u64 << (big_shift + 1);
             for p in 0..total_pages {
                 let va = va_base + p * 0x1000;
-                let walk = mmu_v1::walk_va(va, 16)?;
+                let walk = mmu_v1::walk_va(va, big_shift)?;
                 let pde_addr = pde3 + u64::from(walk.pde_index) * 8;
                 let raw_pde = self.uvm_read_pde_checked(pde_addr)?;
                 let dec = mmu_v1::decode_pde_multi(raw_pde);
                 let pt_small = if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
                     && dec.addr_small != 0
                 {
+                    let max_small_ptes = (1u32 << (big_shift - 2)) >> (dec.size as u32);
+                    if walk.small_pte_index >= max_small_ptes {
+                        return Err(status::INVALID_STATE);
+                    }
                     dec.addr_small
                 } else {
-                    // 16384 4K PTEs per 64M PDE = 128 KiB small PT (Full).
-                    let pt = self.alloc_vram(0x2_0000, 0x1000).ok_or(status::NO_MEMORY)?;
-                    self.pramin_zero_checked(pt, 0x2_0000)?;
+                    let pt = self.alloc_vram(full_pt_bytes, 0x1000).ok_or(status::NO_MEMORY)?;
+                    self.pramin_zero_checked(pt, full_pt_bytes)?;
                     let mut next = dec;
+                    next.size = mmu_v1::PdeSize::Full;
                     next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
                     next.addr_small = pt;
                     next.vol_small = false;
@@ -15594,7 +15603,8 @@ mod tests {
     #[test]
     fn maxwell_uvm_unmap_retries_failed_pte_clear_across_pde_boundary() {
         let mock = MockPraminGuard::install();
-        mock.with(|m| m.mmu_ctrl_val = 0x0001_8000);
+        // 64 KiB big pages (NV_PFB_PRI_MMU_CTRL bit 0): the VA below crosses a PDE at 64 MiB.
+        mock.with(|m| m.mmu_ctrl_val = 0x0001_8001);
         let mut eng = LiveEngine::new();
         eng.active      = true;
         eng.pci         = mock.pci();
@@ -15956,6 +15966,35 @@ mod tests {
         assert_ne!(v1_pte_at(&mock, pdb, golden_va), 0);
         assert_eq!(eng.pramin_read32(inst + 0x210), ((golden_va as u32) & !0xfff) | 4);
         assert_eq!(eng.pramin_read32(inst + 0x214), ((golden_va >> 32) as u32) & 0xff);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn maxwell_uvm_map_range_uses_the_128k_big_page_geometry() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        mock.with(|m| m.mmu_ctrl_val &= !1); // 128 KiB big pages
+        let pdb = eng.alloc_vram(0x1_0000, 0x1000).unwrap();
+        eng.pramin_zero(pdb, 0x1_0000);
+        // The last 4 KiB slot of a big page is only reachable with the 15-bit PTE
+        // index of the 128 KiB geometry.
+        let va = (2u64 << 27) | (0x7fff << 12);
+        assert_eq!(
+            eng.uvm_map_range(pdb, 0x1000, va, 0x5000_0000, 0x1000, true),
+            Some(Ok(()))
+        );
+        assert_eq!(mmu_v1::walk_va(va, 17).unwrap().pde_index, 2);
+        let pde = mock.with(|m| m.read64(pdb + 2 * 8));
+        let dec = mmu_v1::decode_pde_multi(pde);
+        assert_eq!(dec.aperture_small, mmu_v1::PdeAperture::VideoMemory);
+        assert_ne!(dec.addr_small, 0);
+        assert_ne!(mock.with(|m| m.read64(dec.addr_small + 0x7fff * 8)), 0);
         eng.clear_and_free();
     }
 
