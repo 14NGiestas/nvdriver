@@ -10312,6 +10312,7 @@ impl Engine for LiveEngine {
                 nv_rs_bringup_note(self.pci, 0x524c_5100, self.rd32(TSG_PREEMPT_REG));
                 nv_rs_bringup_note(self.pci, 0x524c_5101, self.rd32(0x2284));
                 nv_rs_bringup_note(self.pci, 0x524c_5102, self.rd32(0x2100));
+                nv_rs_bringup_note(self.pci, 0x524c_5103, self.rd32(0x1e0c));
             }
         }
     }
@@ -10327,7 +10328,7 @@ impl Engine for LiveEngine {
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
         // The original waits on the runlist pending bit with the timeout record
         // while servicing interrupts; the bare 50 ms poll returned 0x65.
-        let budget = self.rd32(0x1e0c);
+        let budget = self.rd32(0x1e0c).max(1_000_000);
         let mut elapsed = 0u32;
         loop {
             let v = match self.pci_read32_checked(eng_rl_reg) {
@@ -10554,7 +10555,7 @@ impl Engine for LiveEngine {
             // (_nv037739rm) and yielding; the budget is the caller's or the GPU
             // wait property (0x1e0c). A bare 50 ms poll reported 0x65 on a
             // healthy GM108 preempt (stock keeps the bit set ~80-90 ms).
-            let budget = timeout_us.unwrap_or_else(|| self.rd32(0x1e0c));
+            let budget = timeout_us.unwrap_or_else(|| self.rd32(0x1e0c).max(1_000_000));
             let mut elapsed = 0u32;
             let st = loop {
                 let v = self.rd32(TSG_PREEMPT_REG);
@@ -10652,7 +10653,7 @@ impl Engine for LiveEngine {
         // _nv028344rm: the original polls 0x2638 with the timeout record while
         // servicing interrupts; a bare 50 ms poll returned 0x65 when the
         // runlist preempt takes longer (engine stuck loading a context).
-        let budget = self.rd32(0x1e0c);
+        let budget = self.rd32(0x1e0c).max(1_000_000);
         let mut elapsed = 0u32;
         loop {
             let v = self.rd32(RUNLIST_PREEMPT_REG);
