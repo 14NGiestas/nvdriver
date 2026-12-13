@@ -12,11 +12,10 @@ for line in open("/home/agent/nvdriver/target/mmiotrace/stock-fifo-mmiotrace.txt
     v = int(val, 16)
     if r == 0x91001700 and op == "W":
         win = v << 16
-    elif 0x91070000 <= r < 0x91080000 and win is not None:
-        phys = win | (r - 0x91070000)
-        if phys & 0xffff in (0x200, 0x204, 0x210, 0x214):
+    elif 0x91700000 <= r < 0x91710000 and win is not None:
+        phys = win | (r - 0x91700000)
+        if v != 0:
             out.append((float(ts), op, phys, v))
-            win = None
-for ts, op, a, v in out[:40]:
+for ts, op, a, v in out[:60]:
     print(f"{ts:.3f} {op} 0x{a:09x} = 0x{v:08x}")
 print("total", len(out))
