@@ -1,0 +1,135 @@
+==== _nv022170rm ====
+entry 00549810
+
+/* WARNING: Function: __x86_indirect_thunk_rax replaced with injection: x86_indirect_thunk_rax */
+
+int _nv022170rm(long param_1,undefined4 *param_2)
+
+{
+  undefined4 uVar1;
+  undefined4 *puVar2;
+  undefined8 *puVar3;
+  char cVar4;
+  undefined1 uVar5;
+  int iVar6;
+  uint uVar7;
+  int iVar8;
+  long lVar9;
+  long lVar10;
+  long lVar11;
+  long unaff_RBP;
+  long *plVar12;
+  
+  plVar12 = (long *)(unaff_RBP + -0x20);
+  lVar11 = *(long *)(param_1 + 0x128);
+  *(undefined8 *)(unaff_RBP + -8) = 0;
+  lVar11 = *(long *)(lVar11 + 0xe0);
+  lVar9 = _nv054073rm();
+  puVar2 = *(undefined4 **)(*(long *)(lVar9 + 0x48) + 0x70);
+  cVar4 = _nv054248rm();
+  if ((cVar4 == '\0') || (cVar4 = _nv054113rm(), cVar4 == '\0')) {
+    _nv047869rm(0xe2fc23a,&DAT_038b0000);
+    _nv046745rm(0x38b);
+    return 0x2f;
+  }
+  if ((*(char *)(lVar11 + 0xe00) != '\0') && (*(char *)(lVar11 + 0x4de7) == '\0')) {
+    lVar9 = _nv030693rm(lVar11);
+    if (lVar9 == 0) {
+      _nv047869rm(0xe2fc23a,&DAT_038f0000);
+      _nv046745rm(0x38f);
+      return 0x1a;
+    }
+    if ((*(uint *)(lVar11 + 0xe00) & 0xffff00) != 0) {
+      iVar6 = (**(code **)(lVar11 + 0x4298))(lVar11 + 0x4260);
+      return iVar6;
+    }
+    iVar6 = _nv054734rm(lVar11,lVar9,*puVar2,puVar2[1],puVar2[2],*(undefined8 *)(puVar2 + 4),
+                        puVar2[6]);
+    return iVar6;
+  }
+  puVar3 = *(undefined8 **)(*(long *)(param_1 + 0x110) + 0x48);
+  iVar6 = _nv059844rm(*puVar3,*(undefined4 *)(puVar3 + 2),*param_2,unaff_RBP + -8);
+  if (iVar6 != 0) {
+    _nv047868rm(0xe2fc23a,&DAT_039a1000,iVar6);
+    _nv046752rm(3,iVar6,0x39a);
+    return iVar6;
+  }
+  lVar9 = _nv005245rm(*(undefined8 *)(unaff_RBP + -8),_nv003117rm);
+  if (lVar9 == 0) {
+    _nv047869rm(0xe2fc23a,&DAT_039f0000);
+    _nv046745rm(0x39f);
+    return 0x56;
+  }
+  if ((*(char *)(lVar11 + 0xe01) != '\0') || (*(char *)(lVar11 + 0x4de7) != '\0')) {
+    lVar10 = _nv030693rm(lVar11);
+    if (lVar10 == 0) {
+      _nv047869rm(0xe2fc23a,&DAT_03a30000);
+      _nv046745rm(0x3a3);
+    }
+    else if ((*(uint *)(lVar11 + 0xe00) & 0xffff00) == 0) {
+      _nv054734rm(lVar11,lVar10,*puVar2,puVar2[1],puVar2[2],*(undefined8 *)(puVar2 + 4),puVar2[6]);
+    }
+    else {
+      (**(code **)(lVar11 + 0x4298))(lVar11 + 0x4260);
+    }
+  }
+  iVar6 = param_2[1];
+  *(undefined1 *)(unaff_RBP + -0x11) = 0;
+  if (iVar6 != 0) {
+    uVar5 = _nv031390rm(lVar11);
+    uVar1 = *(undefined4 *)(lVar11 + 0xcac);
+    *(undefined1 *)(unaff_RBP + -0x11) = uVar5;
+    lVar11 = _nv031405rm(uVar1,param_2[1] + -1);
+    _nv031482rm(lVar11,0);
+  }
+  iVar6 = *(int *)(lVar11 + 0xcac);
+  *(undefined4 *)(unaff_RBP + -0xc) = 0;
+  uVar7 = 0;
+  if (iVar6 != 0x20) {
+    uVar7 = _nv031395rm();
+    lVar10 = _nv031426rm(lVar11);
+    uVar7 = uVar7 & ~(1 << (*(uint *)(lVar10 + 0xc9c) & 0x1f));
+    cVar4 = _nv031390rm(lVar11);
+    if (cVar4 != '\0') {
+      iVar6 = 1;
+      _nv031478rm(lVar11,1,0,1,"deviceCtrlCmdDmaUnsetPageDirectory_IMPL");
+      lVar10 = _nv031426rm(lVar11);
+      *plVar12 = lVar10;
+      _nv031482rm(lVar11,0);
+      lVar10 = *plVar12;
+      goto LAB_005499d0;
+    }
+  }
+  iVar6 = 0;
+  _nv031478rm(lVar11,0,0,1,"deviceCtrlCmdDmaUnsetPageDirectory_IMPL");
+  lVar10 = lVar11;
+LAB_005499d0:
+  do {
+    if (uVar7 == 0) {
+LAB_005499f8:
+      iVar8 = _nv034570rm(lVar9,lVar10,param_2);
+      if (iVar8 != 0) {
+        if (iVar6 == 0) goto LAB_00549a0f;
+        break;
+      }
+    }
+    else {
+      *plVar12 = lVar10;
+      cVar4 = _nv030927rm(lVar10);
+      lVar10 = *plVar12;
+      if ((cVar4 != '\0') || (*(char *)(lVar10 + 0x90c) != '\0')) goto LAB_005499f8;
+    }
+    if (iVar6 == 0) goto LAB_00549a0f;
+    lVar10 = _nv031424rm(uVar7,unaff_RBP + -0xc);
+  } while (lVar10 != 0);
+  _nv031482rm(lVar11,1);
+LAB_00549a0f:
+  _nv031478rm(lVar11,iVar6,0,0,"deviceCtrlCmdDmaUnsetPageDirectory_IMPL");
+  iVar6 = _nv034608rm(lVar9,lVar11);
+  if (param_2[1] != 0) {
+    _nv031482rm(lVar11,*(undefined1 *)(unaff_RBP + -0x11));
+  }
+  return iVar6;
+}
+
+

@@ -1,0 +1,31 @@
+==== _nv043255rm ====
+entry 00bf4bf0
+
+long _nv043255rm(ulong *param_1,ulong param_2)
+
+{
+  ulong *puVar1;
+  
+  if (param_1 == (ulong *)0x0) {
+    _nv047869rm(0xe71664b,&DAT_01460000);
+    _nv046745rm(0x146);
+    return 0;
+  }
+  puVar1 = (ulong *)*param_1;
+  while( true ) {
+    if (puVar1 == (ulong *)0x0) {
+      return 0;
+    }
+    while (param_2 < *puVar1) {
+      puVar1 = (ulong *)puVar1[2];
+      if (puVar1 == (ulong *)0x0) {
+        return 0;
+      }
+    }
+    if (param_2 <= *puVar1) break;
+    puVar1 = (ulong *)puVar1[3];
+  }
+  return (long)puVar1 - (long)(int)param_1[1];
+}
+
+

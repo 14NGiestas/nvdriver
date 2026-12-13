@@ -1,0 +1,26 @@
+==== _nv043718rm ====
+entry 006c0960
+
+long _nv043718rm(long param_1,int param_2)
+
+{
+  if (1 < *(uint *)(param_1 + 0x90)) {
+    param_1 = *(long *)(param_1 + 0xe0);
+    if (param_1 == 0) {
+      _nv047869rm(0xe0a8aea,0xeeb0000);
+      _nv046745rm(0xeeb);
+    }
+    while (param_2 != 0) {
+      param_1 = *(long *)(param_1 + 0xe0);
+      param_2 = param_2 + -1;
+      if (param_1 == 0) {
+        _nv047869rm(0xe0a8aea,0xef30000);
+        _nv046745rm(0xef3);
+        return 0;
+      }
+    }
+  }
+  return param_1;
+}
+
+
