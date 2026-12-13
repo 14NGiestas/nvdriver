@@ -995,3 +995,4 @@ Goal: why the channel GR context never loads (PBDMA holds SET_OBJECT).
 2. Compare the per-TSG copy: TsgGrCtx / tsg_gr_ctxs in rmapi_engine (RAMIN +0x210/+0x214 = WFI ptr). Verify copy address/size/header words against stock (stock: no per-channel FECS method).
 3. If needed REA _nv033210rm (golden header word +0x1c) in the Ghidra full project (tools/ghidra/DecompileNamed.java).
 4. Hardware: after a change rerun target/run_ctx.sh and check for progress past the MC_SERVICE_INTERRUPTS wait (PGRAPH INTR 0, FECS error 0 today).
+- 2026-12-13: the stock trace has 1110 PRAMIN address writes but only 4 data writes (0x1714), so channel/RAMFC words go through BAR2-mapped windows, not the PRAMIN window. Decoding the WFI ptr values needs the BAR2 window stream; tools/decode_pramin_wfi.py is the PRAMIN-only decoder (finds none).
