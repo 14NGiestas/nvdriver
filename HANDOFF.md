@@ -1381,3 +1381,4 @@ correction to earlier claims, and the stale counts in older sections, is in
 `reports/HANDOFF-history-through-2026-11-20.md`. Its newest material is near the top under
 "APPROVED NEXT HARDWARE STEPS" and "First hardware execution"; older sections describe earlier
 revisions and may be superseded by later entries in the same file.
+- 2026-12-12 night: merged origin/master (c1121e07) into the GM108 dev line (4da38cde via worktree branch gm108-merge-master, subagent-finished as 55bf21a7) and re-applied the preempt-wait fix the final engine resolution had dropped (3a257162). make modules green, kernel-module gate passes, cargo test --workspace green (14 suites). Hardware retest pending a reboot (leftover DMA lease pins nvidia_rs).
