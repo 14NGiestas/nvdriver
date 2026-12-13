@@ -8,6 +8,7 @@ use super::device::{ARCH_VOLTA, ARCH_VOLTA2};
 use super::va_space::GpuProperties;
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::gv11b_gr::{GV11B_GPC_COUNT, GV11B_TPC_PER_GPC};
+use crate::gpu::legacy_hal::chip::{ChipId as LegacyChipId, ChipProfile as LegacyChipProfile};
 use crate::gpu::multi_gpu::PeerLink;
 use crate::rmapi::{memory::heapsort_by_key, status};
 use crate::uvm::interface_abi::{
@@ -91,7 +92,61 @@ const fn copy_gpu_name(src: &[u8]) -> [u8; UVM_GPU_NAME_LENGTH] {
     name
 }
 
+fn copy_uvm_desc_no_libc(dst: &mut UvmGpuDescriptor, src: &UvmGpuDescriptor) {
+    dst.uuid = src.uuid;
+    let mut i = 0;
+    while i < UVM_GPU_NAME_LENGTH {
+        dst.name[i] = core::hint::black_box(src.name[i]);
+        i += 1;
+    }
+    dst.family = src.family;
+    dst.gpu_arch = src.gpu_arch;
+    dst.gpu_implementation = src.gpu_implementation;
+    dst.gpc_count = src.gpc_count;
+    dst.max_gpc_count = src.max_gpc_count;
+    dst.tpc_count = src.tpc_count;
+    dst.max_tpc_per_gpc_count = src.max_tpc_per_gpc_count;
+    dst.fb_size_bytes = src.fb_size_bytes;
+    dst.reserved_fb_bytes = src.reserved_fb_bytes;
+    dst.ecc_enabled = src.ecc_enabled;
+    dst.nvlink_recovery_enabled = src.nvlink_recovery_enabled;
+    dst.numa_enabled = src.numa_enabled;
+    dst.numa_node_id = src.numa_node_id;
+    dst.pci_dev_cookie = src.pci_dev_cookie;
+    dst.dma_addressable_start = src.dma_addressable_start;
+    dst.dma_addressable_limit = src.dma_addressable_limit;
+    dst.bar0_vaddr = src.bar0_vaddr;
+    dst.fault_ring_cpu = src.fault_ring_cpu;
+    dst.fault_ring_size = src.fault_ring_size;
+    dst.gpu_id = src.gpu_id;
+}
+
 impl UvmGpuDescriptor {
+    pub const EMPTY: Self = Self {
+        uuid: [0u8; 16],
+        name: [0u8; UVM_GPU_NAME_LENGTH],
+        family: ArchFamily::Volta,
+        gpu_arch: 0,
+        gpu_implementation: 0,
+        gpc_count: 0,
+        max_gpc_count: 0,
+        tpc_count: 0,
+        max_tpc_per_gpc_count: 0,
+        fb_size_bytes: 0,
+        reserved_fb_bytes: 0,
+        ecc_enabled: false,
+        nvlink_recovery_enabled: false,
+        numa_enabled: false,
+        numa_node_id: 0,
+        pci_dev_cookie: 0,
+        dma_addressable_start: 0,
+        dma_addressable_limit: 0,
+        bar0_vaddr: 0,
+        fault_ring_cpu: 0,
+        fault_ring_size: 0,
+        gpu_id: 0,
+    };
+
     /// Helper for Tesla V100-SXM2-32GB (GV100).
     pub const fn tesla_v100_32gb(uuid: [u8; 16]) -> Self {
         Self::tesla_v100(uuid, 0x1db5 << 16, 32 * 1024 * 1024 * 1024)
@@ -513,6 +568,7 @@ impl<S: PmaStorage> PmaRanges<S> {
 
 #[derive(Clone, Copy)]
 struct RegisteredGpu {
+    present: bool,
     desc: UvmGpuDescriptor,
     refcount: u32,
     pma_floor: u64,
@@ -520,6 +576,14 @@ struct RegisteredGpu {
 }
 
 impl RegisteredGpu {
+    const EMPTY: Self = Self {
+        present: false,
+        desc: UvmGpuDescriptor::EMPTY,
+        refcount: 0,
+        pma_floor: 0,
+        pma_next_phys: 0,
+    };
+
     fn raise_pma_floor(&mut self, base: u64) {
         self.pma_floor = self.pma_floor.max(base);
         self.pma_next_phys = self.pma_next_phys.max(self.pma_floor);
@@ -878,7 +942,7 @@ struct CslContextSlot {
 
 /// RM-side state backing all `nvUvmInterface*` exports.
 pub struct UvmInterfaceRegistry<S: PmaStorage> {
-    gpus: [Option<RegisteredGpu>; MAX_UVM_GPUS],
+    gpus: [RegisteredGpu; MAX_UVM_GPUS],
     sessions: [Option<SessionSlot>; MAX_UVM_SESSIONS],
     session_completions: SessionCompletions,
     devices: [Option<DeviceSlot>; MAX_UVM_DEVICES],
@@ -911,7 +975,7 @@ pub struct UvmInterfaceRegistry<S: PmaStorage> {
 impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     pub const fn with_storage(ats_supported: bool, conf_computing_enabled: bool, pma: S) -> Self {
         Self {
-            gpus: [None; MAX_UVM_GPUS],
+            gpus: [RegisteredGpu::EMPTY; MAX_UVM_GPUS],
             sessions: [None; MAX_UVM_SESSIONS],
             session_completions: SessionCompletions::new(),
             devices: [None; MAX_UVM_DEVICES],
@@ -948,22 +1012,27 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         h
     }
 
+    fn gpu_slot(&self, idx: usize) -> Option<&RegisteredGpu> {
+        self.gpus.get(idx).filter(|g| g.present)
+    }
+
+    fn gpu_slot_mut(&mut self, idx: usize) -> Option<&mut RegisteredGpu> {
+        self.gpus.get_mut(idx).filter(|g| g.present)
+    }
+
     /// Registers a probed GPU in the RM table so UVM can discover it by UUID.
     pub fn add_probed_gpu(&mut self, desc: UvmGpuDescriptor) -> Result<usize, NvStatus> {
         if let Some(idx) = self.find_gpu_index(&desc.uuid) {
-            if let Some(slot) = self.gpus[idx].as_mut() {
-                slot.desc = desc;
-                return Ok(idx);
-            }
+            copy_uvm_desc_no_libc(&mut self.gpus[idx].desc, &desc);
+            return Ok(idx);
         }
-        for (idx, slot) in self.gpus.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(RegisteredGpu {
-                    desc,
-                    refcount: 0,
-                    pma_floor: self.pma_floor,
-                    pma_next_phys: self.pma_floor,
-                });
+        for idx in 0..MAX_UVM_GPUS {
+            if !self.gpus[idx].present {
+                self.gpus[idx].present = true;
+                self.gpus[idx].refcount = 0;
+                self.gpus[idx].pma_floor = self.pma_floor;
+                self.gpus[idx].pma_next_phys = self.pma_floor;
+                copy_uvm_desc_no_libc(&mut self.gpus[idx].desc, &desc);
                 return Ok(idx);
             }
         }
@@ -972,10 +1041,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
 
     fn find_gpu_index(&self, uuid: &[u8; 16]) -> Option<usize> {
         for (idx, slot) in self.gpus.iter().enumerate() {
-            if let Some(g) = slot {
-                if &g.desc.uuid == uuid {
-                    return Some(idx);
-                }
+            if slot.present && &slot.desc.uuid == uuid {
+                return Some(idx);
             }
         }
         None
@@ -1005,7 +1072,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     /// `nvUvmInterfaceRegisterGpu` (`nv_uvm_interface.c:149-187`).
     pub fn register_gpu(&mut self, uuid: &[u8; 16]) -> Result<UvmGpuPlatformInfo, NvStatus> {
         let idx = self.find_gpu_index(uuid).ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
-        let gpu = self.gpus[idx].as_mut().ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
+        let gpu = self.gpu_slot_mut(idx).ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
         gpu.refcount = gpu.refcount.saturating_add(1);
         Ok(UvmGpuPlatformInfo {
             pci_dev_cookie: gpu.desc.pci_dev_cookie,
@@ -1017,15 +1084,13 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     /// `nvUvmInterfaceUnregisterGpu` (`nv_uvm_interface.c:189-196`).
     pub fn unregister_gpu(&mut self, uuid: &[u8; 16]) {
         if let Some(idx) = self.find_gpu_index(uuid) {
-            if let Some(gpu) = self.gpus[idx].as_mut() {
-                gpu.refcount = gpu.refcount.saturating_sub(1);
-            }
+            self.gpus[idx].refcount = self.gpus[idx].refcount.saturating_sub(1);
         }
     }
 
     pub fn gpu_refcount(&self, uuid: &[u8; 16]) -> u32 {
         self.find_gpu_index(uuid)
-            .and_then(|i| self.gpus[i].as_ref())
+            .and_then(|i| self.gpu_slot(i))
             .map_or(0, |g| g.refcount)
     }
 
@@ -1207,8 +1272,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     }
 
     fn device_registered_gpu(&self, device: u64) -> Result<&RegisteredGpu, NvStatus> {
-        self.gpus[self.device_slot(device)?.gpu_index]
-            .as_ref()
+        self.gpu_slot(self.device_slot(device)?.gpu_index)
             .ok_or(NV_ERR_GPU_UUID_NOT_FOUND)
     }
 
@@ -1223,10 +1287,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         client_info: UvmGpuClientInfo,
     ) -> Result<UvmGpuInfo, NvStatus> {
         let idx = self.find_gpu_index(uuid).ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
-        let g = &self.gpus[idx]
-            .as_ref()
-            .ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?
-            .desc;
+        let g = &self.gpu_slot(idx).ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?.desc;
         let (host_class, ce_class, compute_class, access_cntr_buffer_count) =
             arch_uvm_classes_for_chip(g.family, g.gpu_arch, g.gpu_implementation);
         Ok(UvmGpuInfo {
@@ -2027,7 +2088,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         align: u64,
     ) -> Option<(u64, u64)> {
         const WINDOW: u64 = 1 << 32;
-        let gpu = self.gpus[gpu_index].as_ref()?;
+        let gpu = self.gpu_slot(gpu_index)?;
         let last_offset = gpu.desc.fb_size_bytes.checked_sub(length)?;
         let start_offset = start % WINDOW;
         let base = start - start_offset;
@@ -2397,7 +2458,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     /// Raises the PMA physical VRAM allocation floor for all GPUs.
     pub fn set_pma_base(&mut self, base: u64) {
         self.pma_floor = self.pma_floor.max(base);
-        for gpu in self.gpus.iter_mut().flatten() {
+        for gpu in self.gpus.iter_mut().filter(|g| g.present) {
             gpu.raise_pma_floor(base);
         }
     }
@@ -2406,9 +2467,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     /// allowing 16 GiB and 32 GiB GPUs to keep PMA allocations within their own VRAM.
     pub fn set_gpu_pma_base(&mut self, uuid: &[u8; 16], base: u64) {
         if let Some(idx) = self.find_gpu_index(uuid) {
-            if let Some(gpu) = self.gpus[idx].as_mut() {
-                gpu.raise_pma_floor(base);
-            }
+            self.gpus[idx].raise_pma_floor(base);
         }
     }
 
@@ -2450,9 +2509,43 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     pub fn gpu_uuid_by_id(&self, gpu_id: u32) -> Option<[u8; 16]> {
         self.gpus
             .iter()
-            .flatten()
+            .filter(|g| g.present)
             .find(|g| g.desc.gpu_id == gpu_id)
             .map(|g| g.desc.uuid)
+    }
+
+    /// Returns the `gpu_id` registered for a GPU UUID, if any.
+    pub fn gpu_id_by_uuid(&self, uuid: &[u8; 16]) -> Option<u32> {
+        self.find_gpu_index(uuid)
+            .and_then(|i| self.gpu_slot(i))
+            .map(|g| g.desc.gpu_id)
+    }
+
+    /// Returns the 16-byte GPU UUID owning a live UVM VA space handle.
+    pub fn vas_gpu_uuid(&self, va_space: u64) -> Option<[u8; 16]> {
+        let vas = self
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == va_space)?;
+        self.device_uuid(vas.device_handle)
+    }
+
+    /// Returns the 16-byte GPU UUID owning a live UVM TSG handle.
+    pub fn tsg_gpu_uuid(&self, tsg: u64) -> Option<[u8; 16]> {
+        let t = self.tsgs.iter().flatten().find(|t| t.handle == tsg)?;
+        self.vas_gpu_uuid(t.va_space_handle)
+    }
+
+    /// Returns `true` if `channel` is tracked under `tsg` and not retiring.
+    pub fn channel_is_live(&self, channel: u64, tsg: u64) -> bool {
+        channel != 0
+            && tsg != 0
+            && self
+                .channels
+                .iter()
+                .flatten()
+                .any(|c| c.handle == channel && c.tsg_handle == tsg && !c.hw_retiring)
     }
 
     /// `nvUvmInterfaceDupAllocation` (`nv_uvm_interface.c:726-750`).
@@ -3298,7 +3391,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         let Ok(gpu_index) = self.device_slot(pma).map(|device| device.gpu_index) else {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         };
-        let Some(gpu) = self.gpus[gpu_index].as_ref() else {
+        let Some(gpu) = self.gpu_slot(gpu_index) else {
             return NV_ERR_GPU_UUID_NOT_FOUND;
         };
         if !page_size.is_power_of_two() || out_pages.is_empty() {
@@ -3359,7 +3452,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             }
             written += count;
         }
-        self.gpus[gpu_index].as_mut().unwrap().pma_next_phys = cursor;
+        self.gpus[gpu_index].pma_next_phys = cursor;
         NvStatus::OK
     }
 
@@ -3379,7 +3472,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         let Ok(gpu_index) = self.device_slot(pma).map(|device| device.gpu_index) else {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         };
-        if self.gpus[gpu_index].is_none() {
+        if !self.gpus[gpu_index].present {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         }
         if !page_size.is_power_of_two() {
@@ -5487,5 +5580,123 @@ mod tests {
         assert_eq!(lower, [8 * GIB]);
         assert_eq!(reg.pma_free_pages(device, &lower, GIB), NvStatus::OK);
         assert_eq!(reg.pma_free_pages(device, &upper, PAGE_2M), NvStatus::OK);
+    }
+}
+/// (`GP100`–`GP108`) GPUs reported via `UvmGpuInfo` and `UvmGpuAddressSpaceInfo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LegacyGrTopology {
+    pub gpc_count: u32,
+    pub max_gpc_count: u32,
+    pub tpc_count: u32,
+    pub max_tpc_per_gpc_count: u32,
+}
+
+impl LegacyGrTopology {
+    /// Per-chip Maxwell/Pascal full-die GPC/TPC geometry (`NV_SCAL_LITTER_NUM_GPCS` and
+    /// `NV_SCAL_LITTER_NUM_TPC_PER_GPC` in 580.178.04) used when live BAR0 floorsweeping
+    /// registers are unavailable.
+    pub const fn for_chip(id: LegacyChipId) -> Self {
+        let (max_gpc, max_tpc_per_gpc) = match id {
+            LegacyChipId::Gm107 => (1, 5),
+            LegacyChipId::Gm108 => (1, 3),
+            LegacyChipId::Gm200 => (6, 4),
+            LegacyChipId::Gm204 => (4, 4),
+            LegacyChipId::Gm206 => (2, 4),
+            LegacyChipId::Gp100 => (6, 5),
+            LegacyChipId::Gp102 => (6, 5),
+            LegacyChipId::Gp104 => (4, 5),
+            LegacyChipId::Gp106 => (2, 5),
+            LegacyChipId::Gp107 => (2, 3),
+            LegacyChipId::Gp108 => (1, 3),
+        };
+        Self {
+            gpc_count: max_gpc,
+            max_gpc_count: max_gpc,
+            tpc_count: max_gpc * max_tpc_per_gpc,
+            max_tpc_per_gpc_count: max_tpc_per_gpc,
+        }
+    }
+
+    /// Uses live probed counts when valid (all counts positive and active/maximum counts within
+    /// per-chip architectural maxima), falling back to [`Self::for_chip`] otherwise.
+    pub const fn resolve(id: LegacyChipId, probed: Option<Self>) -> Self {
+        let chip_max = Self::for_chip(id);
+        match probed {
+            Some(t)
+                if t.gpc_count > 0
+                    && t.max_gpc_count >= t.gpc_count
+                    && t.max_gpc_count <= chip_max.max_gpc_count
+                    && t.tpc_count > 0
+                    && t.max_tpc_per_gpc_count > 0
+                    && t.max_tpc_per_gpc_count <= chip_max.max_tpc_per_gpc_count
+                    && t.tpc_count <= t.gpc_count.saturating_mul(t.max_tpc_per_gpc_count) =>
+            {
+                t
+            }
+            _ => chip_max,
+        }
+    }
+}
+
+pub struct LegacyChipMeta {
+    pub name: &'static [u8],
+    pub family: ArchFamily,
+    pub gpu_arch: u32,
+    pub gpu_implementation: u32,
+    pub default_dma_limit: u64,
+    pub reserved_fb_bytes: u64,
+    pub topology: LegacyGrTopology,
+}
+
+pub const fn derive_legacy_chip_meta(
+    profile: &LegacyChipProfile,
+    fb_size_bytes: u64,
+    probed_topology: Option<LegacyGrTopology>,
+) -> LegacyChipMeta {
+    let name = legacy_chip_name_bytes(profile.id);
+    let family = match profile.arch {
+        0x11 => ArchFamily::Maxwell1,
+        0x12 => ArchFamily::Maxwell2,
+        0x13 => ArchFamily::Pascal,
+        _ => ArchFamily::Volta,
+    };
+    let gpu_arch = (profile.arch as u32) << 4;
+    let gpu_implementation = profile.impl_id as u32;
+    let dma_bits = GpuProperties::dma_bits_for_arch(gpu_arch);
+    let default_dma_limit = if dma_bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << dma_bits) - 1
+    };
+    let reserved_fb_bytes = if fb_size_bytes / 8 < 256 * 1024 * 1024 {
+        fb_size_bytes / 8
+    } else {
+        256 * 1024 * 1024
+    };
+    let topology = LegacyGrTopology::resolve(profile.id, probed_topology);
+    LegacyChipMeta {
+        name,
+        family,
+        gpu_arch,
+        gpu_implementation,
+        default_dma_limit,
+        reserved_fb_bytes,
+        topology,
+    }
+}
+
+const fn legacy_chip_name_bytes(id: LegacyChipId) -> &'static [u8] {
+    match id {
+        LegacyChipId::Gm107 => b"NVIDIA Maxwell (GM107)",
+        LegacyChipId::Gm108 => b"NVIDIA Maxwell (GM108)",
+        LegacyChipId::Gm200 => b"NVIDIA Maxwell (GM200)",
+        LegacyChipId::Gm204 => b"NVIDIA Maxwell (GM204)",
+        LegacyChipId::Gm206 => b"NVIDIA Maxwell (GM206)",
+        LegacyChipId::Gp100 => b"Tesla P100",
+        LegacyChipId::Gp102 => b"NVIDIA Pascal (GP102)",
+        LegacyChipId::Gp104 => b"NVIDIA Pascal (GP104)",
+        LegacyChipId::Gp106 => b"NVIDIA Pascal (GP106)",
+        LegacyChipId::Gp107 => b"NVIDIA Pascal (GP107)",
+        LegacyChipId::Gp108 => b"NVIDIA Pascal (GP108)",
     }
 }

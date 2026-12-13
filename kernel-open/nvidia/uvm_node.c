@@ -108,6 +108,8 @@ int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out,
                                     bool *coherent_out);
 void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                     bool coherent);
+int nv_rs_uvm_alloc_pt_bytes_for_dev(void *dev_ptr, size_t bytes, u64 *dma_out, void **cpu_out);
+void nv_rs_uvm_free_pt_bytes_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr, size_t bytes);
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out);
 void nv_rs_uvm_free_pt_page(void *cpu_ptr);
 int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
@@ -117,6 +119,7 @@ u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr);
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr);
 void nv_rs_uvm_fault_poll_start(void);
 void nv_rs_uvm_fault_poll_stop(void);
+void nv_rs_uvm_write64_in(void *cpu_ptr, size_t limit, u32 offset, u64 val);
 void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                bool coherent, u32 offset, u64 val);
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
@@ -283,6 +286,61 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
         }
     } else {
         free_page((unsigned long)cpu_ptr);
+    }
+}
+
+int nv_rs_uvm_alloc_pt_bytes_for_dev(void *dev_ptr, size_t bytes, u64 *dma_out, void **cpu_out)
+{
+    struct device *dev = dev_ptr;
+    dma_addr_t dma = 0;
+    void *cpu;
+    struct page *p;
+
+    if (!dma_out || !cpu_out || bytes == 0)
+        return -EINVAL;
+    if (bytes <= PAGE_SIZE) {
+        bool coherent = false;
+        return nv_rs_uvm_alloc_pt_page_for_dev(dev_ptr, dma_out, cpu_out, &coherent);
+    }
+    if (dev) {
+        cpu = dma_alloc_coherent(dev, bytes, &dma, GFP_KERNEL);
+        if (!cpu)
+            return -ENOMEM;
+        memset(cpu, 0, bytes);
+        *dma_out = (u64)dma;
+        *cpu_out = cpu;
+        return 0;
+    }
+    p = alloc_pages(GFP_KERNEL | __GFP_ZERO, get_order(bytes));
+    if (!p)
+        return -ENOMEM;
+    *dma_out = (u64)PFN_PHYS(page_to_pfn(p));
+    *cpu_out = page_address(p);
+    return 0;
+}
+
+void nv_rs_uvm_free_pt_bytes_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr, size_t bytes)
+{
+    struct device *dev = dev_ptr;
+    if (!cpu_ptr)
+        return;
+    if (bytes <= PAGE_SIZE) {
+        /* The coherent flag of the matching alloc is not carried through this
+         * helper; page-sized allocations normally take the streaming path. */
+        nv_rs_uvm_free_pt_page_for_dev(dev_ptr, cpu_ptr, dma_addr, false);
+        return;
+    }
+    if (dev)
+        dma_free_coherent(dev, bytes, cpu_ptr, (dma_addr_t)dma_addr);
+    else
+        __free_pages(virt_to_page(cpu_ptr), get_order(bytes));
+}
+
+void nv_rs_uvm_write64_in(void *cpu_ptr, size_t limit, u32 offset, u64 val)
+{
+    if (cpu_ptr && limit >= sizeof(u64) && (size_t)offset <= limit - sizeof(u64)) {
+        smp_wmb();
+        WRITE_ONCE(*(u64 *)((u8 *)cpu_ptr + offset), val);
     }
 }
 
@@ -682,6 +740,14 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
                 memcpy(&a0, buf, sizeof(a0));
             if (size >= 16)
                 memcpy(&a1, buf + 8, sizeof(a1));
+            if (cmd == 0x1b && size >= 0x30) {
+                u32 w[12];
+                int i;
+                for (i = 0; i < 12; i++)
+                    memcpy(&w[i], buf + i * 4, sizeof(u32));
+                pr_info("nvidia_rs: uvm 0x1b block %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                        w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11]);
+            }
             if (cmd == NV_RS_UVM_MAP_EXTERNAL_ALLOCATION) {
                 if (diagnostic.stage)
                     pr_info_ratelimited("nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x stage=%s gpu_minor=%d mapped_bytes=%llu requested_bytes=%llu\n",

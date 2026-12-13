@@ -405,8 +405,181 @@ impl Drop for LockGuard {
 }
 
 #[inline(always)]
+/// Resolves the 16-byte GPU UUID registered for `gpu_id` in the UVM registry.
+/// Caller holds `nv_rs_rm_api_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_uuid_for_id(gpu_id: u32) -> Option<[u8; 16]> {
+    unsafe { iface_mut().gpu_uuid_by_id(gpu_id) }
+}
+
 unsafe fn iface_mut() -> &'static mut UvmInterfaceRegistry {
     unsafe { &mut *ptr::addr_of_mut!(UVM_IFACE) }
+}
+
+/// Resolves the 16-byte GPU UUID for `gpu_id` (from the UVM registry or RM node facts).
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_uuid_by_id(
+    gpu_id: u32,
+    uuid_out: *mut [u8; 16],
+) -> bool {
+    unsafe {
+        if uuid_out.is_null() {
+            return false;
+        }
+        let _guard = LockGuard::acquire();
+        let uvm_uuid = iface_mut().gpu_uuid_by_id(gpu_id);
+        if let Some(uuid) = uvm_uuid.or_else(|| crate::rmapi_node::gpu_facts_uuid(gpu_id)) {
+            *uuid_out = uuid;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Master's UVM registry has no separate "removing" state: PCI removal is
+/// serialized by the GPU-owner teardown, which unregisters the GPU under the
+/// RM API lock instead of flagging it. Nothing to mark; kept so the C
+/// retained-backing notify path links unchanged (see MERGE-STATE.txt).
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_mark_gpu_removing(uuid: *const [u8; 16]) {
+    let _ = uuid;
+}
+
+/// NOT_SUPPORTED (returns 0): master's UVM registry does not track per-binding
+/// epochs, so no live BAR0 binding can be certified here. `0` is the
+/// fail-closed answer callers already treat as "do not publish".
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_bar0_epoch(
+    _uuid: *const [u8; 16],
+    _bar0_vaddr: u64,
+) -> u64 {
+    0
+}
+
+/// Returns `true` only when the GPU is inactive and its latest teardown
+/// confirmed full channel/runlist/PGRAPH hardware quiescence.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_is_quiesced(uuid: *const [u8; 16]) -> bool {
+    unsafe {
+        if uuid.is_null() {
+            return false;
+        }
+        let _guard = LockGuard::acquire();
+        match iface_mut().gpu_id_by_uuid(&*uuid) {
+            Some(gid) => crate::rmapi_node::is_gpu_confirmed_quiesced(gid),
+            None => false,
+        }
+    }
+}
+
+/// After confirmed GPU quiescence, releases registry slots whose hardware is
+/// gone: pending FB frees (no user can remain on a quiesced GPU) and
+/// retire-pending RM channels. Sysmem backings stay with the reclaim worker,
+/// which owns their unmap.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels(uuid: *const [u8; 16]) -> bool {
+    unsafe {
+        if uuid.is_null() {
+            return false;
+        }
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        let Some(gid) = iface.gpu_id_by_uuid(&*uuid) else {
+            return false;
+        };
+        if !crate::rmapi_node::is_gpu_confirmed_quiesced(gid) {
+            return false;
+        }
+        let _ = iface.reclaim_pending_fb_frees(|_, _| false);
+        crate::rmapi_node::purge_quiesced_retired_rm_channels(gid);
+        true
+    }
+}
+
+/// Returns `true` if `channel` is still tracked in `UVM_IFACE`, requiring the C
+/// bridge to quarantine its USERD/GPFIFO backing rather than freeing it.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_channel_is_retained(channel: u64) -> bool {
+    unsafe {
+        if channel == 0 {
+            return false;
+        }
+        let _guard = LockGuard::acquire();
+        iface_mut().channel_slot_index(channel).is_some()
+    }
+}
+
+/// Returns `true` if `channel` is tracked under `tsg` and not retiring.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_channel_is_live(channel: u64, tsg: u64) -> bool {
+    unsafe {
+        if channel == 0 || tsg == 0 {
+            return false;
+        }
+        let _guard = LockGuard::acquire();
+        iface_mut().channel_is_live(channel, tsg)
+    }
+}
+
+/// Resolves the GPU UUID owning `va_space` in the Rust UVM registry.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_vas_gpu_uuid(
+    va_space: u64,
+    uuid_out: *mut [u8; 16],
+) -> bool {
+    unsafe {
+        if uuid_out.is_null() {
+            return false;
+        }
+        let _guard = LockGuard::acquire();
+        match iface_mut().vas_gpu_uuid(va_space) {
+            Some(uuid) => {
+                *uuid_out = uuid;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Resolves the GPU UUID owning `tsg` in the Rust UVM registry.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_tsg_gpu_uuid(
+    tsg: u64,
+    uuid_out: *mut [u8; 16],
+) -> bool {
+    unsafe {
+        if uuid_out.is_null() {
+            return false;
+        }
+        let _guard = LockGuard::acquire();
+        match iface_mut().tsg_gpu_uuid(tsg) {
+            Some(uuid) => {
+                *uuid_out = uuid;
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -706,6 +879,68 @@ pub(crate) unsafe fn register_live_gv100(
             desc.dma_addressable_limit = limit;
         }
         let pma_base = (desc.fb_size_bytes / 2) & !0x1f_ffff;
+        let iface = iface_mut();
+        let _ = iface.add_probed_gpu(desc);
+        iface.set_gpu_pma_base(&uuid, pma_base);
+    }
+}
+
+
+/// Registers a live Maxwell (`GM107`-`GM206`) or Pascal (`GP100`-`GP108`) GPU in
+/// the RM<->UVM interface table from the probed chip profile and live topology.
+///
+/// # Safety
+/// Must be called while `nv_rs_rm_api_lock` is already held (identical to
+/// [`register_live_gv100`]).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn register_live_legacy(
+    gpu_id: u32,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    uuid: [u8; 16],
+    _pci_device_id: u32,
+    fb_size_bytes: u64,
+    ecc_enabled: bool,
+    pci_dev_cookie: usize,
+    bar0_vaddr: usize,
+    fault_ring_cpu: usize,
+    fault_ring_size: u32,
+    probed_topology: Option<nv_rs_core::uvm::interface_dispatch::LegacyGrTopology>,
+) {
+    unsafe {
+        use nv_rs_core::uvm::interface_dispatch::derive_legacy_chip_meta;
+        let meta = derive_legacy_chip_meta(profile, fb_size_bytes, probed_topology);
+        let mut desc = UvmGpuDescriptor::tesla_v100(uuid, 0, fb_size_bytes);
+        desc.uuid = uuid;
+        let mut n = 0;
+        for &b in meta.name {
+            if n < desc.name.len() {
+                desc.name[n] = b;
+                n += 1;
+            }
+        }
+        for slot in desc.name.iter_mut().skip(n) {
+            *slot = 0;
+        }
+        desc.family = meta.family;
+        desc.gpu_arch = meta.gpu_arch;
+        desc.gpu_implementation = meta.gpu_implementation;
+        desc.gpc_count = meta.topology.gpc_count;
+        desc.max_gpc_count = meta.topology.max_gpc_count;
+        desc.tpc_count = meta.topology.tpc_count;
+        desc.max_tpc_per_gpc_count = meta.topology.max_tpc_per_gpc_count;
+        desc.fb_size_bytes = fb_size_bytes;
+        desc.reserved_fb_bytes = meta.reserved_fb_bytes;
+        desc.ecc_enabled = ecc_enabled;
+        desc.pci_dev_cookie = pci_dev_cookie;
+        desc.dma_addressable_start = 0;
+        desc.dma_addressable_limit = meta.default_dma_limit;
+        desc.bar0_vaddr = bar0_vaddr;
+        desc.fault_ring_cpu = fault_ring_cpu;
+        desc.fault_ring_size = fault_ring_size;
+        desc.gpu_id = gpu_id;
+        let pma_base = (fb_size_bytes / 2) & !0x1f_ffff;
         let iface = iface_mut();
         let _ = iface.add_probed_gpu(desc);
         iface.set_gpu_pma_base(&uuid, pma_base);

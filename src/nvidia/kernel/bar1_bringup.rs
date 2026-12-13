@@ -1236,7 +1236,7 @@ pub(crate) fn run_runtime_hold(
         let startup = unsafe {
             crate::rmapi_node::activate_runtime(
                 pci,
-                main_ctx_size,
+                [main_ctx_size as u32, 0, 0],
                 mapped.unwrap_or(0),
                 if mapped.is_some() { map_bytes } else { 0 },
                 use_dynamic,
