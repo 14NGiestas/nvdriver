@@ -13164,6 +13164,12 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn note_schedule(&mut self, gpu: u32, group: u32, stage: u32) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.note_schedule(gpu, group, stage);
+        }
+    }
+
     fn rc_recover_preempt_timeout(
         &mut self,
         gpu: u32,
