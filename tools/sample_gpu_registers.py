@@ -23,7 +23,8 @@ REGISTERS = ((0x000100, 2), (0x000140, 2), (0x000200, 1), (0x002004, 1), (0x100c
              (0x10a100, 1), (0x10a240, 1), (0x087100, 1), (0x087240, 1), (0x409100, 1),
              (0x409240, 1), (0x41a100, 1), (0x41a240, 1), (0x002254, 1), (0x002270, 2),
              (0x002630, 1), (0x001700, 1), (0x100c80, 1), (0x100cb8, 2), (0x409800, 2),
-             (0x409840, 1), (0x409b00, 1), (0x10a040, 1), (0x087040, 1))
+             (0x409840, 1), (0x409b00, 1), (0x10a040, 1), (0x087040, 1),
+             (0x400100, 1), (0x409c18, 1))
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pci", required=True)
@@ -47,13 +48,26 @@ def main(argv=None) -> int:
     seen = {}
     samples = 0
     try:
-        descriptor = os.open(resource, os.O_RDONLY | os.O_SYNC)
+        descriptor = os.open(resource, os.O_RDONLY)
     except FileNotFoundError:
         raise SystemExit(f"{resource} does not exist: check --pci and that BAR0 is present")
     except OSError as exc:
         raise SystemExit(f"cannot open {resource}: {exc.strerror or exc}")
     try:
-        with mmap.mmap(descriptor, 0x1000000, mmap.MAP_SHARED, mmap.PROT_READ) as bar:
+        bar = None
+        last_error = None
+        for length in (0x1000000, 0x410000):
+            for flags in (mmap.MAP_SHARED, mmap.MAP_PRIVATE):
+                try:
+                    bar = mmap.mmap(descriptor, length, flags, mmap.PROT_READ)
+                    break
+                except OSError as exc:
+                    last_error = exc
+            if bar is not None:
+                break
+        if bar is None:
+            raise last_error or OSError("cannot map BAR0")
+        with bar:
             deadline = time.monotonic() + arguments.seconds
             while time.monotonic() < deadline:
                 for first, count in REGISTERS:
