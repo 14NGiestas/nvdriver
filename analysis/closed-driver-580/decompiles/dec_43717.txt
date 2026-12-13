@@ -1,0 +1,18 @@
+==== _nv043717rm ====
+entry 006c0a00
+
+long _nv043717rm(long param_1,undefined8 param_2)
+
+{
+  undefined4 uVar1;
+  long lVar2;
+  
+  uVar1 = _nv031448rm(param_2);
+  if (*(uint *)(param_1 + 0x90) < 2) {
+    return param_1;
+  }
+  lVar2 = _nv043718rm(param_1,uVar1);
+  return lVar2;
+}
+
+

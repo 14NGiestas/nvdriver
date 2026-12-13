@@ -1,0 +1,24 @@
+==== _nv059517rm ====
+entry 00bf6290
+
+undefined8 _nv059517rm(undefined8 param_1)
+
+{
+  long lVar1;
+  
+  if (DAT_0600bf00 == 0) {
+    _nv047869rm(0xe89599d,&DAT_01840000);
+    _nv046745rm(0x184);
+    return 0;
+  }
+  lVar1 = _nv016378rm();
+  if (lVar1 != 0) {
+    lVar1 = _nv043255rm(lVar1 + 8,param_1);
+    if (lVar1 != 0) {
+      return *(undefined8 *)(lVar1 + 8);
+    }
+  }
+  return 0;
+}
+
+
