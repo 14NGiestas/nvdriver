@@ -10739,6 +10739,14 @@ impl Engine for LiveEngine {
             nv_rs_bringup_note(self.pci, 0x524c_6100, self.rd32(0x40_0100));
             nv_rs_bringup_note(self.pci, 0x524c_6101, self.rd32(0x40_9c18));
             nv_rs_bringup_note(self.pci, 0x524c_6102, self.rd32(0x40_9100));
+            if let Some(ch) = self.tracked_channels.as_slice().first().copied() {
+                if let Some((_, _, _, instance, _, _, _)) =
+                    unsafe { crate::rmapi_node::channel_userd_by_id(self.gpu_id, ch) }
+                {
+                    nv_rs_bringup_note(self.pci, 0x524c_6103, self.pramin_read32(instance + 0x210));
+                    nv_rs_bringup_note(self.pci, 0x524c_6104, self.pramin_read32(instance + 0x214));
+                }
+            }
         }
         let count = self.gr_ctx_count.min(CONTEXT_BUFFERS);
         for (dst, src) in buffers.iter_mut().zip(self.gr_ctx_sizes.iter()).take(count) {
