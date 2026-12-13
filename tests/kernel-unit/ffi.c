@@ -61,6 +61,32 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev, void *cpu, uint64_t dma, bool coh
     (void)coherent;
     nv_rs_uvm_free_pt_page(cpu);
 }
+void nv_rs_uvm_write64_in(void *cpu, size_t limit, u32 offset, u64 val)
+{
+    if (cpu && limit >= sizeof(val) && offset <= limit - sizeof(val))
+        *(u64 *)((unsigned char *)cpu + offset) = val;
+}
+int nv_rs_uvm_alloc_pt_bytes_for_dev(void *dev, size_t bytes, u64 *dma, void **cpu)
+{
+    if (dev)
+        abort();
+    if (bytes <= 4096) {
+        bool coherent;
+        return nv_rs_uvm_alloc_pt_page_for_dev(dev, dma, cpu, &coherent);
+    }
+    *cpu = calloc(1, bytes);
+    *dma = (uintptr_t)*cpu;
+    return *cpu ? 0 : -ENOMEM;
+}
+void nv_rs_uvm_free_pt_bytes_for_dev(void *dev, void *cpu, u64 dma, size_t bytes)
+{
+    if (dev)
+        abort();
+    if (bytes <= 4096)
+        nv_rs_uvm_free_pt_page_for_dev(dev, cpu, dma, false);
+    else
+        free(cpu);
+}
 void *nv_rs_rmapi_kvzalloc(size_t bytes) { return calloc(1, bytes); }
 void nv_rs_rmapi_kvfree(void *ptr) { free(ptr); }
 
