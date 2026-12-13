@@ -10739,6 +10739,7 @@ impl Engine for LiveEngine {
             nv_rs_bringup_note(self.pci, 0x524c_6100, self.rd32(0x40_0100));
             nv_rs_bringup_note(self.pci, 0x524c_6101, self.rd32(0x40_9c18));
             nv_rs_bringup_note(self.pci, 0x524c_6102, self.rd32(0x40_9100));
+            nv_rs_bringup_note(self.pci, 0x524c_610b, self.rd32(0x2640));
             if let Some(ch) = self.tracked_channels.as_slice().first().copied() {
                 nv_rs_bringup_note(self.pci, 0x524c_6105, ch);
                 nv_rs_bringup_note(self.pci, 0x524c_6106, self.gpu_id);
