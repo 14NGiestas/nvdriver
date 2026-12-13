@@ -986,3 +986,12 @@ Located via the NVOC export (.rodata+0x4daa5d0: 0x801813, size 0x20, validator _
 - 2026-12-13: FECS CPUCTL 0x409100 reads 0x20 both during the hang and at teardown; stock only writes 0x2 at FECS start and never reads CPUCTL back, so 0x20 is likely the idle post-init state, not by itself the fault. Open question stays: why the channel context load never completes (PBDMA holds SET_OBJECT, no PGRAPH interrupt).
 - 2026-12-13: the stock trace shows NO PGRAPH INTR register traffic between 512.44 and 513.18 (the context creation/load window) - INTR registers are only written at init (510.72) and teardown (513.18). So the context-load completion in stock is not a host-visible PGRAPH interrupt; it is PBDMA/engine state that releases the held SET_OBJECT. Root stays: our GR context load never completes.
 - 2026-12-13: captured stock FE method stream (0x404488/0x40448c) right after the golden save at 512.470: headers 0x87bdb097,0x8786b097,0x878eb097,0x8796b097,...,0x87beb097 then data 0, then 0x8520b097... The low 16 bits are constant (0xb097) while bits 16-23 increment by 8 - the exact FE_METHOD_ADDR packing is not decoded; needs REA of the closed driver FE push path. Raw lines: awk window 512.47..512.70 on target/mmiotrace/stock-fifo-mmiotrace.txt.
+
+### Next-session plan (2026-12-13)
+
+Goal: why the channel GR context never loads (PBDMA holds SET_OBJECT).
+
+1. Follow SAFry76 steps (PR #856 comment 7614261974): sw_nonctx init, global buffers, scratch instance, FECS bind (3), replay, golden save (9), per-TSG copy with header words. Ours does these (474f notes fire); the open delta is image contents/header words and the per-TSG copy.
+2. Compare the per-TSG copy: TsgGrCtx / tsg_gr_ctxs in rmapi_engine (RAMIN +0x210/+0x214 = WFI ptr). Verify copy address/size/header words against stock (stock: no per-channel FECS method).
+3. If needed REA _nv033210rm (golden header word +0x1c) in the Ghidra full project (tools/ghidra/DecompileNamed.java).
+4. Hardware: after a change rerun target/run_ctx.sh and check for progress past the MC_SERVICE_INTERRUPTS wait (PGRAPH INTR 0, FECS error 0 today).
