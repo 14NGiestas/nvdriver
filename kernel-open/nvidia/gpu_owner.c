@@ -24,6 +24,12 @@
 #include "firmware_store.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
+#ifndef NV_RS_PCI_TEST_EDU
+extern bool nv_rs_rmapi_retry_incomplete_teardown(struct nv_rs_pci *pci);
+extern void nv_rs_gpu_reclaim_pascal_flush(struct nv_rs_pci *pci, bool teardown_ok, int pci_quiesce);
+extern bool nv_rs_uvm_bridge_gpu_uuid_by_id(u32 gpu_id, u8 *uuid_out);
+extern void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid);
+#endif
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
@@ -1291,8 +1297,21 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
+    /* Diagnostic notes flooded the kmsg ring and dropped the samples we needed
+     * (GM108 session, 2026-12-12): print each (code, value) pair once per ring. */
+    static u32 last_code[64];
+    static u32 last_value[64];
+    static unsigned pos;
+    unsigned i;
+
     if (!pci)
         return;
+    for (i = 0; i < 64; i++)
+        if (last_code[i] == code && last_value[i] == value)
+            return;
+    pos = (pos + 1) % 64;
+    last_code[pos] = code;
+    last_value[pos] = value;
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
 }
 void nv_rs_gsp_falcon_stop_error(struct nv_rs_pci *pci, u32 status)
@@ -1612,6 +1631,93 @@ void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *owner)
         misc_deregister(&owner->open_device);
         owner->open_registered = false;
     }
+}
+
+int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pci_dma,
+                                   u32 *gpu_id_inout, u8 *uuid_inout, bool *has_uuid_inout)
+{
+    int pci_quiesce = 0;
+#ifndef NV_RS_PCI_TEST_EDU
+    u32 post_gpu_id = U32_MAX;
+    u8 local_uuid[16];
+    bool have_uuid = false;
+    bool teardown_ok = false;
+#endif
+
+    if (!owner)
+        return 0;
+    nv_rs_gpu_mark_removed(owner->gpu);
+    if (owner->open_registered) {
+        misc_deregister(&owner->open_device);
+        owner->open_registered = false;
+    }
+    if (owner->registered) {
+        int error=nv_rs_gpu_registry_retire(owner->gpu,&owner->key);
+        if (error) {
+            /* A live slot may still reference this storage. Preserve its
+             * driver base rather than releasing an inconsistent registration. */
+            pr_err("nvidia_rs: retaining GPU after registry retirement error %d\n",error);
+            return 0;
+        }
+        owner->registered=false;
+    }
+    /* Registry entries have been unpublished. Abort new Rust operations and
+     * drain an existing sequence before PCI removal; no registry lock needed
+     * by a running sequence may be held here. Hardware quiescence is a separate
+     * prerequisite, not a consequence of this process-context mutex. */
+    wait_operation(owner);
+#ifndef NV_RS_PCI_TEST_EDU
+    if (owner->pci) {
+        teardown_ok = nv_rs_rmapi_retry_incomplete_teardown(owner->pci);
+        post_gpu_id = nv_rs_pci_gpu_id(owner->pci);
+    }
+#endif
+    {
+        int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
+        if (hbm_rc)
+            pr_err("nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n",
+                   hbm_rc);
+    }
+    if (check_pci_dma && owner->pci) {
+        if (nv_rs_pci_is_disconnected(owner->pci))
+            pci_quiesce = 2;
+        else if (nv_rs_pci_quiesce_dma(owner->pci) == 0)
+            pci_quiesce = 1;
+    }
+#ifndef NV_RS_PCI_TEST_EDU
+    if (owner->pci)
+        nv_rs_gpu_reclaim_pascal_flush(owner->pci, teardown_ok, pci_quiesce);
+#endif
+    nv_rs_pci_mark_removed(owner->pci);
+    unlock_operation(owner);
+#ifndef NV_RS_PCI_TEST_EDU
+    /* All in-flight first-open/runtime sequences on this owner have now drained,
+     * and owner->pci's BAR0 mapping is still live until nv_rs_gpu_release_driver().
+     * Resolve any UUID registered by a racing first-open and run a final remove
+     * notification so BAR0 cannot be republished into pci_iounmap(). */
+    if (has_uuid_inout && *has_uuid_inout && uuid_inout) {
+        memcpy(local_uuid, uuid_inout, sizeof(local_uuid));
+        have_uuid = true;
+    }
+    {
+        u32 resolved_id = (gpu_id_inout && *gpu_id_inout != U32_MAX) ? *gpu_id_inout : post_gpu_id;
+
+        if (gpu_id_inout && resolved_id != U32_MAX)
+            *gpu_id_inout = resolved_id;
+        if (!have_uuid && resolved_id != U32_MAX &&
+            nv_rs_uvm_bridge_gpu_uuid_by_id(resolved_id, local_uuid)) {
+            have_uuid = true;
+            if (uuid_inout)
+                memcpy(uuid_inout, local_uuid, sizeof(local_uuid));
+            if (has_uuid_inout)
+                *has_uuid_inout = true;
+        }
+    }
+    if (have_uuid)
+        nv_rs_uvm_notify_gpu_remove_uuid(local_uuid);
+#endif
+    nv_rs_gpu_release_driver(owner->gpu);
+    return pci_quiesce;
 }
 
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)

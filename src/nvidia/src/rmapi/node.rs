@@ -1817,6 +1817,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             None
         };
+        engine.note_va_map(space_id as u32, fixed_va.unwrap_or(0), avail);
         if let Some(va) = fixed_va {
             if (va & 0xfff) != 0 && (va & 0xfff) != pte_adjust {
                 return status::INVALID_ARGUMENT;

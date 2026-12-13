@@ -6462,6 +6462,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 Constructed::DeviceDefault => VaSpace::DEVICE_DEFAULT,
             })
     }
+    /// The page directory registered for an externally owned address space.
+    pub fn space_directory(
+        &self,
+        client: u32,
+        handle: u32,
+    ) -> Option<crate::rmapi::channel::PageDir> {
+        self.spaces
+            .iter()
+            .flatten()
+            .find(|entry| entry.client == client && entry.handle == handle)
+            .and_then(|entry| entry.directory)
+    }
+
     /// Whether the entries slab can accept another object entry.
     pub fn has_entry_room(&self) -> bool {
         self.entries.has_room()
@@ -6610,14 +6623,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 *slot = None;
             }
         }
-    }
-    /// Returns the page directory recorded for `(client, handle)`, if any.
-    pub fn space_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
-        self.spaces
-            .iter()
-            .flatten()
-            .find(|entry| entry.client == client && entry.handle == handle)
-            .and_then(|entry| entry.directory)
     }
     /// Resolves the SplitVAS/default page directory and owning GPU for `(client, va_space_handle)`,
     /// preserving `PageDir::sysmem` so callers never pass a sysmem root to VRAM walkers.
@@ -9164,9 +9169,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             device,
         };
         let (client, handle) = (object.client, object.handle);
+        if cmd == channel::CMD_SCHEDULE {
+            let kind_code = match entry.kind {
+                Kind::ChannelGroup => 1u32,
+                Kind::Channel => 2,
+                Kind::Device => 3,
+                Kind::Subdevice => 4,
+                _ => 9,
+            };
+            self.engine.note_schedule(entry.gpu_id, kind_code, 4);
+        }
         let st =
             match (entry.kind, cmd) {
                 (Kind::ChannelGroup, channel::CMD_SCHEDULE) => {
+                    self.engine.note_schedule(entry.gpu_id, 0xffff, 3);
                     classes
                         .channels
                         .schedule(&mut *self.engine, &view, client, handle, params)
@@ -11066,7 +11082,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_ARCH_INFO => arch_info(gpu, params),
             // 0x20801702 `_nv058224rm` [D]: NV2080_CTRL_CMD_MC_SERVICE_INTERRUPTS (4 bytes).
-            CMD_MC_SERVICE_INTERRUPTS => status::OK,
+            CMD_MC_SERVICE_INTERRUPTS => {
+                self.engine.service_mc_interrupts(entry.gpu_id);
+                status::OK
+            }
             // 0x20801703 `_nv058221rm` [D]: NV2080_CTRL_CMD_MC_GET_MANUFACTURER (4 bytes, GPU+0xcf0).
             CMD_MC_GET_MANUFACTURER => {
                 put(params, 0, 0x10de);
