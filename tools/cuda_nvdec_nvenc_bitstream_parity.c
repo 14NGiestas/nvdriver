@@ -127,10 +127,13 @@ typedef struct {
     uint32_t monoChromeEncoding;
     uint32_t frameFieldMode;
     uint32_t mvPrecision;
-    /* rcParams starts at offset 40: rateControlMode at +0 */
-    uint32_t rcParams[48];
-    /* encodeCodecConfig: 320 u32s */
-    uint32_t encodeCodecConfig[320];
+    /* Preserve the full preset across the query and initialization. The
+     * 11.1 codec union includes a tail of 64 pointers for both H.264 and HEVC. */
+    uint32_t rcParams[32];
+    struct {
+        uint32_t words[320];
+        void *pointers[64];
+    } encodeCodecConfig;
     uint32_t reserved[278];
     void    *reserved2[64];
 } NV_ENC_CONFIG_L;
@@ -156,14 +159,14 @@ typedef struct {
     uint32_t        enablePTD;
     uint32_t        flags; /* reportSliceOffsets/enableSubFrameWrite/etc */
     uint32_t        privDataSize;
-    uint32_t        reserved;
     void           *privData;
     NV_ENC_CONFIG_L *encodeConfig;
     uint32_t        maxEncodeWidth;
     uint32_t        maxEncodeHeight;
     uint32_t        maxMEHintCountsPerBlock[8]; /* 2 * 16 B */
-    uint32_t        tuningInfo;                 /* offset 0x88 in NVENC v11.1 */
-    uint32_t        reserved1[286];
+    uint32_t        tuningInfo;
+    uint32_t        bufferFormat;
+    uint32_t        reserved1[287];
     void           *reserved2[64];
 } NV_ENC_INITIALIZE_PARAMS_L;
 
@@ -493,33 +496,57 @@ static int cb_decode(void *user, void *pic_params) {
     return 1;
 }
 
-static uint8_t synthetic_luma(uint32_t x, uint32_t y, uint32_t width, uint32_t frame) {
+static uint8_t synthetic_nv12_sample(uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t frame) {
+    if (y >= height) {
+        if (x & 1u) return (uint8_t)(160u - ((y - height + frame * 8u) & 0x3fu));
+        return (uint8_t)(80u + ((x + frame * 12u) & 0x5fu));
+    }
     uint32_t block = (((x + frame * 16u) >> 4) ^ ((y + frame * 8u) >> 4)) & 1u;
     uint32_t value = 32u + (x * 120u) / width + (block ? 64u : 0u);
     return (uint8_t)(value > 235u ? 235u : value);
 }
 
-/* A lossy decoder can change individual pixels. Identify the moving pattern
- * by its nearest input frame over the active luma plane, ignoring pitch padding. */
-static int closest_synthetic_frame(const uint8_t *image, unsigned int pitch) {
-    uint64_t best_error = UINT64_MAX;
-    int best_frame = -1;
-    for (unsigned int frame = 0; frame < NUM_FRAMES; ++frame) {
-        uint64_t error = 0;
-        for (unsigned int y = 0; y < FRAME_H; ++y) {
-            for (unsigned int x = 0; x < FRAME_W; ++x) {
-                int diff = (int)image[(size_t)y * pitch + x] - synthetic_luma(x, y, FRAME_W, frame);
-                error += (unsigned int)(diff * diff);
+static unsigned int sample_error(uint8_t sample, uint8_t expected) {
+    int diff = sample - expected;
+    return (unsigned int)(diff * diff);
+}
+
+/* Find the nearest input pattern independently for Y, U and V. Otherwise
+ * correct luma can hide stale color. Each lossy chroma component must also
+ * match its input better than neutral chroma (128). Skip row padding. */
+static int matches_synthetic_frame(const uint8_t *image, unsigned int pitch, int slot) {
+    uint64_t errors[3][NUM_FRAMES] = {0};
+    uint64_t neutral[3] = {UINT64_MAX, 0, 0};
+    for (unsigned int y = 0; y < FRAME_H * 3 / 2; ++y) {
+        for (unsigned int x = 0; x < FRAME_W; ++x) {
+            unsigned int component = y < FRAME_H ? 0 : 1 + (x & 1u);
+            uint8_t sample = image[(size_t)y * pitch + x];
+            if (component) neutral[component] += sample_error(sample, 128);
+            for (unsigned int frame = 0; frame < NUM_FRAMES; ++frame) {
+                uint8_t ref = synthetic_nv12_sample(x, y, FRAME_W, FRAME_H, frame);
+                errors[component][frame] += sample_error(sample, ref);
             }
         }
-        if (error < best_error) {
-            best_error = error;
-            best_frame = (int)frame;
-        } else if (error == best_error) {
-            best_frame = -1;
+    }
+    for (unsigned int component = 0; component < 3; ++component) {
+        uint64_t best_error = neutral[component];
+        int best_frame = -1;
+        for (unsigned int frame = 0; frame < NUM_FRAMES; ++frame) {
+            uint64_t error = errors[component][frame];
+            if (error < best_error) {
+                best_error = error;
+                best_frame = (int)frame;
+            } else if (error == best_error) {
+                best_frame = -1;
+            }
+        }
+        if (best_frame != slot) {
+            fprintf(stderr, "NVDEC display slot %d does not match input %c (nearest=%d)\n",
+                    slot, "YUV"[component], best_frame);
+            return 0;
         }
     }
-    return best_frame;
+    return 1;
 }
 
 static int cb_display(void *user, CUVIDPARSERDISPINFO_L *disp) {
@@ -561,9 +588,7 @@ static int cb_display(void *user, CUVIDPARSERDISPINFO_L *disp) {
         st->last_err = r;
         return 0;
     }
-    int nearest = st->width == FRAME_W && st->height == FRAME_H ? closest_synthetic_frame(host, pitch) : -1;
-    if (nearest != st->disp_count) {
-        fprintf(stderr, "NVDEC display slot %d does not match its input frame (nearest=%d)\n", st->disp_count, nearest);
+    if (st->width != FRAME_W || st->height != FRAME_H || !matches_synthetic_frame(host, pitch, st->disp_count)) {
         free(host);
         st->last_err = -6;
         return 0;
@@ -587,18 +612,10 @@ static int cb_display(void *user, CUVIDPARSERDISPINFO_L *disp) {
 
 static void fill_synthetic_nv12(uint8_t *dst, uint32_t pitch, uint32_t w, uint32_t h, uint32_t frame_idx) {
     /* Deterministic gradient + moving checkerboard pattern */
-    for (uint32_t y = 0; y < h; y++) {
+    for (uint32_t y = 0; y < h + h / 2; y++) {
         uint8_t *row = dst + (size_t)y * pitch;
         for (uint32_t x = 0; x < w; x++) {
-            row[x] = synthetic_luma(x, y, w, frame_idx);
-        }
-    }
-    uint8_t *uv = dst + (size_t)h * pitch;
-    for (uint32_t y = 0; y < h / 2; y++) {
-        uint8_t *row = uv + (size_t)y * pitch;
-        for (uint32_t x = 0; x < w; x += 2) {
-            row[x]     = (uint8_t)(80u + ((x + frame_idx * 12u) & 0x5fu));
-            row[x + 1] = (uint8_t)(160u - ((y + frame_idx * 8u) & 0x3fu));
+            row[x] = synthetic_nv12_sample(x, y, w, h, frame_idx);
         }
     }
 }

@@ -42,6 +42,7 @@ extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
+extern void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced);
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
@@ -341,7 +342,8 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * nv_rs_gpu_owner_remove() retires PCI access. */
     {
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
-        int clean_err = nv_rs_gpu_pm_suspend_cleanup(nv_rs_pdev_gpu_id(pdev), true);
+        u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
+        int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
         if (stop_err)
             dev_warn(&pdev->dev,
                      "runtime worker teardown reported error during remove (%d)\n",
@@ -350,7 +352,22 @@ static void nv_rs_remove(struct pci_dev *pdev)
             dev_warn(&pdev->dev,
                      "final GSP/GA10x teardown reported error during remove (%d)\n",
                      clean_err);
+        /* A teardown that failed may have left the firmware able to keep writing through the
+         * ctxdmas it still owns.  Parked display buffers of this GPU must then not be returned to
+         * the allocator, including by the drain that runs when this module unloads. */
+        nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, clean_err == 0);
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    {
+        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+
+        if (lease) {
+            if (!nv_rs_rmapi_defer_pci_dma_unmap(lease))
+                nv_rs_rmapi_unmap_pci_dma(lease);
+            nv_rs_pci_put(lease);
+        }
+    }
+#endif
     nv_rs_gpu_owner_remove(owner);
     nv_rs_open_trace("remove-exit");
 }
@@ -1232,6 +1249,7 @@ int nv_rs_pci_driver_register(void)
     }
     error = nv_rs_platform_driver_register();
     if (error) {
+        nv_rs_rmapi_stop_backing_reclaim();
         pci_unregister_driver(&nv_rs_driver);
         nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
@@ -1243,6 +1261,7 @@ int nv_rs_pci_driver_register(void)
 }
 void nv_rs_pci_driver_unregister(void)
 {
+    nv_rs_rmapi_stop_backing_reclaim();
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
     nv_rs_acpi_power_exit();
@@ -1252,8 +1271,7 @@ void nv_rs_pci_driver_unregister(void)
     /* External GPU leases and active/unrestored GV100 P0/VOLT recovery slots
      * pin THIS_MODULE so rmmod returns -EBUSY until the same die rebinds with
      * verified restoration or completes a verified cold reset (a permanently
-     * removed die keeps the pin until host reboot). Base-only removal may still
-     * queue cleanup during exit; the owner queue waits for every pending
-     * timer/worker owner. */
+     * removed die keeps the pin until host reboot). PCI DMA also pins the module
+     * until the function is unbound and any retained DMA drains or disconnects. */
     nv_rs_gpu_owner_queue_destroy();
 }
