@@ -10309,15 +10309,25 @@ impl Engine for LiveEngine {
             return status::OK;
         }
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
-        match runlist_wait_loop(
-            || self.pci_read32_checked(eng_rl_reg),
-            || unsafe { nv_rs_os_busy_us(1) },
-        ) {
-            Ok(()) => {
-                self.runlist_pending[rl] = [false; 2];
-                status::OK
+        // The original waits on the runlist pending bit with the timeout record
+        // while servicing interrupts; the bare 50 ms poll returned 0x65.
+        let budget = self.rd32(0x1e0c);
+        let mut elapsed = 0u32;
+        loop {
+            let v = match self.pci_read32_checked(eng_rl_reg) {
+                Ok(v) => v,
+                Err(st) => return st,
+            };
+            if v == u32::MAX || elapsed >= budget {
+                return status::TIMEOUT;
             }
-            Err(st) => st,
+            if (v & (1 << 20)) == 0 {
+                self.runlist_pending[rl] = [false; 2];
+                return status::OK;
+            }
+            self.service_interrupts();
+            unsafe { nv_rs_os_busy_us(1000) };
+            elapsed = elapsed.saturating_add(1000);
         }
     }
 
