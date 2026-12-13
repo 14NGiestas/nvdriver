@@ -20,7 +20,8 @@ use nv_rs_core::uvm::va_space::{
     GpuProperties, KernelFile, Protection, QuarantineOutcome, RmUserObject, TreeHold, Vma,
     FILE_CHANNELS, FILE_RANGES,
 };
-use nv_rs_core::uvm::{mmu_v2, mmu_v3};
+use nv_rs_core::gpu::legacy_hal::mmu_v1;
+use nv_rs_core::uvm::{mmu_v1 as uvm_mmu_v1, mmu_v2, mmu_v3};
 
 unsafe extern "C" {
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
@@ -51,6 +52,7 @@ unsafe extern "C" {
         val: u64,
     );
     fn nv_rs_uvm_write32(cpu_ptr: *mut c_void, offset: u32, val: u32);
+    fn nv_rs_uvm_write64_in(cpu_ptr: *mut c_void, limit: usize, offset: u32, val: u64);
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
@@ -133,6 +135,8 @@ struct SysmemPageTree {
     gpu_id: u32,
     dev: *mut c_void,
     root_phys: u64,
+    /// MMU v1 (Maxwell/Pascal) big-page shift; 0 = not v1.
+    v1_big_shift: u8,
     /// Every table of the tree, the root first. A table stays until [`Self::destroy`], so a
     /// directory's child index ([`PtPage::children`]) never goes stale.
     pages: KernelVec<PtPage>,
@@ -166,6 +170,7 @@ impl SysmemPageTree {
             gpu_id: 0,
             dev: ptr::null_mut(),
             root_phys: 0,
+            v1_big_shift: 0,
             pages: KernelVec::new(),
             semaphore_pools: KernelVec::new(),
             unmapped: KernelVec::new(),
@@ -232,8 +237,12 @@ impl SysmemPageTree {
     }
 
     fn init(&mut self, token: u64, gpu_id: u32, rm_space_id: u64) -> bool {
+        let Ok(v1_shift) = v1_big_page_shift(gpu_id) else {
+            return false;
+        };
         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
         self.v3 = v3_tables(gpu_id);
+        self.v1_big_shift = v1_shift;
         if let Some(root) = self.alloc_page(0) {
             self.token = token;
             self.rm_space_id = rm_space_id;
@@ -248,6 +257,7 @@ impl SysmemPageTree {
                 unsafe { nv_rs_uvm_dev_put(self.dev) };
                 self.dev = ptr::null_mut();
             }
+            self.v1_big_shift = 0;
             false
         }
     }
@@ -272,7 +282,13 @@ impl SysmemPageTree {
 
     /// [`mmu_v2::dir_child_slots`], with the 512 entries a version 3 PDE3 has. The PDE4 root is made as level 0 too.
     fn child_slots(&self, level: u8) -> usize {
-        if self.v3 && level == 0 {
+        if self.v1_big_shift != 0 {
+            if level == 0 {
+                1usize << (40 - (usize::from(self.v1_big_shift) + 10))
+            } else {
+                0
+            }
+        } else if self.v3 && level == 0 {
             512
         } else {
             mmu_v2::dir_child_slots(level)
@@ -656,6 +672,49 @@ impl SysmemPageTree {
         )
     }
 
+    fn find_or_alloc_v1_small_pt(&mut self, pde_idx: u16) -> Option<usize> {
+        if let Some(i) = self.find_child(0, pde_idx) {
+            return Some(i);
+        }
+        if usize::from(pde_idx) >= self.children(0).len() {
+            return None;
+        }
+        let child = self.alloc_page(4)?;
+        if !mmu_v2::set_dir_child(self.children_mut(0), pde_idx, child) {
+            return None;
+        }
+        let slice = self.pages.as_slice();
+        let child_phys = slice[child].phys;
+        let root_cpu = slice[0].cpu;
+        let root_bytes = self.child_slots(0) * core::mem::size_of::<u32>();
+        let pde = mmu_v1::encode_pde_multi(mmu_v1::PdeMultiParams {
+            aperture_big: mmu_v1::PdeAperture::Invalid,
+            size: mmu_v1::PdeSize::Full,
+            addr_big: 0,
+            vol_big: false,
+            aperture_small: mmu_v1::PdeAperture::SysMemCoh,
+            vol_small: true,
+            addr_small: child_phys,
+        });
+        unsafe { nv_rs_uvm_write64_in(root_cpu, root_bytes, u32::from(pde_idx) * 8, pde) };
+        Some(child)
+    }
+
+    fn write_pte_4k_v1(&mut self, va: u64, pte: u64) -> bool {
+        if !self.active || self.v1_big_shift == 0 {
+            return false;
+        }
+        let Ok(walk) = mmu_v1::walk_va(va, self.v1_big_shift) else {
+            return false;
+        };
+        let Some(pt) = self.find_or_alloc_v1_small_pt(walk.pde_index as u16) else {
+            return false;
+        };
+        let page = &self.pages.as_slice()[pt];
+        unsafe { nv_rs_uvm_write64_in(page.cpu, 0x1000usize, walk.small_pte_index * 8, pte) };
+        true
+    }
+
     fn map_page_4k_kind(
         &mut self,
         va: u64,
@@ -665,6 +724,28 @@ impl SysmemPageTree {
         cached: bool,
         kind: u64,
     ) -> bool {
+        if self.v1_big_shift != 0 {
+            let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+                valid: true,
+                privilege: false,
+                read_only: prot == Protection::ReadOnly,
+                encrypted: false,
+                phys_addr: phys,
+                peer_id: 0,
+                volatile: !cached,
+                aperture: if is_video {
+                    mmu_v1::PteAperture::VideoMemory
+                } else {
+                    mmu_v1::PteAperture::SysMemCoh
+                },
+                lock: false,
+                kind: kind as u8,
+                comptagline: 0,
+                read_disable: false,
+                write_disable: prot == Protection::ReadOnly,
+            });
+            return self.write_pte_4k_v1(va, pte);
+        }
         self.write_pte_4k(
             va,
             mmu_v2::make_pte_4k_kind(phys, is_video, prot, cached, kind),
@@ -703,6 +784,17 @@ impl SysmemPageTree {
     /// the page is recorded for a later split.
     fn unmap_page_4k(&mut self, va: u64) {
         if !self.active {
+            return;
+        }
+        if self.v1_big_shift != 0 {
+            if let Ok(walk) = mmu_v1::walk_va(va, self.v1_big_shift) {
+                if let Some(pt) = self.find_child(0, walk.pde_index as u16) {
+                    let page = &self.pages.as_slice()[pt];
+                    unsafe {
+                        nv_rs_uvm_write64_in(page.cpu, 0x1000usize, walk.small_pte_index * 8, 0)
+                    };
+                }
+            }
             return;
         }
         let (_, _, _, i0, ip) = self.indices(va);
@@ -991,6 +1083,15 @@ fn v3_tables(gpu_id: u32) -> bool {
 #[cfg(nv_rs_edu_guest)]
 fn v3_tables(_gpu_id: u32) -> bool {
     false
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn v1_big_page_shift(gpu_id: u32) -> Result<u8, ()> {
+    unsafe { rmapi_node::maxwell_v1_big_page_shift(gpu_id) }
+}
+#[cfg(nv_rs_edu_guest)]
+fn v1_big_page_shift(_gpu_id: u32) -> Result<u8, ()> {
+    Ok(0)
 }
 
 static mut PAGE_TREES: KernelVec<SysmemPageTree> = KernelVec::new();
