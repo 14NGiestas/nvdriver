@@ -10787,6 +10787,27 @@ impl Engine for LiveEngine {
                 let ramfc_ac = self.pramin_read32(instance.address + 0xac);
                 self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
                 self.flush_bus();
+                unsafe {
+                    nv_rs_bringup_note(self.pci, 0x524c_610c, self.pramin_read32(instance.address + 0x210));
+                    nv_rs_bringup_note(self.pci, 0x524c_610d, self.pramin_read32(instance.address + 0x214));
+                    nv_rs_bringup_note(self.pci, 0x524c_610e, self.pramin_read32(instance.address + 0x200));
+                    nv_rs_bringup_note(self.pci, 0x524c_610f, self.pramin_read32(instance.address + 0x204));
+                }
+                let pdb_lo = self.pramin_read32(instance.address + 0x200);
+                if pdb_lo != u32::MAX {
+                    let pdb_phys = u64::from(pdb_lo & 0xffff_ff00) << 4;
+                    if let Some(big) = self.maxwell_v1_big_page_shift() {
+                        if let Ok(walk) = mmu_v1::walk_va(va, big) {
+                            let pde_addr = pdb_phys + u64::from(walk.pde_index) * 8;
+                            let pde_lo = self.pramin_read32(pde_addr);
+                            let pde_hi = self.pramin_read32(pde_addr + 4);
+                            unsafe {
+                                nv_rs_bringup_note(self.pci, 0x524c_6110, pde_lo);
+                                nv_rs_bringup_note(self.pci, 0x524c_6111, pde_hi);
+                            }
+                        }
+                    }
+                }
             }
         }
         status::OK
