@@ -10623,16 +10623,23 @@ impl Engine for LiveEngine {
         self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
         self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
         let mut preempted = false;
-        for _ in 0..50_000 {
+        // _nv028344rm: the original polls 0x2638 with the timeout record while
+        // servicing interrupts; a bare 50 ms poll returned 0x65 when the
+        // runlist preempt takes longer (engine stuck loading a context).
+        let budget = self.rd32(0x1e0c);
+        let mut elapsed = 0u32;
+        loop {
             let v = self.rd32(RUNLIST_PREEMPT_REG);
-            if v == u32::MAX {
+            if v == u32::MAX || elapsed >= budget {
                 break;
             }
             if (v & rl_bit) == 0 {
                 preempted = true;
                 break;
             }
-            unsafe { nv_rs_os_busy_us(1) };
+            self.service_interrupts();
+            unsafe { nv_rs_os_busy_us(1000) };
+            elapsed = elapsed.saturating_add(1000);
         }
         if !preempted {
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
