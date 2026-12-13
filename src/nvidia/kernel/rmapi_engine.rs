@@ -10767,6 +10767,13 @@ impl Engine for LiveEngine {
     ) -> NvStatus {
         for entry in entries {
             unsafe { nv_rs_bringup_note(self.pci, 0x524c_610a, u32::from(entry.buffer_id)) };
+            if entry.buffer_id == 0 {
+                unsafe {
+                    nv_rs_bringup_note(self.pci, 0x524c_6107, instance.address as u32);
+                    nv_rs_bringup_note(self.pci, 0x524c_6108, entry.gpu_virt_addr as u32);
+                    nv_rs_bringup_note(self.pci, 0x524c_6109, (entry.gpu_virt_addr >> 32) as u32);
+                }
+            }
             if entry.buffer_id == 0 && entry.gpu_virt_addr != 0 {
                 // Commit NV_RAMIN_ENGINE_WFI_PTR_LO/HI (0x210/0x214): `_nv027693rm`
                 // writes `(va & !0xfff) | 4` (VIRTUAL=4, VID_MEM=0) and `(va >> 32) & 0xff`,
