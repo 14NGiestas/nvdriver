@@ -10542,6 +10542,11 @@ impl Engine for LiveEngine {
                 unsafe { nv_rs_os_busy_us(1000) };
                 elapsed = elapsed.saturating_add(1000);
             };
+            if st != status::OK {
+                unsafe { nv_rs_bringup_note(self.pci, 0x524c5100, self.rd32(TSG_PREEMPT_REG)) };
+                unsafe { nv_rs_bringup_note(self.pci, 0x524c5101, self.rd32(0x2640)) };
+                unsafe { nv_rs_bringup_note(self.pci, 0x524c5102, self.rd32(0x2100)) };
+            }
             self.flush_bus();
             return st;
         }
