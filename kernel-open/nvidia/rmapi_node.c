@@ -10338,15 +10338,22 @@ static bool nv_rs_rmapi_console_mapped(struct pci_dev *pdev, u64 addr)
  * the firmware's screen_info where the kernel exports it (NV_CHECK_EXPORT_SYMBOL(screen_info); sysfb_primary_display
  * .screen on kernels that no longer export screen_info itself, NV_RS_FIRMWARE_SCREEN: a framebuffer console,
  * orig_video_isVGA > 1, whose base is NV_IS_CONSOLE_MAPPED on this GPU, whichever driver now owns it: efifb,
- * simplefb or simpledrm), then the resource tree: a child resource of the FB or IMEM BAR at the console address
+ * simplefb or simpledrm), then the resource tree: the first child resource of the FB or IMEM BAR, at a console address,
  * whose name ends in "fb" (efifb, vesafb, BOOTFB of the simple-framebuffer device). The registered fbdev list
  * (num_registered_fb, CONFIG_FB) that stock reads first is not. */
-static u8 nv_rs_rmapi_primary_device(struct pci_dev *pdev)
+bool nv_rs_rmapi_primary_vga(struct pci_dev *pdev)
+{
+    return (pci_resource_flags(pdev, PCI_ROM_RESOURCE) & IORESOURCE_ROM_SHADOW) == IORESOURCE_ROM_SHADOW;
+}
+
+/* nv_get_screen_info (615.71.09 nv.c:6484) without its first source: the firmware's screen_info when its console is
+ * NV_IS_CONSOLE_MAPPED on this GPU (size lfb_height * lfb_linelength, returned even when 0), otherwise the first child
+ * resource of the FB or IMEM BAR (615 nv.c:6620ff looks at that one only) that is NV_IS_CONSOLE_MAPPED and whose name
+ * ends in "fb" (resource_size). */
+u64 nv_rs_rmapi_console_size(struct pci_dev *pdev)
 {
     const int bars[2] = { nv_rs_pci_bar_index(pdev, 1), nv_rs_pci_bar_index(pdev, 2) };
     int i;
-    if ((pci_resource_flags(pdev, PCI_ROM_RESOURCE) & IORESOURCE_ROM_SHADOW) == IORESOURCE_ROM_SHADOW)
-        return 1;
 #ifdef NV_RS_FIRMWARE_SCREEN
     {
         const struct screen_info *si = NV_RS_FIRMWARE_SCREEN;
@@ -10357,25 +10364,26 @@ static u8 nv_rs_rmapi_primary_device(struct pci_dev *pdev)
                 base |= (u64)si->ext_lfb_base << 32;
 #endif
             if (nv_rs_rmapi_console_mapped(pdev, base))
-                return 1;
+                return (u64)si->lfb_height * (u64)si->lfb_linelength;
         }
     }
 #endif
     for (i = 0; i < 2; i++) {
-        struct resource *res;
-        resource_size_t want = pci_resource_start(pdev, bars[i]) + (i == 1 ? 0x1000000 : 0);
-        if (pci_resource_len(pdev, bars[i]) == 0)
+        const struct resource *res = pdev->resource[bars[i]].child;
+        size_t len;
+        if (!res || !res->name || !nv_rs_rmapi_console_mapped(pdev, res->start))
             continue;
-        for (res = pdev->resource[bars[i]].child; res; res = res->sibling) {
-            size_t len;
-            if (res->start != want || !res->name)
-                continue;
-            len = strlen(res->name);
-            if (len > 2 && !strcasecmp(res->name + len - 2, "fb"))
-                return 1;
-        }
+        len = strlen(res->name);
+        if (len > 2 && !strcasecmp(res->name + len - 2, "fb"))
+            return resource_size(res);
     }
     return 0;
+}
+
+/* rm_get_uefi_console_status (osapi.c:5632) is fbSize != 0. */
+static u8 nv_rs_rmapi_primary_device(struct pci_dev *pdev)
+{
+    return nv_rs_rmapi_primary_vga(pdev) || nv_rs_rmapi_console_size(pdev) != 0;
 }
 
 /* Lists the GPU on the control node and creates its device node

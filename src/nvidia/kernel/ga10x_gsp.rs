@@ -238,7 +238,11 @@ pub(crate) struct PciInfo {
     pub fhb_vendor_id: u16,
     pub fhb_subdevice_id: u16,
     pub fhb_subvendor_id: u16,
-    pub pad2: [u8; 6],
+    /// `nv->primary_vga` (nv-pci.c): the ROM resource is the shadowed boot VGA ROM.
+    pub primary_vga: u8,
+    pub pad2: [u8; 5],
+    /// `nv_get_screen_info`'s size of a firmware framebuffer console mapped on this GPU, 0 without one.
+    pub console_fb_size: u64,
 }
 
 // ---- logging: a static message and up to four values ----
@@ -5053,6 +5057,10 @@ impl Ga10xGsp {
             gpu_behind_bridge: info.behind_bridge != 0,
             is_passthru: info.is_passthru != 0,
             is_primary: primary,
+            console_mem_size: gsp_gmc::reserved_console_size(
+                info.console_fb_size,
+                info.primary_vga != 0,
+            ),
             driver_version: gsp_gmc::driver_version(),
             driver_changelist: gsp_gmc::driver_changelist(),
             registry: &REGISTRY_GMC,
