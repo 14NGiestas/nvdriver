@@ -9456,6 +9456,23 @@ static bool nv_rs_rmapi_plat_node_live(int gpu, unsigned int generation)
 
 #include "rmapi_plat_io.h"
 
+#if defined(NV_RS_PCI_TEST_EDU) && defined(NV_RS_EDU_FORCE_SCALAR_MMAP)
+#undef NV_RS_HAVE_VM_INSERT_PAGES
+#endif
+#if defined(NV_RS_PCI_TEST_EDU) && defined(NV_RS_HAVE_VM_INSERT_PAGES)
+/* Guest-only controls. The production build has no runtime toggle. */
+static bool nv_rs_guest_batch_pages = true;
+static bool nv_rs_guest_batch_fail;
+/* Sequential guest fixture only: remember scalar identities and counts,
+ * never a dereferenceable reference to retired backing. */
+static unsigned long nv_rs_guest_batch_retry_owner;
+static u64 nv_rs_guest_batch_retry_index;
+static int nv_rs_guest_batch_retry_refs[8];
+
+module_param_named(rmapi_guest_batch_pages, nv_rs_guest_batch_pages, bool, 0600);
+module_param_named(rmapi_guest_batch_fail, nv_rs_guest_batch_fail, bool, 0600);
+#endif
+
 /* Dynamic BAR1 user VMA tracking and synchronous cookie revocation:
  * prevents stale CPU VMAs or unconsumed mmap contexts from aliasing a
  * recycled BAR1 VA span after NV_ESC_RM_UNMAP_MEMORY / FREE / deactivate. */
@@ -10037,18 +10054,75 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     vma->vm_ops = &nv_rs_rmapi_vm_operations;
     /* NV_VMA_PRIVATE(vma) = at (580.178.04 nv-mmap.c:706); read by nv_rs_rmapi_area_alloc */
     vma->vm_private_data = alloc;
+#ifdef NV_RS_HAVE_VM_INSERT_PAGES
+    /* Master now batches all ordinary mappings. Preserve that policy on
+     * kernels exporting vm_insert_pages; retain the scalar compatibility
+     * path and the guest-only comparison/fault controls. */
+#ifdef NV_RS_PCI_TEST_EDU
+    if (READ_ONCE(nv_rs_guest_batch_pages)) {
+#else
     {
-        unsigned long remaining = (unsigned long)pages;
-        u64 cur = mapping.page_index;
-        while (remaining > 0) {
-            unsigned long nr = remaining;
-            int rc = vm_insert_pages(vma, address, &alloc->pages[cur], &nr);
-            unsigned long done = remaining - nr;
-            cur += done;
-            address += done * PAGE_SIZE;
-            remaining = nr;
-            if (rc)
+#endif
+        unsigned long remaining = pages;
+        int rc;
+#ifdef NV_RS_PCI_TEST_EDU
+        if (pages >= ARRAY_SIZE(nv_rs_guest_batch_retry_refs) &&
+            READ_ONCE(nv_rs_guest_batch_fail)) {
+            /* Simulate an error after real insertion of a prefix. The
+             * mmap unwind must release those page references, not retry. */
+            unsigned long prefix = 8;
+            unsigned int n;
+            WRITE_ONCE(nv_rs_guest_batch_fail, false);
+            if (nv_rs_guest_batch_retry_owner) {
+                pr_err("NV_RS_VM_FAIL batch retry not consumed\n");
                 return -EAGAIN;
+            }
+            for (n = 0; n < ARRAY_SIZE(nv_rs_guest_batch_retry_refs); ++n)
+                nv_rs_guest_batch_retry_refs[n] =
+                    page_count(alloc->pages[mapping.page_index + n]);
+            rc = vm_insert_pages(vma, address,
+                                 &alloc->pages[mapping.page_index], &prefix);
+            if (rc || prefix)
+                pr_err("NV_RS_VM_FAIL batch prefix insertion\n");
+            else {
+                nv_rs_guest_batch_retry_index = mapping.page_index;
+                nv_rs_guest_batch_retry_owner = (unsigned long)file;
+                pr_info("NV_RS_VM_BATCH_PARTIAL_FAIL\n");
+            }
+            return -EAGAIN;
+        }
+        if (pages >= ARRAY_SIZE(nv_rs_guest_batch_retry_refs) &&
+            nv_rs_guest_batch_retry_owner == (unsigned long)file &&
+            nv_rs_guest_batch_retry_index == mapping.page_index) {
+            unsigned int n;
+            nv_rs_guest_batch_retry_owner = 0;
+            for (n = 0; n < ARRAY_SIZE(nv_rs_guest_batch_retry_refs); ++n) {
+                if (page_count(alloc->pages[mapping.page_index + n]) !=
+                    nv_rs_guest_batch_retry_refs[n]) {
+                    pr_err("NV_RS_VM_FAIL batch prefix reference leak\n");
+                    return -EAGAIN;
+                }
+            }
+            pr_info("NV_RS_VM_BATCH_REFS_RESTORED\n");
+        }
+#endif
+        rc = vm_insert_pages(vma, address, &alloc->pages[mapping.page_index],
+                             &remaining);
+        /* The mmap caller tears down any partial insertion. Do not
+         * replay the same address range or release the file's allocation. */
+        if (rc || remaining)
+            return -EAGAIN;
+        return 0;
+    }
+#endif
+    {
+        u64 index;
+
+        for (index = mapping.page_index; index < mapping.page_index + pages; index++) {
+            /* On failure the caller removes the area and with it the pages inserted so far. */
+            if (vm_insert_page(vma, address, alloc->pages[index]))
+                return -EAGAIN;
+            address += PAGE_SIZE;
         }
     }
     return 0;
@@ -11569,6 +11643,13 @@ int nv_rs_rmapi_node_init(void)
         kvfree(state);
         return -ENOMEM;
     }
+#ifdef NV_RS_PCI_TEST_EDU
+#ifdef NV_RS_HAVE_VM_INSERT_PAGES
+    pr_info("NV_RS_VM_PAGE_BATCH_CAPABILITY 1\n");
+#else
+    pr_info("NV_RS_VM_PAGE_BATCH_CAPABILITY 0\n");
+#endif
+#endif
     result = nv_rs_rmapi_init(state);
     if (result) {
         destroy_workqueue(nv_rs_ext_release_wq);
