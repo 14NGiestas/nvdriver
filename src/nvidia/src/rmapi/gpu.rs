@@ -2776,6 +2776,9 @@ pub struct GpuFacts {
     pub live_ecc_baseline_set: bool,
     pub live_ecc_base_sbe: [u16; 16],
     pub live_ecc_base_dbe: [u16; 16],
+    /// Live PCIe Link Capabilities & Link Control/Status read from PCIe config space
+    /// for pre-GSP GPUs (`0x2080_1802` / `0x2080_1823`). `None` falls back to static defaults.
+    pub pcie_link_caps: Option<crate::gpu::cpu_rm_info::LinkCaps>,
     pub props: GpuProps,
     /// `PDB_PROP_GPU_PRIMARY_DEVICE` (the BOOT_MASTER bit of `NV0000_CTRL_GPU_ID_INFO`): the boot VGA device or
     /// the GPU of a firmware framebuffer console, as the PCI adapter found it.
@@ -3056,6 +3059,7 @@ impl GpuFacts {
             live_ecc_baseline_set: false,
             live_ecc_base_sbe: [core::hint::black_box(0); 16],
             live_ecc_base_dbe: [core::hint::black_box(0); 16],
+            pcie_link_caps: None,
             props: GpuProps::new(),
         }
     }
@@ -3768,10 +3772,32 @@ pub fn gpu_info_v2_with_pdi_and_gemini(
     status::OK
 }
 
-fn bus_info_lookup(gpu_id: u32, family: Option<ArchFamily>, idx: u32) -> Option<u32> {
+/// Encodes `NV2080_CTRL_BUS_INFO_INDEX_PCIE_GEN_INFO` (`0x2d`) matching 580.178.04
+/// `_nv017456rm`: bits `[23:20]` = GPU max gen - 1, `[19:16]` = current gen - 1,
+/// `[15:12]` = GPU cap max gen - 1 (each nibble `0 = Gen1 .. 5 = Gen6`).
+fn pcie_gen_info_from_caps(caps: cpu_rm_info::LinkCaps) -> Option<u32> {
+    let gpu_max = caps.gpu & 0xf;
+    let cur = (caps.gpu_ctrl_status >> 16) & 0xf;
+    if !(1..=6).contains(&gpu_max) || !(1..=6).contains(&cur) {
+        return None;
+    }
+    Some(((gpu_max - 1) << 20) | ((cur - 1) << 16) | ((gpu_max - 1) << 12))
+}
+
+fn bus_info_lookup(
+    gpu_id: u32,
+    family: Option<ArchFamily>,
+    link_caps: Option<cpu_rm_info::LinkCaps>,
+    idx: u32,
+) -> Option<u32> {
     let domain = gpu_id >> 16;
     let bus = (gpu_id >> 8) & 0xff;
     let slot = gpu_id & 0xff;
+    if let Some(caps) = link_caps {
+        if cpu_rm_info::bus_info_needs_link_caps(idx) {
+            return cpu_rm_info::bus_info(idx, caps);
+        }
+    }
     Some(match idx {
         0x0 => 3,           // PCIe
         0x2 => 0,           // CAPS
@@ -3782,27 +3808,34 @@ fn bus_info_lookup(gpu_id: u32, family: Option<ArchFamily>, idx: u32) -> Option<
         | cpu_rm_info::BUS_INFO_INDEX_NONCOHERENT_DMA_FLAGS => {
             return cpu_rm_info::bus_info(idx, cpu_rm_info::LinkCaps::default());
         }
-        0xf => bus,          // BUS_NUMBER
-        0x10 => slot,        // DEVICE_NUMBER
-        0x2c => domain,      // DOMAIN_NUMBER
-        0x2d => 0x0022_2000, // PCIE_GEN_INFO
+        0xf => bus,     // BUS_NUMBER
+        0x10 => slot,   // DEVICE_NUMBER
+        0x2c => domain, // DOMAIN_NUMBER
+        0x2d => link_caps
+            .and_then(pcie_gen_info_from_caps)
+            .unwrap_or(0x0022_2000), // PCIE_GEN_INFO
         _ => return cpu_rm_info::bus_gart_info(idx, family),
     })
 }
 
 /// 0x20801823 `NV2080_CTRL_CMD_BUS_GET_INFO_V2` (`_nv057427rm` -> `_nv029319rm` [D], 420 bytes).
 pub fn bus_info_v2(gpu_id: u32, params: &mut [u8]) -> NvStatus {
-    bus_info_v2_for_family(gpu_id, None, params)
+    bus_info_v2_for_family(gpu_id, None, None, params)
 }
 
-fn bus_info_v2_for_family(gpu_id: u32, family: Option<ArchFamily>, params: &mut [u8]) -> NvStatus {
+fn bus_info_v2_for_family(
+    gpu_id: u32,
+    family: Option<ArchFamily>,
+    link_caps: Option<cpu_rm_info::LinkCaps>,
+    params: &mut [u8],
+) -> NvStatus {
     let count = get(params, 0) as usize;
     if count == 0 || count > 0x33 {
         return status::INVALID_ARGUMENT;
     }
     for i in 0..count {
         let idx = get(params, 4 + 8 * i);
-        let Some(val) = bus_info_lookup(gpu_id, family, idx) else {
+        let Some(val) = bus_info_lookup(gpu_id, family, link_caps, idx) else {
             return status::INVALID_ARGUMENT;
         };
         put(params, 8 + 8 * i, val);
@@ -3822,13 +3855,14 @@ fn legacy_caps_table<'a>(params: &[u8], nested: &'a mut [u8], size: usize) -> Op
 /// `count * 8` nested list of `(index, data)` pairs).
 #[inline(never)]
 pub fn bus_info_v1(gpu_id: u32, params: &[u8], nested: &mut [u8]) -> NvStatus {
-    bus_info_v1_for_family(gpu_id, None, params, nested)
+    bus_info_v1_for_family(gpu_id, None, None, params, nested)
 }
 
 #[inline(never)]
 fn bus_info_v1_for_family(
     gpu_id: u32,
     family: Option<ArchFamily>,
+    link_caps: Option<cpu_rm_info::LinkCaps>,
     params: &[u8],
     nested: &mut [u8],
 ) -> NvStatus {
@@ -3842,7 +3876,7 @@ fn bus_info_v1_for_family(
     }
     for i in 0..count {
         let idx = get(nested, 8 * i);
-        let Some(val) = bus_info_lookup(gpu_id, family, idx) else {
+        let Some(val) = bus_info_lookup(gpu_id, family, link_caps, idx) else {
             return status::NOT_SUPPORTED;
         };
         put(nested, 8 * i + 4, val);
@@ -11130,9 +11164,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_BUS_INFO | CMD_BUS_INFO_V2 => {
                 let family = ArchFamily::from_boot42_arch(gpu.arch()[0] >> 4);
                 if method.id == CMD_BUS_INFO_V2 {
-                    bus_info_v2_for_family(entry.gpu_id, family, params)
+                    bus_info_v2_for_family(entry.gpu_id, family, gpu.pcie_link_caps, params)
                 } else {
-                    bus_info_v1_for_family(entry.gpu_id, family, params, self.nested)
+                    bus_info_v1_for_family(
+                        entry.gpu_id,
+                        family,
+                        gpu.pcie_link_caps,
+                        params,
+                        self.nested,
+                    )
                 }
             }
             CMD_BIOS_INFO => crate::rmapi::nvml_ctrl::bios_info_v1_with_version(
@@ -11631,7 +11671,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         0x0004_0000 => (0x8, 0x0001_a5e0, 0x11, 0x0001_a5e0), // UTILSCLK 108 MHz
                         0x0008_0000 => (0x8, 0x0008_3d60, 0x07, 0x0008_3d60), // PWRCLK 540 MHz
                         0x0010_0000 => (0x0, gpu.live_nvd_khz, 0x00, 0x0000_0000), // NVDCLK
-                        0x0020_0000 => (0x0, 0x0000_0003, 0x00, 0x0000_0003), // PCIEGENCLK Gen3
+                        0x0020_0000 => {
+                            let pcie_gen = gpu
+                                .pcie_link_caps
+                                .and_then(|c| {
+                                    let g = (c.gpu_ctrl_status >> 16) & 0xf;
+                                    (1..=6).contains(&g).then_some(g)
+                                })
+                                .unwrap_or(3);
+                            (0x0, pcie_gen, 0x00, pcie_gen) // PCIEGENCLK
+                        }
                         _ => (0, 0, 0, 0),
                     };
                     put(params, base, flags);
