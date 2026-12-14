@@ -1538,6 +1538,10 @@ impl Ga10xGsp {
         }
     }
 
+    pub(crate) fn provenance_enabled(&self) -> bool {
+        self.provenance_id != 0
+    }
+
     fn observe_aux(&self, role: u32, source: u32, bytes: &[u8]) {
         if self.provenance_id == 0 { return; }
         // Observation only; never change the existing preparation result.

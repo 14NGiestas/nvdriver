@@ -1707,40 +1707,43 @@ impl Ga10xGpu {
         self.num_engines = 0;
         let mut count = 0usize;
         let mut base = 0u32;
-        for _ in 0..4 {
+        let diagnostic = unsafe { (*self.gsp).provenance_enabled() };
+        for page_index in 0..4 {
             let b = p.get();
             fw::zero(b);
             fw::wr32(b, 0, base).map_err(|_| EINVAL)?;
             self.internal_control(0x2080_1112, &mut b[..len])?;
-            let n = fw::rd32(b, 4).unwrap_or(0).min(32);
-            for i in 0..n as usize {
-                let e = entries_off + stride * i;
-                let t = fw::rd32(b, e + eng_off).unwrap_or(u32::MAX);
-                let rl = fw::rd32(b, e + rl_off).unwrap_or(0);
-                if (t as usize) < self.runlist.len() {
-                    self.runlist[t as usize] = rl as u8;
-                    self.runlist_valid[t as usize] = true;
+            let page = nv_rs_core::gpu::gsp_device_info::apply_runlist_page(
+                b, nv_rs_core::gpu::gsp_device_info::PageLayout {
+                    stride, entries_offset: entries_off, engine_offset: eng_off, runlist_offset: rl_off,
+                }, &mut self.runlist, &mut self.runlist_valid, &mut self.engines, &mut count,
+            );
+            if diagnostic {
+                if page.reported != page.consumed || page.missing_header_fields != 0
+                    || page.incomplete_entries != 0 || page.wide_ids != 0
+                {
+                    ga10x_gsp::note(self.pci,
+                        b"runlist decode (base, reported, incomplete entries, wide ids)\0",
+                        u64::from(base), u64::from(page.reported),
+                        u64::from(page.incomplete_entries), u64::from(page.wide_ids));
                 }
-                if count < self.engines.len() && stride >= 36 {
-                    // Tail layout invariant across 580 (100 B), 615 (104 B), 620/621 (108 B):
-                    // pbdmaIds[2] at stride-36, pbdmaFaultIds[2] at stride-28,
-                    // numPbdmas at stride-20, engineName[16] at stride-16.
-                    let pbdma0 = fw::rd32(b, e + stride - 36).unwrap_or(0);
-                    let pbdma1 = fw::rd32(b, e + stride - 32).unwrap_or(0);
-                    let num_pbdmas = fw::rd32(b, e + stride - 20).unwrap_or(0);
-                    self.engines[count] = nv_rs_core::gpu::kchan::DeviceInfoEngine {
-                        rm_engine_type: t,
-                        runlist: rl,
-                        pbdma: [pbdma0, pbdma1],
-                        num_pbdmas,
-                    };
-                    count += 1;
+                if page.outside_model != 0 || page.overwritten != 0 || page.missing_header_fields != 0 {
+                    ga10x_gsp::note(self.pci,
+                        b"runlist projection (base, outside model, overwritten, missing header fields)\0",
+                        u64::from(base), u64::from(page.outside_model),
+                        u64::from(page.overwritten), u64::from(page.missing_header_fields));
                 }
             }
-            if fw::rd8(b, 8).unwrap_or(0) == 0 {
+            if diagnostic && page.more && (page.consumed == 0 || page_index == 3) {
+                ga10x_gsp::note(self.pci,
+                    b"runlist pagination (base, consumed, page, limit reached)\0",
+                    u64::from(base), u64::from(page.consumed), page_index as u64,
+                    u64::from(page_index == 3));
+            }
+            if !page.more {
                 break;
             }
-            base += n;
+            base += page.consumed;
         }
         self.num_engines = count;
         ga10x_gsp::note(
