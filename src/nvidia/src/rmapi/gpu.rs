@@ -2819,6 +2819,8 @@ pub struct GpuProps {
     pub simulation: [bool; 5],
     /// GPU+0xd38, the fourth field of 0x20801701. No attach routine writes it.
     pub subrevision: u8,
+    /// GPU+0x52fc, reported by _nv057667rm for FB_INFO index 0x24.
+    pub cache_only_mode: bool,
     /// GPU+0x541f, the reply of 0x20808162 on GV100.
     pub byte_541f: u8,
     /// GPU+0x6d66.., the replies of 0x20808159.
@@ -2883,6 +2885,7 @@ impl GpuProps {
             passthru: false,
             simulation: [false; 5],
             subrevision: 0,
+            cache_only_mode: false,
             byte_541f: 0,
             byte_table: [0; BYTE_TABLE_ENTRIES],
             compute_mode_rules: 0,
@@ -3925,6 +3928,7 @@ fn fb_info_index_val(
     bar1_avail_kib: u32,
     bar1_max_contig_kib: u32,
     topology: Option<FbTopology>,
+    cache_only_mode: Option<bool>,
     idx: u32,
 ) -> Result<u32, NvStatus> {
     let val = match idx {
@@ -3971,6 +3975,8 @@ fn fb_info_index_val(
             Some(t) => t.lts_count,
             None => return Err(status::NOT_SUPPORTED),
         },
+        // The geometry-only helpers have no OBJGPU to query.
+        0x24 => u32::from(cache_only_mode.ok_or(status::INVALID_ARGUMENT)?),
         0x2b => match topology {
             Some(t) => t.ltc_mask,
             None => return Err(status::NOT_SUPPORTED),
@@ -4075,6 +4081,7 @@ fn dispatch_fb_info<A: RmAlloc>(
                 fb_info_v1_with_stats(
                     bars,
                     fb_topology_for_gpu(gpu, gpu.fb_geo),
+                    Some(gpu.props.cache_only_mode),
                     usable_vram,
                     explicit_heap,
                     used,
@@ -4138,6 +4145,7 @@ pub fn fb_info_v2_with_heap(
         None,
         None,
         Some(fb_topology_from_geometry(FbGeometry::gv100_default())),
+        None,
         params,
     )
 }
@@ -4204,6 +4212,7 @@ fn fb_info_v2_for_gpu_with_explicit_heap_and_stats(
         heap_stats,
         bar1_stats,
         topology,
+        Some(gpu.props.cache_only_mode),
         params,
     )
 }
@@ -4218,6 +4227,7 @@ fn fb_info_v2_with_arch_heap_opt(
     heap_stats: Option<(u64, u64, u64)>,
     bar1_stats: Option<(u64, u64)>,
     topology: Option<FbTopology>,
+    cache_only_mode: Option<bool>,
     params: &mut [u8],
 ) -> NvStatus {
     let count = get(params, 0) as usize;
@@ -4259,6 +4269,7 @@ fn fb_info_v2_with_arch_heap_opt(
             bar1_avail_kib,
             bar1_max_contig_kib,
             topology,
+            cache_only_mode,
             idx,
         ) {
             Ok(val) => put(params, 8 + 8 * i, val),
@@ -4284,6 +4295,7 @@ pub fn fb_info_v1_with_usable(
     fb_info_v1_with_stats(
         bars,
         Some(fb_topology_from_geometry(FbGeometry::gv100_default())),
+        None,
         usable_vram_bytes,
         None,
         allocated_vram_bytes,
@@ -4299,6 +4311,7 @@ pub fn fb_info_v1_with_usable(
 fn fb_info_v1_with_stats(
     bars: &PciBars,
     topology: Option<FbTopology>,
+    cache_only_mode: Option<bool>,
     usable_vram_bytes: u64,
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
@@ -4349,6 +4362,7 @@ fn fb_info_v1_with_stats(
             bar1_avail_kib,
             bar1_max_contig_kib,
             topology,
+            cache_only_mode,
             idx,
         ) {
             Ok(val) => put(nested, 4 + 8 * i, val),
