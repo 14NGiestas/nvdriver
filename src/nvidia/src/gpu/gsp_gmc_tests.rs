@@ -972,3 +972,23 @@ fn reserved_console_size_is_the_stock_console_reservation() {
     assert_eq!(reserved_console_size(1, false), 0x1_0000);
     assert_eq!(reserved_console_size(0x1_0001, true), 0x2_0000);
 }
+
+#[test]
+fn zero_fb_address_region_is_the_hal_default() {
+    use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
+    // g_mem_mgr_nvoc.c (615.71.09): TU102..TU117, GA102..GA107, AD102..AD107
+    for f in [F::Tu10x, F::Tu11x, F::Ga10x, F::Ad10x] {
+        assert!(reserve_zero_fb_addr_as_region(f), "{f:?}");
+    }
+    for f in [
+        F::Null,
+        F::Ga100,
+        F::Gh100,
+        F::Gb10x,
+        F::Gb20x,
+        F::Gb10y,
+        F::Gb20y,
+    ] {
+        assert!(!reserve_zero_fb_addr_as_region(f), "{f:?}");
+    }
+}

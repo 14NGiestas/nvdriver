@@ -5066,6 +5066,7 @@ impl Ga10xGsp {
                 info.console_fb_size,
                 info.primary_vga != 0,
             ),
+            reserve_zero_fb_addr_as_region: gsp_gmc::reserve_zero_fb_addr_as_region(self.fw_family),
             driver_version: gsp_gmc::driver_version(),
             driver_changelist: gsp_gmc::driver_changelist(),
             registry: &REGISTRY_GMC,
