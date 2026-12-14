@@ -2498,18 +2498,13 @@ pub(crate) unsafe fn update_live_telemetry(
             let _ = nv_rs_pci_read32(pci, off, &mut v);
             v
         };
-        let raw_temp = rd(0x2_0400);
-        if (raw_temp >> 20) != 0xbad && raw_temp != u32::MAX {
-            let c = (raw_temp & 0x1ff) as i32;
-            if (1..=125).contains(&c) {
-                f.temp_celsius = c;
-            } else {
-                // Fail-safe (#141): clear stale temperature when sensor reading is out of range.
-                f.temp_celsius = 0;
-            }
-        } else {
-            f.temp_celsius = 0;
-        }
+        // Fail-safe (#141): no usable reading clears a stale temperature.
+        let sensor = nv_rs_core::gpu::thermal_power::DieSensor::for_pmc_boot0(f.boot0);
+        f.temp_celsius =
+            nv_rs_core::gpu::thermal_power::die_temperature_celsius(sensor, |reg| {
+                rd(u64::from(reg))
+            })
+            .unwrap_or(0);
         let read_nafll_khz = |reg: u64| -> Option<u32> {
             let v = rd(reg);
             if (v >> 20) == 0xbad || v == u32::MAX {
@@ -6949,13 +6944,31 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i3
 pub extern "C" fn nv_rs_rmapi_attach_register_count() -> u32 {
     ATTACH_REGISTERS.len() as u32
 }
-/// BAR0 offset of attach register `index`, or `u32::MAX`.
+/// BAR0 offset of attach register `index` of the GPU behind `minor`
+/// (`Node::gpu_attach_register`: the temperature entry is the chip's sensor), or `u32::MAX`.
+/// `*optional` (when not null) is whether a failed read of it may be passed on as all ones
+/// (`node::attach_register_optional`) instead of leaving the snapshot unpublished.
+///
+/// # Safety
+/// As for `nv_rs_rmapi_gpu_open`; `optional` is null or writable.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_rmapi_attach_register(index: u32) -> u32 {
-    ATTACH_REGISTERS
-        .get(index as usize)
-        .copied()
-        .unwrap_or(u32::MAX)
+pub unsafe extern "C" fn nv_rs_rmapi_attach_register(
+    node: *mut Node,
+    minor: u32,
+    index: u32,
+    optional: *mut bool,
+) -> u32 {
+    unsafe {
+        if !optional.is_null() {
+            optional.write(node::attach_register_optional(index as usize));
+        }
+        if !valid(node) {
+            return u32::MAX;
+        }
+        (&*node)
+            .gpu_attach_register(minor, index as usize)
+            .unwrap_or(u32::MAX)
+    }
 }
 
 /// Whether the attach registers of the GPU behind `minor` are still to be read.
