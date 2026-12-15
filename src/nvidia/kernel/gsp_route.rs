@@ -55,6 +55,19 @@ unsafe extern "C" {
     fn nv_rs_unlock_nvenc_sessions() -> bool;
     #[cfg(not(test))]
     fn nv_rs_disable_cuda_p2() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_nonstall_fast_invalidate();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_nonstall_fast_sync(
+        entries: *const FastNonstallEntry,
+        count: u32,
+        gpus: *const FastNonstallGpu,
+        gpu_count: u32,
+        has_async: bool,
+        overflow: bool,
+    );
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_nonstall_fast_take_unposted(gpu_id: u32, mask: u32) -> u32;
 }
 
 #[inline]
@@ -85,6 +98,7 @@ const CLASS_ROOT: u32 = 0;
 const ST_BUSY_RETRY: u32 = 0x03;
 const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
+const ST_INVALID_CLIENT: u32 = nv_rs_core::rmapi::status::INVALID_CLIENT.0;
 const ST_INVALID_OBJECT_HANDLE: u32 = nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0;
 const ST_INVALID_STATE: u32 = 0x40;
 const ST_NOT_SUPPORTED: u32 = 0x56;
@@ -1343,7 +1357,10 @@ fn validate(
         return Err(ST_NOT_SUPPORTED);
     }
     let admin = unsafe { nv_rs_os_capable_admin() };
-    if m.flags & RMCTRL_PRIVILEGED != 0 && !admin {
+    if m.flags & RMCTRL_PRIVILEGED != 0
+        && !admin
+        && !nv_rs_core::rmapi::server::unprivileged_since_r615(cmd)
+    {
         return Err(ST_INSUFFICIENT_PERMISSIONS);
     }
     // Stock RM runs with the resource server's access rights on (`serverConstruct`: bRsAccessEnabled), so the
@@ -2112,97 +2129,63 @@ pub(crate) fn pre(
             wr(top, 28, st);
             return Some(0);
         }
-        // NV2080_CTRL_CMD_BIOS_GET_INFO: its list is behind a user pointer (nested, up to 32 entries in v1);
-        // GSP-RM gets BIOS_GET_INFO_V2 (0x20800810: count, 15 inline { index, data }; 124 bytes) in bounded
-        // chunks of at most 15 entries so live VBIOS values are returned for all valid v1 list lengths.
-        0x2080_0802 if params.len() >= 16 => {
-            let n = rd(params, 0) as usize;
-            if n == 0 || n > 32 || nested.len() < n * 8 {
-                wr(top, 28, ST_INVALID_ARGUMENT);
+        // NV2080_CTRL_CMD_BIOS_GET_INFO: deprecated v1 (`{ count; NvP64 list; }`), converted per
+        // stock `CONVERT_TO_V2` (`rmapi_deprecated_control.c:568@580, :553@620`) to a single
+        // `BIOS_GET_INFO_V2` (`0x2080_0810`: count, 15 inline `{ index, data }`, 124 bytes).
+        // `count > 15` returns `OUT_OF_RANGE`; `count == 0` passes on to V2 without a list.
+        0x2080_0802 if m.class == 0x2080 && params.len() >= 16 => {
+            let Some(n) = v1_info_list_or_reply(
+                top,
+                params,
+                nested,
+                nv_rs_core::rmapi::gpu::BIOS_INFO_MAX_SIZE,
+                true,
+            ) else {
                 return Some(0);
-            }
-            let mut offset = 0usize;
-            let mut final_st = 0u32;
-            while offset < n {
-                let chunk = (n - offset).min(15);
-                let v2 = scratch(124);
-                wr(v2, 0, chunk as u32);
-                for i in 0..chunk {
-                    wr(v2, 4 + i * 8, rd(nested, (offset + i) * 8));
-                }
-                if !try_get_info_cached(g, m.class, 0x2080_0810, v2) {
-                    match g.rm_control_with_copyback(client, object, 0x2080_0810, v2) {
-                        Ok((0, true)) => {
-                            g.rm_ctrl_cache.store_info(m.class, 0x2080_0810, v2);
-                        }
-                        Ok((0, false)) => {
-                            final_st = ST_INVALID_STATE;
-                            break;
-                        }
-                        Ok((ST_NOT_SUPPORTED, _)) | Err(_) if offset == 0 => return None,
-                        Ok((st, _)) => {
-                            final_st = st;
-                            break;
-                        }
-                        Err(_) => {
-                            final_st = ST_INVALID_STATE;
-                            break;
-                        }
-                    }
-                }
-                for i in 0..chunk {
-                    wr(nested, (offset + i) * 8 + 4, rd(v2, 4 + i * 8 + 4));
-                }
-                offset += chunk;
-            }
-            wr(top, 28, final_st);
-            trace(
-                b"control BIOS_GET_INFO (object, count, status)\0",
-                object,
-                n as u32,
-                final_st,
-                0,
-            );
-            return Some(0);
-        }
-        // NV2080_CTRL_CMD_BUS_GET_INFO: its list is behind a user pointer (nested); GSP-RM gets BUS_GET_INFO_V2
-        // (0x20801823: count, 52 inline { index, data }; 420 bytes) so PCIe link/bus facts come from the live GPU.
-        0x2080_1802 if params.len() >= 16 => {
-            let n = rd(params, 0) as usize;
-            if n == 0 || n > 52 || nested.len() < n * 8 {
-                wr(top, 28, ST_INVALID_ARGUMENT);
-                return Some(0);
-            }
-            let v2 = scratch(420);
+            };
+            let v2 = scratch(124);
             wr(v2, 0, n as u32);
             for i in 0..n {
                 wr(v2, 4 + i * 8, rd(nested, i * 8));
             }
-            let r = info_v2(g, m.class, client, object, 0x2080_1823, v2);
-            if r == Ok(0) {
-                for i in 0..n {
-                    wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
+            let r = if try_get_info_cached(g, m.class, 0x2080_0810, v2) {
+                Ok(0)
+            } else {
+                match g.rm_control_with_copyback(client, object, 0x2080_0810, v2) {
+                    Ok((0, true)) => {
+                        g.rm_ctrl_cache.store_info(m.class, 0x2080_0810, v2);
+                        Ok(0)
+                    }
+                    Ok((0, false)) => Ok(ST_INVALID_STATE),
+                    Ok((st, _)) => Ok(st),
+                    Err(e) => Err(e),
                 }
-            }
+            };
             match r {
+                Ok(0) => {
+                    for i in 0..n {
+                        wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
+                    }
+                    wr(top, 28, 0);
+                }
                 Ok(ST_NOT_SUPPORTED) | Err(_) => return None,
-                Ok(st) => {
-                    wr(top, 28, st);
-                    trace(
-                        b"control BUS_GET_INFO (object, count, status)\0",
-                        object,
-                        n as u32,
-                        st,
-                        0,
-                    );
-                    return Some(0);
+                other => {
+                    wr(top, 28, status(other));
                 }
             }
+            trace(
+                b"control BIOS_GET_INFO (object, count, status)\0",
+                object,
+                n as u32,
+                status(r),
+                0,
+            );
+            return Some(0);
         }
         // NV2080_CTRL_CMD_GR_GET_INFO: its list is behind a user pointer (nested); GSP-RM gets GR_GET_INFO_V2
         // (0x20801228: count, inline { index, data }, route info: [`gr_info_v2_layout`]). Under 615 the caller's list
         // is GSP-RM's (63 entries, indices 0x00..=0x3e): one RPC.
-        0x2080_1201 if params.len() >= 32 && g.gmc() => {
+        0x2080_1201 if m.class == 0x2080 && params.len() >= 32 && g.gmc() => {
             let n = rd(params, 0) as usize;
             let (max, route, bytes) = gr_info_v2_layout();
             if n > max || nested.len() < n * 8 {
@@ -2234,7 +2217,7 @@ pub(crate) fn pre(
         }
         // Under 580 GSP-RM, R620 620.73.04 accepts up to 63 entries (indices 0x00..=0x3e); indices <= 0x39 are batched
         // to R580 GSP-RM and R620-only indices 0x3a..=0x3e are answered locally as 0.
-        0x2080_1201 if params.len() >= 32 => {
+        0x2080_1201 if m.class == 0x2080 && params.len() >= 32 => {
             use nv_rs_core::rmapi::r620_translate as r620;
             let n = rd(params, 0) as usize;
             let plan = match r620::gr_info_plan(n, nested) {
@@ -2280,163 +2263,14 @@ pub(crate) fn pre(
             );
             return Some(0);
         }
-        // NV0080_CTRL_CMD_GR_GET_INFO (0x00801104): embedded user pointer `grInfoList` (16 bytes).
-        // Translate to inline V2 ([`gr_info_v2_layout`]) (`0x00801110` on Device, falling back to `0x20801228` on internal Subdevice).
-        0x0080_1104 if params.len() >= 16 => {
-            let n = rd(params, 0) as usize;
-            let (max, _, bytes) = gr_info_v2_layout();
-            if n == 0 || n > max || nested.len() < n * 8 {
-                wr(top, 28, ST_INVALID_ARGUMENT);
-                return Some(0);
-            }
-            let v2 = scratch(bytes);
-            wr(v2, 0, n as u32);
-            for i in 0..n {
-                wr(v2, 4 + i * 8, rd(nested, i * 8));
-            }
-            let mut r = g.rm_control(client, object, 0x0080_1110, v2);
-            if r == Ok(ST_NOT_SUPPORTED) {
-                let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
-                r = g.rm_control(ic, is, 0x2080_1228, v2);
-            }
-            if r == Ok(0) {
-                for i in 0..n {
-                    wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
-                }
-            }
-            wr(top, 28, status(r));
-            return Some(0);
-        }
-        // NV0080_CTRL_CMD_GR_GET_CAPS (0x00801102): embedded user pointer `capsTbl` (23 bytes).
-        // Translate to inline V2 (`0x00801109` on Device, falling back to `0x20801227` on internal Subdevice).
-        0x0080_1102 if params.len() >= 16 => {
-            let n = rd(params, 0) as usize;
-            if n != 23 || nested.len() < 23 {
-                wr(top, 28, ST_INVALID_ARGUMENT);
-                return Some(0);
-            }
-            let v2 = scratch(48);
-            let mut r = g.rm_control(client, object, 0x0080_1109, v2);
-            if r == Ok(ST_NOT_SUPPORTED) {
-                let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
-                r = g.rm_control(ic, is, 0x2080_1227, v2);
-            }
-            if r == Ok(0) {
-                fw::copy(&mut nested[..23], &v2[..23]);
-            }
-            wr(top, 28, status(r));
-            return Some(0);
-        }
-        // NV0080_CTRL_CMD_FB_GET_CAPS (0x00801301): embedded user pointer `capsTbl` (3 bytes).
-        0x0080_1301 if params.len() >= 16 => {
-            let n = rd(params, 0) as usize;
-            if n != 3 || nested.len() < 3 {
-                wr(top, 28, ST_INVALID_ARGUMENT);
-                return Some(0);
-            }
-            let v2 = scratch(3);
-            let r = g.rm_control(client, object, 0x0080_1307, v2);
-            if r == Ok(0) {
-                fw::copy(&mut nested[..3], &v2[..3]);
-            }
-            wr(top, 28, status(r));
-            return Some(0);
-        }
-        // NV0080_CTRL_CMD_FIFO_GET_CAPS (0x00801701): embedded user pointer `capsTbl` (2 bytes).
-        0x0080_1701 if params.len() >= 16 => {
-            let n = rd(params, 0) as usize;
-            if n != 2 || nested.len() < 2 {
-                wr(top, 28, ST_INVALID_ARGUMENT);
-                return Some(0);
-            }
-            let v2 = scratch(2);
-            let r = g.rm_control(client, object, 0x0080_1713, v2);
-            if r == Ok(0) {
-                fw::copy(&mut nested[..2], &v2[..2]);
-            }
-            wr(top, 28, status(r));
-            return Some(0);
-        }
-        // NV0080_CTRL_CMD_GPU_GET_CLASSLIST (0x00800201): embedded user pointer `classList` (u32[]).
-        // When `classList == 0`, userspace is querying `numClasses` only.
-        0x0080_0201 if params.len() >= 16 => {
-            let ptr_is_null = rd(params, 8) == 0 && rd(params, 12) == 0;
-            let cap = rd(params, 0) as usize;
-            if !ptr_is_null && (cap == 0 || cap > 200 || nested.len() < cap * 4) {
-                wr(top, 28, ST_INVALID_ARGUMENT);
-                return Some(0);
-            }
-            let v2 = scratch(804);
-            let r = class_list_v2(g, client, object, v2);
-            if r == Ok(0) {
-                let total = (rd(v2, 0) as usize).min(200);
-                if ptr_is_null {
-                    wr(params, 0, total as u32);
-                } else {
-                    let copy = total.min(cap);
-                    fw::copy(&mut nested[..copy * 4], &v2[4..4 + copy * 4]);
-                    wr(params, 0, copy as u32);
-                }
-            }
-            wr(top, 28, status(r));
-            return Some(0);
-        }
-        // NV2080_CTRL_CMD_BUS_GET_INFO (0x20801802): embedded user pointer `busInfoList`.
-        0x2080_1802 if params.len() >= 16 => {
-            let n = rd(params, 0) as usize;
-            if n == 0 || n > 52 || nested.len() < n * 8 {
-                wr(top, 28, ST_INVALID_ARGUMENT);
-                return Some(0);
-            }
-            let v2 = scratch(420);
-            wr(v2, 0, n as u32);
-            for i in 0..n {
-                wr(v2, 4 + i * 8, rd(nested, i * 8));
-            }
-            let r = info_v2(g, m.class, client, object, 0x2080_1823, v2);
-            if r == Ok(0) {
-                for i in 0..n {
-                    wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
-                }
-            }
-            wr(top, 28, status(r));
-            return Some(0);
-        }
-        // NV2080_CTRL_CMD_FB_GET_INFO (0x20801301): embedded user pointer `fbInfoList`.
-        // Translate to inline V2 (`0x20801303`, 1028 bytes) and patch client-VRAM heap stats.
-        0x2080_1301 if params.len() >= 16 => {
-            let n = rd(params, 0) as usize;
-            if n == 0 || n > 128 || nested.len() < n * 8 {
-                wr(top, 28, ST_INVALID_ARGUMENT);
-                return Some(0);
-            }
-            let v2 = scratch(1028);
-            wr(v2, 0, n as u32);
-            for i in 0..n {
-                wr(v2, 4 + i * 8, rd(nested, i * 8));
-            }
-            let r = g.rm_control(client, object, 0x2080_1303, v2);
-            if r == Ok(0) {
-                if let Err(st) = patch_fb_info_v2_heap(g, node, m.gpu, v2) {
-                    wr(top, 28, st);
-                    return Some(0);
-                }
-                for i in 0..n {
-                    wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
-                }
-            }
-            wr(top, 28, status(r));
-            return Some(0);
-        }
         // NV2080_CTRL_CMD_GPU_GET_INFO (0x20800101): embedded user pointer `gpuInfoList`.
-        // Translate to inline V2 (`0x20800102`: 564 bytes on 580, 580 on 615).
-        0x2080_0101 if params.len() >= 16 => {
-            let n = rd(params, 0) as usize;
+        // Translate to inline V2 (`0x20800102`: 564 bytes on 580, 580 on 615, 588 on 620).
+        0x2080_0101 if m.class == 0x2080 && params.len() >= 16 => {
             let bytes = gsp_param_size(0x2080_0102);
-            if n == 0 || n > bytes.saturating_sub(4) / 8 || nested.len() < n * 8 {
-                wr(top, 28, ST_INVALID_ARGUMENT);
+            let max = bytes.saturating_sub(4) / 8;
+            let Some(n) = v1_info_list_or_reply(top, params, nested, max, false) else {
                 return Some(0);
-            }
+            };
             let v2 = scratch(bytes);
             wr(v2, 0, n as u32);
             for i in 0..n {
@@ -2446,31 +2280,6 @@ pub(crate) fn pre(
             if r == Ok(0) {
                 for i in 0..n {
                     wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
-                }
-            }
-            wr(top, 28, status(r));
-            return Some(0);
-        }
-        // NV2080_CTRL_CMD_GPU_GET_ENGINES (0x20800123): embedded user pointer `engineList` (u32[]).
-        // Translate to inline V2 (`0x20800170`, 340 bytes) + kernel_view().
-        // When `engineList == 0`, userspace is querying `engineCount` only.
-        0x2080_0123 if params.len() >= 16 => {
-            let ptr_is_null = rd(params, 8) == 0 && rd(params, 12) == 0;
-            let cap = rd(params, 0) as usize;
-            if !ptr_is_null && (cap == 0 || cap > 0x54 || nested.len() < cap * 4) {
-                wr(top, 28, ST_INVALID_ARGUMENT);
-                return Some(0);
-            }
-            let v2 = scratch(340);
-            let r = gpu_engines_v2_cached(g, client, object, v2);
-            if r == Ok(0) {
-                let total = (rd(v2, 0) as usize).min(0x54);
-                if ptr_is_null {
-                    wr(params, 0, total as u32);
-                } else {
-                    let copy = total.min(cap);
-                    fw::copy(&mut nested[..copy * 4], &v2[4..4 + copy * 4]);
-                    wr(params, 0, copy as u32);
                 }
             }
             wr(top, 28, status(r));
@@ -2580,11 +2389,14 @@ pub(crate) fn pre(
         }
         _ => {}
     }
+    let abi = if g.gmc() {
+        nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620
+    } else {
+        nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580
+    };
     if !nested.is_empty()
-        || matches!(
-            cmd,
-            0x0080_1102 | 0x0080_1301 | 0x0080_1401 | 0x0080_1701 | 0x0080_1801 | 0x2080_2a01
-        )
+        || cmd == 0x0080_1801
+        || nv_rs_core::gpu::gsp_pointer_controls::holds_user_pointer(abi, cmd)
     {
         trace(
             b"control with user pointers: nvdriver's (object, command)\0",
@@ -2946,6 +2758,30 @@ fn ce_get_caps_v2_gsp(
 /// Translates deprecated v1 `NV2080_CTRL_CMD_FB_GET_INFO` (`0x2080_1301`, 16 B + nested
 /// `{ index, data }[count]`) through GSP-RM `0x2080_1303` (`FB_GET_INFO_V2`, 1028 B) and
 /// applies `patch_fb_info_v2_heap` for client-side VRAM accounting.
+/// Validates a v1 `{ count, listPtr }` header via [`v1_info_list_count`] /
+/// [`v1_info_list_nonzero_count`], writing the RM error status to `top` on failure.
+#[inline(never)]
+fn v1_info_list_or_reply(
+    top: &mut [u8],
+    params: &[u8],
+    nested: &[u8],
+    max: usize,
+    allow_zero: bool,
+) -> Option<usize> {
+    let res = if allow_zero {
+        nv_rs_core::rmapi::gpu::v1_info_list_count(params, nested, max)
+    } else {
+        nv_rs_core::rmapi::gpu::v1_info_list_nonzero_count(params, nested, max)
+    };
+    match res {
+        Ok(n) => Some(n),
+        Err(st) => {
+            wr(top, 28, st.0);
+            None
+        }
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn fb_get_info_v1_gsp(
@@ -2958,11 +2794,15 @@ fn fb_get_info_v1_gsp(
     params: &[u8],
     nested: &mut [u8],
 ) -> Option<i32> {
-    let n = rd(params, 0) as usize;
-    if n == 0 || n > 128 || nested.len() < n * 8 {
-        wr(top, 28, ST_INVALID_ARGUMENT);
+    let Some(n) = v1_info_list_or_reply(
+        top,
+        params,
+        nested,
+        nv_rs_core::rmapi::gpu::FB_INFO_MAX_LIST_SIZE,
+        false,
+    ) else {
         return Some(0);
-    }
+    };
     let v2 = scratch(1028);
     wr(v2, 0, n as u32);
     for i in 0..n {
@@ -3203,11 +3043,15 @@ fn bus_get_info_v1_gsp(
     params: &[u8],
     nested: &mut [u8],
 ) -> Option<i32> {
-    let n = rd(params, 0) as usize;
-    if n == 0 || n > 52 || nested.len() < n * 8 {
-        wr(top, 28, ST_INVALID_ARGUMENT);
+    let Some(n) = v1_info_list_or_reply(
+        top,
+        params,
+        nested,
+        nv_rs_core::rmapi::gpu::BUS_INFO_MAX_LIST_SIZE,
+        false,
+    ) else {
         return Some(0);
-    }
+    };
     let v2 = scratch(420);
     wr(v2, 0, n as u32);
     for i in 0..n {
@@ -3449,12 +3293,12 @@ fn patch_fb_info_v2_heap(
         (0, 0)
     };
     // HEAP_SIZE: the stock CPU-RM's PMA total for GSP-RM's region table (CUDA's total memory) where the boot decoded
-    // one (615: `fb_heap_gmc::pma_total`; 0 otherwise). The kernel-side pool counts as in use, as the stock RM's own
+    // one (615: `Ga10xMem::pma_total`; 0 otherwise). The kernel-side pool counts as in use, as the stock RM's own
     // PMA allocations do: HEAP_FREE stays what the client allocator can still hand out. A VRAM limit (`vram_limit_mb`)
     // caps it as it caps RAM_SIZE and the client region.
     let pma_total = match g.mem.vram_limit_bytes {
-        0 => g.mem.info.pma_total,
-        limit => g.mem.info.pma_total.min(limit),
+        0 => g.mem.pma_total(),
+        limit => g.mem.pma_total().min(limit),
     };
     nv_rs_core::rmapi::gpu::patch_fb_info_v2_gsp_reply(
         params,
@@ -3588,13 +3432,11 @@ pub(crate) fn post(
             if st != 0 {
                 // A retained root is the only case where this escape still has work: `free_client`
                 // keeps the `CLASS_ROOT` mirror when the firmware does not confirm the free, and a
-                // retry that finds the native object already gone gets INVALID_OBJECT_HANDLE from
-                // the RM server. Returning here would leave that mirror, the host-side records it
-                // scopes and the firmware's own root behind for good, so the free is retried.
-                // The retry needs the mirror to record the owner that asked for this free: a
-                // request from another file, or one for a root that is not retained at all, has no
-                // owned mirror and still returns without starting a free.
-                if st == ST_INVALID_OBJECT_HANDLE
+                // retry gets either `INVALID_OBJECT_HANDLE` (native object gone) or `INVALID_CLIENT`
+                // (another file reused the native client number, #1515). Returning here would leave
+                // that mirror, the host-side records it scopes, and the firmware's own root behind
+                // for good, so the free is retried scoped strictly to `owner`.
+                if (st == ST_INVALID_OBJECT_HANDLE || st == ST_INVALID_CLIENT)
                     && object == root
                     && find_owned_root_any(root, owner).is_some()
                 {
@@ -5779,10 +5621,11 @@ fn post_alloc(
         // managed directly in `Node` + `disp_instmem_pa` with zero GSP-RM round-trips.
         0x0002 => None,
         // pure GSP-side objects below a mirrored device / subdevice / display:
-        // NV2081_BINAPI, Display RM classes (0x0073 DispCommon, NvDisplay *70, DispSfUser *71,
+        // NV2081_BINAPI, KEPLER_DEVICE_VGPU (0xa080, Open-IOV / VGX vGPU config),
+        // Display RM classes (0x0073 DispCommon, NvDisplay *70, DispSfUser *71,
         // DispCapabilities *73, Core/Window/WindowImm/CursorImm channels, DispSw, AnyChannel),
         // and ZBC (0x9096).
-        c if c == 0x2081 || is_gsp_display_class(c) || is_gsp_sync_export_class(c) => {
+        c if c == 0x2081 || c == 0xa080 || is_gsp_display_class(c) || is_gsp_sync_export_class(c) => {
             let par = find(client, parent)?;
             let g = ga10x::get(par.gpu)?;
             if !has_mirror_slots(1) {
@@ -6394,9 +6237,6 @@ fn clear_nonstall_actions_client(client: u32, authorized: &[u32]) {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 pub(crate) fn invalidate_fast_nonstall_table() {
-    unsafe extern "C" {
-        fn nv_rs_rmapi_nonstall_fast_invalidate();
-    }
     LAST_FAST_EV_GEN.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
     unsafe { nv_rs_rmapi_nonstall_fast_invalidate() };
 }
@@ -6421,46 +6261,21 @@ fn active_nonstall_slot_mask(e: &nv_rs_core::rmapi::event::Event) -> Option<u32>
     }
 }
 
-/// Rebuilds the C hardirq nonstall fast-post table whenever events, `NONSTALL_ACTIONS`,
-/// or active async SEMSURF/MemMapper waiters change. Caller holds `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
-pub(crate) fn sync_fast_nonstall_table(node: &Node) {
-    use core::sync::atomic::Ordering;
+fn has_async_waiters(node: &Node) -> bool {
+    node.classes.has_semsurf_waiters() || mem_mappers().iter().any(|m| m.used)
+}
 
-    let ev_gen = node.classes.events.generation;
-    let act_gen = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
-    let has_async =
-        u32::from(node.classes.has_semsurf_waiters() || mem_mappers().iter().any(|m| m.used));
-    if LAST_FAST_EV_GEN.load(Ordering::Relaxed) == ev_gen
-        && LAST_FAST_ACT_GEN.load(Ordering::Relaxed) == act_gen
-        && LAST_FAST_ASYNC.load(Ordering::Relaxed) == has_async
-    {
-        return;
-    }
-    LAST_FAST_EV_GEN.store(ev_gen, Ordering::Relaxed);
-    LAST_FAST_ACT_GEN.store(act_gen, Ordering::Relaxed);
-    LAST_FAST_ASYNC.store(has_async, Ordering::Relaxed);
-
-    unsafe extern "C" {
-        fn nv_rs_rmapi_nonstall_fast_sync(
-            entries: *const FastNonstallEntry,
-            count: u32,
-            gpus: *const FastNonstallGpu,
-            gpu_count: u32,
-            overflow: bool,
-        );
-    }
-
-    if has_async != 0 {
-        unsafe {
-            nv_rs_rmapi_nonstall_fast_sync(core::ptr::null(), 0, core::ptr::null(), 0, true);
-        }
-        return;
-    }
-
-    let entries = unsafe { &mut *core::ptr::addr_of_mut!(FAST_NONSTALL_ENTRIES) };
-    let gpus = unsafe { &mut *core::ptr::addr_of_mut!(FAST_NONSTALL_GPUS) };
+/// Builds the hardirq non-stall fast-post table (`entries[..entry_count]` for OS-events and
+/// `gpus[..gpu_count]` for KCB `fallback_mask`s) without disabling hardirq OS-event posting
+/// when async SEMSURF/MemMapper waiters are active.
+#[cfg(not(nv_rs_edu_guest))]
+fn build_fast_nonstall_table(
+    node: &Node,
+    entries: &mut [FastNonstallEntry; FAST_NONSTALL_MAX],
+    gpus: &mut [FastNonstallGpu; FAST_NONSTALL_MAX_GPUS],
+) -> (usize, usize, bool, bool) {
+    let has_async = has_async_waiters(node);
     let mut entry_count = 0usize;
     let mut gpu_count = 0usize;
     let mut overflow = false;
@@ -6469,25 +6284,24 @@ pub(crate) fn sync_fast_nonstall_table(node: &Node) {
         let Some(slot_mask) = active_nonstall_slot_mask(e) else {
             continue;
         };
-        let gpu_idx = if let Some(pos) = gpus[..gpu_count]
-            .iter()
-            .position(|g| g.gpu_id == e.gpu_id)
-        {
-            pos
-        } else if gpu_count < FAST_NONSTALL_MAX_GPUS {
-            gpus[gpu_count] = FastNonstallGpu {
-                gpu_id: e.gpu_id,
-                fallback_mask: 0,
-            };
-            let pos = gpu_count;
-            gpu_count += 1;
-            pos
-        } else {
-            overflow = true;
-            break;
-        };
-
         if e.callback_fn != 0 {
+            let gpu_idx = if let Some(pos) = gpus[..gpu_count]
+                .iter()
+                .position(|g| g.gpu_id == e.gpu_id)
+            {
+                pos
+            } else if gpu_count < FAST_NONSTALL_MAX_GPUS {
+                gpus[gpu_count] = FastNonstallGpu {
+                    gpu_id: e.gpu_id,
+                    fallback_mask: 0,
+                };
+                let pos = gpu_count;
+                gpu_count += 1;
+                pos
+            } else {
+                overflow = true;
+                break;
+            };
             gpus[gpu_idx].fallback_mask |= slot_mask;
         } else if let Some(os) = node
             .classes
@@ -6515,6 +6329,33 @@ pub(crate) fn sync_fast_nonstall_table(node: &Node) {
             }
         }
     }
+    (entry_count, gpu_count, has_async, overflow)
+}
+
+/// Rebuilds the C hardirq nonstall fast-post table whenever events, `NONSTALL_ACTIONS`,
+/// or active async SEMSURF/MemMapper waiters change. Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn sync_fast_nonstall_table(node: &Node) {
+    use core::sync::atomic::Ordering;
+
+    let ev_gen = node.classes.events.generation;
+    let act_gen = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
+    let has_async = u32::from(has_async_waiters(node));
+    if LAST_FAST_EV_GEN.load(Ordering::Relaxed) == ev_gen
+        && LAST_FAST_ACT_GEN.load(Ordering::Relaxed) == act_gen
+        && LAST_FAST_ASYNC.load(Ordering::Relaxed) == has_async
+    {
+        return;
+    }
+    LAST_FAST_EV_GEN.store(ev_gen, Ordering::Relaxed);
+    LAST_FAST_ACT_GEN.store(act_gen, Ordering::Relaxed);
+    LAST_FAST_ASYNC.store(has_async, Ordering::Relaxed);
+
+    let entries = unsafe { &mut *core::ptr::addr_of_mut!(FAST_NONSTALL_ENTRIES) };
+    let gpus = unsafe { &mut *core::ptr::addr_of_mut!(FAST_NONSTALL_GPUS) };
+    let (entry_count, gpu_count, has_async_bool, overflow) =
+        build_fast_nonstall_table(node, entries, gpus);
 
     unsafe {
         nv_rs_rmapi_nonstall_fast_sync(
@@ -6522,9 +6363,25 @@ pub(crate) fn sync_fast_nonstall_table(node: &Node) {
             entry_count as u32,
             gpus.as_ptr(),
             gpu_count as u32,
+            has_async_bool,
             overflow,
         );
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn take_unposted_nonstall_os_mask(gpu: u32, engine_nonstall_mask: u32) -> u32 {
+    if engine_nonstall_mask == 0 {
+        return 0;
+    }
+    unsafe { nv_rs_rmapi_nonstall_fast_take_unposted(gpu, engine_nonstall_mask) }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[inline]
+fn take_unposted_nonstall_os_mask(_gpu: u32, engine_nonstall_mask: u32) -> u32 {
+    engine_nonstall_mask
 }
 
 const DEFERRED_KCB_CAP: usize = 256;
@@ -7615,12 +7472,18 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
         .find(|e| e.used && e.class == CLASS_ROOT && e.owner == owner)
         .map(|e| e.client)
     {
+        // One hook per client, not per attempt: it injects the interrupt that arrives
+        // before this client's routing is touched, and a retry is the same teardown.
+        #[cfg(test)]
+        run_test_close_hook(c, false);
         let mut status = 0u32;
         for _ in 0..CLOSE_FREE_TRIES {
-            #[cfg(test)]
-            run_test_close_hook(c, false);
             status = free_client(gpu_nice, c, owner);
-            if status == 0 {
+            // `free_client` keeps the root mirror exactly when a retry still has something to free:
+            // firmware refusing the free leaves it, a confirmed free and an absent session both drop
+            // it.  Without the mirror a retry can only repeat the host-side cleanup and then report
+            // the same failure, so stop here instead.
+            if status == 0 || find_owned_root_any(c, owner).is_none() {
                 break;
             }
         }
@@ -7809,6 +7672,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
                 poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining)
             })
         };
+        #[cfg(not(nv_rs_edu_guest))]
+        sync_fast_nonstall_table(node);
         waiting
     } else {
         false
@@ -7888,6 +7753,8 @@ unsafe fn gpu_events(
         let (_, still_waiting) = crate::rmapi_node::with_live_engines_locked(|engine| {
             poll_semsurf_waiters_and_queue(node, engine, Some(gpu), remaining)
         });
+        #[cfg(not(nv_rs_edu_guest))]
+        sync_fast_nonstall_table(node);
         if still_waiting {
             unsafe extern "C" {
                 fn nv_rs_rmapi_engine_events_later();
@@ -8087,6 +7954,9 @@ unsafe fn gpu_events(
                 }
             }
         }
+        let engine_nonstall_mask = mask
+            & !((1u32 << crate::ga10x_events::SLOT_GSP) | (1u32 << crate::ga10x_events::SLOT_DISP));
+        let unposted_os_mask = take_unposted_nonstall_os_mask(gpu, engine_nonstall_mask);
         let mut registered = 0u32;
         for e in events.events.iter().flatten() {
             if e.gpu_id != gpu {
@@ -8117,8 +7987,10 @@ unsafe fn gpu_events(
                         g.ev.requeue_pending(fired_bits);
                     }
                 }
-            } else if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
-                nv_rs_rmapi_file_post(os.file);
+            } else if (fired_bits & unposted_os_mask) != 0 {
+                if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
+                    nv_rs_rmapi_file_post(os.file);
+                }
             }
         }
         if kcb_ring_full {
@@ -10201,5 +10073,462 @@ mod tests {
         assert_eq!(chan_res, Some(ST_NO_MEMORY));
         assert_eq!(share_cnt, 0);
         assert_eq!(chan_cnt, 0);
+    }
+
+    #[test]
+    fn post_alloc_routes_kepler_device_vgpu_a080_to_gsp() {
+        let gpu = 0x0007_0007u32;
+        let client = 0xc1e0_0007u32;
+        let device = 0x0080_0007u32;
+        let vgpu_obj = 0xa080_0007u32;
+
+        // Seed parent device mirror and fill remaining mirror slots so post_alloc
+        // hits the mirror-slot reservation check inside the 0xa080 arm (proving
+        // 0xa080 is routed to GSP-RM rather than returning None / local-only).
+        assert!(add(Mirror {
+            gpu,
+            owner: 1,
+            client,
+            parent: client,
+            object: device,
+            class: 0x0080,
+            ..EMPTY
+        }));
+        for i in 0..MAX_MIRRORS {
+            let obj = 0x7200_0000u32 + (i as u32);
+            let _ = add(Mirror {
+                gpu,
+                owner: 1,
+                client,
+                parent: client,
+                object: obj,
+                class: 0x0080,
+                ..EMPTY
+            });
+        }
+        assert!(!has_mirror_slots(1));
+
+        let mut node = Node::new();
+        let mut params = [0u8; 4];
+        let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                post_alloc(&mut node, client, device, vgpu_obj, 0xa080, &mut params, 1)
+            })
+        });
+
+        drop_client(gpu, client);
+        assert_eq!(res, Some(ST_NO_MEMORY));
+    }
+
+    #[test]
+    fn v1_pointer_controls_never_forward_flat_on_wrong_class_or_size() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 1;
+        let client = 2;
+        let dev = 3;
+        let subdev = 4;
+        let owner = 1;
+
+        for (cmd, wrong_obj, wrong_class) in [
+            (0x2080_1301, dev, 0x0080),
+            (0x2080_1802, dev, 0x0080),
+            (0x2080_0802, dev, 0x0080),
+            (0x2080_0101, dev, 0x0080),
+            (0x2080_0123, dev, 0x0080),
+            (0x0080_0201, subdev, 0x2080),
+            (0x0080_1104, subdev, 0x2080),
+            (0x0080_1b01, subdev, 0x2080),
+        ] {
+            let mut node = Node::new();
+            let mut top_bytes = [0u8; 32];
+            wr(&mut top_bytes, 0, client);
+            wr(&mut top_bytes, 4, wrong_obj);
+            wr(&mut top_bytes, 8, cmd);
+            wr(&mut top_bytes, 24, 16);
+            wr(&mut top_bytes, 28, ST_BUSY_RETRY);
+            let mut params16 = [0u8; 16];
+            let res_wrong_class = crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: wrong_obj,
+                        class: wrong_class,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top_bytes,
+                        &mut params16,
+                        &mut [],
+                    );
+                    drop_client(gpu, client);
+                    r
+                })
+            });
+            assert_eq!(
+                res_wrong_class, None,
+                "{cmd:#x} on class {wrong_class:#x} must fall back to host, never forward flat"
+            );
+
+            // Wrong params length with empty nested must be rejected by validate(), never forwarded flat.
+            wr(&mut top_bytes, 24, 8);
+            wr(&mut top_bytes, 28, ST_BUSY_RETRY);
+            let mut params8 = [0u8; 8];
+            let res_wrong_len = crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: wrong_obj,
+                        class: wrong_class,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top_bytes,
+                        &mut params8,
+                        &mut [],
+                    );
+                    drop_client(gpu, client);
+                    r
+                })
+            });
+            if nv_rs_core::rmapi::server::control_info(cmd).is_some() {
+                assert_eq!(res_wrong_len, Some(0), "{cmd:#x} short params");
+                assert_eq!(rd(&top_bytes, 28), ST_INVALID_ARGUMENT, "{cmd:#x} short params");
+            } else {
+                assert_eq!(res_wrong_len, None, "{cmd:#x} short params host fallback");
+            }
+        }
+
+        // Matching class with short params for 0x2080_1301 & 0x2080_1802 must also reject cleanly,
+        // never forwarding flat.
+        for cmd in [0x2080_1301u32, 0x2080_1802] {
+            let mut node = Node::new();
+            let mut top_bytes = [0u8; 32];
+            wr(&mut top_bytes, 0, client);
+            wr(&mut top_bytes, 4, subdev);
+            wr(&mut top_bytes, 8, cmd);
+            wr(&mut top_bytes, 24, 8);
+            wr(&mut top_bytes, 28, ST_BUSY_RETRY);
+            let mut params8 = [0u8; 8];
+            let res = crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top_bytes,
+                        &mut params8,
+                        &mut [],
+                    );
+                    drop_client(gpu, client);
+                    r
+                })
+            });
+            assert_eq!(res, Some(0), "{cmd:#x} short params on 0x2080");
+            assert_eq!(rd(&top_bytes, 28), ST_INVALID_ARGUMENT, "{cmd:#x} short params on 0x2080");
+        }
+    }
+
+    #[test]
+    fn post_free_retries_owned_retained_root_on_invalid_client_after_handle_reuse() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::memory::NoOs;
+
+        let gpu = 0x0000_0100u32;
+        let client = 0xc1d0_0042u32;
+        let orig_owner = 0x1111u64;
+        let reuse_owner = 0x2222u64;
+        let unrelated_owner = 0x3333u64;
+
+        let mut node = Node::new();
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                // 1. Original owner has a retained root mirror (firmware free failed earlier);
+                //    another file (`reuse_owner`) now holds the same client handle on the GPU.
+                assert!(add(Mirror {
+                    gpu,
+                    owner: orig_owner,
+                    client,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner: reuse_owner,
+                    client,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+
+                // 2. Unrelated caller (`unrelated_owner`) getting `INVALID_CLIENT` must NOT retry.
+                let mut top_unrel = [0u8; 16];
+                wr(&mut top_unrel, 0, client);
+                wr(&mut top_unrel, 4, client);
+                wr(&mut top_unrel, 8, client);
+                wr(&mut top_unrel, 12, ST_INVALID_CLIENT);
+                post(
+                    &mut node,
+                    &mut NoOs,
+                    &mut NoEngine,
+                    0x29,
+                    &mut top_unrel,
+                    &mut [],
+                    unrelated_owner,
+                    0,
+                );
+                assert_eq!(rd(&top_unrel, 12), ST_INVALID_CLIENT);
+                assert!(find_owned_root_any(client, orig_owner).is_some());
+                assert!(find_owned_root_any(client, reuse_owner).is_some());
+
+                // 3. Original owner retries `0x29` and native server returns `INVALID_CLIENT` due
+                //    to handle reuse; with ENODEV transport, the retry fails before sending and
+                //    retains BOTH mirrors while changing status from `ST_INVALID_CLIENT`.
+                let mut top_fail = [0u8; 16];
+                wr(&mut top_fail, 0, client);
+                wr(&mut top_fail, 4, client);
+                wr(&mut top_fail, 8, client);
+                wr(&mut top_fail, 12, ST_INVALID_CLIENT);
+                post(
+                    &mut node,
+                    &mut NoOs,
+                    &mut NoEngine,
+                    0x29,
+                    &mut top_fail,
+                    &mut [],
+                    orig_owner,
+                    0,
+                );
+                assert_ne!(rd(&top_fail, 12), 0);
+                assert_ne!(rd(&top_fail, 12), ST_INVALID_CLIENT);
+                assert!(find_owned_root_any(client, orig_owner).is_some());
+                assert!(find_owned_root_any(client, reuse_owner).is_some());
+
+                // 4. Clean up test mirrors.
+                drop_client(gpu, client);
+            })
+        });
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn fast_nonstall_posts_in_hardirq_with_async_waiters_and_kcb_without_double_post() {
+        use core::sync::atomic::Ordering;
+        use nv_rs_core::rmapi::event::{Event, OsEvent};
+
+        unsafe extern "C" {
+            fn nv_rs_test_fast_nonstall_reset();
+            fn nv_rs_test_fast_nonstall_clear_posts();
+            fn nv_rs_test_fast_nonstall_posted_count(owner: u64) -> u32;
+            fn nv_rs_test_fast_nonstall_total_posts() -> u32;
+        }
+
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        struct CleanupGuard(u32);
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                drop_mem_mapper(0x9999_0001, 0x9999_0003);
+                clear_nonstall_actions_client(1, &[self.0]);
+                test_clear_fast_nonstall_state();
+                unsafe { nv_rs_test_fast_nonstall_reset() };
+            }
+        }
+        let gpu = 7u32;
+        let _cleanup = CleanupGuard(gpu);
+        test_clear_fast_nonstall_state();
+        unsafe { nv_rs_test_fast_nonstall_reset() };
+
+        let mut node = Node::new();
+        let gr0_slot = crate::ga10x_events::slot_of_notifier(0x0c).expect("GR0 slot");
+        let ce0_slot = crate::ga10x_events::slot_of_notifier(0x17).expect("CE0 slot");
+        let gr0_bit = 1u32 << gr0_slot;
+        let ce0_bit = 1u32 << ce0_slot;
+
+        // Register two CUDA OS-event files (GR0 and CE0) and one KCB on GR0.
+        node.classes.events.os.insert(OsEvent {
+            client: 1,
+            fd: 10,
+            file: 0x1001,
+            serial: 1,
+        });
+        node.classes.events.os.insert(OsEvent {
+            client: 1,
+            fd: 11,
+            file: 0x1002,
+            serial: 2,
+        });
+        node.classes.events.events.insert(Event {
+            client: 1,
+            handle: 0x10,
+            class: 0x79,
+            source: 0x2080,
+            notify_index: 0x0c,
+            record: 1,
+            callback_fn: 0,
+            callback_arg: 0,
+            nonstall: true,
+            gpu_id: gpu,
+        });
+        node.classes.events.events.insert(Event {
+            client: 1,
+            handle: 0x11,
+            class: 0x79,
+            source: 0x2080,
+            notify_index: 0x17,
+            record: 2,
+            callback_fn: 0,
+            callback_arg: 0,
+            nonstall: true,
+            gpu_id: gpu,
+        });
+        node.classes.events.events.insert(Event {
+            client: 2,
+            handle: 0x12,
+            class: 0x7e,
+            source: 0x2080,
+            notify_index: 0x0c,
+            record: 0,
+            callback_fn: 0xdead_beef,
+            callback_arg: 0,
+            nonstall: true,
+            gpu_id: gpu,
+        });
+
+        // Also register an active MemMapper so `has_async_waiters(&node) == true` (live desktop).
+        let mm_idx = mem_mappers()
+            .iter()
+            .position(|m| !m.used)
+            .expect("mapper slot");
+        mem_mappers()[mm_idx] = MemMapper {
+            used: true,
+            gpu,
+            client: 0x9999_0001,
+            parent: 0x9999_0002,
+            object: 0x9999_0003,
+            ..EMPTY_MEM_MAPPER
+        };
+
+        let mut entries = [FastNonstallEntry {
+            gpu_id: 0,
+            slot_mask: 0,
+            owner: 0,
+        }; FAST_NONSTALL_MAX];
+        let mut gpus = [FastNonstallGpu {
+            gpu_id: 0,
+            fallback_mask: 0,
+        }; FAST_NONSTALL_MAX_GPUS];
+
+        let (entry_count, gpu_count, has_async, overflow) =
+            build_fast_nonstall_table(&node, &mut entries, &mut gpus);
+        assert!(has_async);
+        assert!(!overflow);
+        assert_eq!(entry_count, 2);
+        assert_eq!(gpu_count, 1);
+        assert_eq!(gpus[0].gpu_id, gpu);
+        assert_eq!(gpus[0].fallback_mask, gr0_bit);
+
+        // Exercise the real C FFI fast-post + threaded `nv_rs_gpu_events` handoff end-to-end.
+        sync_fast_nonstall_table(&node);
+
+        // 1) Desktop (`has_async == true`) + GR0 KCB overlap: hardirq posts CUDA GR0 OS-event
+        //    immediately, wakes IRQ thread for async/KCB (`rem == gr0_bit`), and threaded
+        //    `nv_rs_gpu_events` sees `take_unposted == 0` so it does NOT double-post `0x1001`.
+        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+        let rem = crate::ga10x_events::fast_post_nonstall(gpu, gr0_bit);
+        assert_eq!(rem, gr0_bit);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1001) }, 1);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 1);
+        let registered = unsafe { nv_rs_gpu_events((&raw mut node).cast(), gpu, rem) };
+        assert_eq!(registered, 3);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1001) }, 1);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 1);
+
+        // 2) Drop MemMapper -> `has_async == false`: CE0 posts in hardirq with `rem == 0`
+        //    (no IRQ thread wake); GR0 still posts OS-event in hardirq and returns `rem == gr0_bit`
+        //    for the KCB alone without setting `unposted`.
+        drop_mem_mapper(0x9999_0001, 0x9999_0003);
+        sync_fast_nonstall_table(&node);
+        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+        assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), 0);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }, 1);
+        let rem_gr = crate::ga10x_events::fast_post_nonstall(gpu, gr0_bit);
+        assert_eq!(rem_gr, gr0_bit);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1001) }, 1);
+        assert_eq!(take_unposted_nonstall_os_mask(gpu, rem_gr), 0);
+
+        // 3) Genuine overflow / invalidation -> hardirq skips posting and marks `unposted`; even
+        //    if ready/non-overflow is restored before threaded IRQ runs, `nv_rs_gpu_events`
+        //    still delivers `0x1002` exactly once and clears `unposted`.
+        unsafe {
+            nv_rs_test_fast_nonstall_clear_posts();
+            nv_rs_rmapi_nonstall_fast_sync(
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                0,
+                false,
+                true,
+            );
+        }
+        assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), ce0_bit);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 0);
+        invalidate_fast_nonstall_table();
+        sync_fast_nonstall_table(&node);
+        let _ = unsafe { nv_rs_gpu_events((&raw mut node).cast(), gpu, ce0_bit) };
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }, 1);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 1);
+        let _ = unsafe { nv_rs_gpu_events((&raw mut node).cast(), gpu, ce0_bit) };
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }, 1);
+
+        // 4) `0x2080_0301` disable (`action=0`) -> re-enable (`action=2`) bumps `NONSTALL_ACTION_GEN`
+        //    and removes/restores the CE0 OS-event entry in the hardirq fast-post snapshot.
+        let gen0 = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
+        set_nonstall_action(1, gpu, 0x2080, 0x17, 0);
+        let gen1 = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
+        assert_ne!(gen1, gen0);
+        sync_fast_nonstall_table(&node);
+        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+        assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), 0);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 0);
+
+        set_nonstall_action(1, gpu, 0x2080, 0x17, 2);
+        let gen2 = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
+        assert_ne!(gen2, gen1);
+        sync_fast_nonstall_table(&node);
+        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+        assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), 0);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }, 1);
     }
 }

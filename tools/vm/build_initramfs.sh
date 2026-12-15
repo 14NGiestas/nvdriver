@@ -46,7 +46,8 @@ while :; do
     sleep 1
     lock_waited=$((lock_waited + 1))
 done
-# The staging tree is shared, so it is cleared only under the lock.
+# The staging tree is shared between builds, so it is cleared only under the lock:
+# leftovers of an earlier build would otherwise be archived with this one.
 rm -rf "$FS"
 mkdir -p "$FS/bin" "$FS/dev" "$FS/proc" "$FS/sys" "$FS/tmp"
 

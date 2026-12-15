@@ -14,6 +14,7 @@
 use crate::resources::{self, ResourceDescriptor};
 use crate::rmapi::abi;
 use crate::rmapi::client::{self, ShareList, SystemView, UserWrites};
+use crate::rmapi::control_access::PrivLevel;
 use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::{escape, r620_translate, status};
@@ -66,6 +67,15 @@ impl Caller {
     /// True when the request originates from an in-kernel RM client (`RS_PRIV_LEVEL_KERNEL`).
     pub const fn is_kernel(&self) -> bool {
         self.owner == KERNEL_MODESET_OWNER
+    }
+
+    /// The privilege level the control prologue checks the caller at (`API_SECURITY_INFO.privLevel`).
+    pub const fn priv_level(&self) -> PrivLevel {
+        if self.is_kernel() {
+            PrivLevel::Kernel
+        } else {
+            PrivLevel::of_user(self.admin)
+        }
     }
 }
 
@@ -324,6 +334,28 @@ pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
 pub const fn resized_control_matches(cmd: u32, size: u32) -> bool {
     matches!(r620_resized_control(cmd), Some(s) if s == size)
         || matches!(r595_resized_control(cmd), Some(s) if s == size)
+}
+
+/// Controls that 580.178.04 exports PRIVILEGED (`RMCTRL_FLAGS_PRIVILEGED`, 0x4) and 615.71.09 and later export
+/// NON_PRIVILEGED (0x8) with the same parameter block. `0x2080_2a0c` is `NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO`
+/// (`subdeviceCtrlCmdCeGetLceShimInfo`, 12 bytes): `g_subdevice_nvoc.c` gives it flags 0x145 through 610.57.04
+/// and 0x149 from 615.71.09 on. `libcuda.so` sends it from `cuInit` as any user from those releases on (620.85.02
+/// does, 580.178.04's never does) and reports `CUDA_ERROR_NO_DEVICE` when it is refused.
+pub const fn r615_unprivileged_control(cmd: u32) -> bool {
+    matches!(cmd, 0x2080_2a0c)
+}
+
+/// Whether `cmd` may be sent without being an administrator although the active table lists it PRIVILEGED:
+/// under the 580.178.04 interface, the commands of [`r615_unprivileged_control`], for every caller, the way
+/// the R620 parameter sizes are accepted next to the table's ([`extra_control_size_matches`]).
+///
+/// The caller's own release is not asked. It cannot be established: `libcuda.so` never sends
+/// `NV_ESC_CHECK_VERSION_STR`, and what a client does send is its own claim, so a rule keyed on it would not
+/// restrict anyone. This is a deliberate difference from 580.178.04, whose RM refuses these commands to a
+/// caller without administrator rights and whose own userspace never sends them. A GMCAPI-generation interface
+/// has its own exact table, so nothing is added there.
+pub fn unprivileged_since_r615(cmd: u32) -> bool {
+    abi::current() == abi::Abi::R580 && r615_unprivileged_control(cmd)
 }
 
 /// Whether `size` is a 620.73.04 or 595.112.07 extra size of `cmd`, accepted next to the
@@ -2095,6 +2127,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         let synth;
+        let mut converted = false;
         // the object's NVOC class in the active interface's tables (named by its external class: a few NVOC ids,
         // e.g. the event classes', differ between 580 and 615)
         let active = abi::current();
@@ -2134,6 +2167,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             // 0x20801802 BUS_GET_INFO, 0x20800802 BIOS_GET_INFO, 0x00801b01 MSENC_GET_CAPS,
             // 0x00801c01 NVDEC_GET_CAPS (`_nv012973rm`, 24 B),
             // 0x20802002 PERF_GET_LEVEL_INFO (`_nv012984rm`, 24 B).
+            converted = true;
             synth = ControlMethod {
                 class: object.internal_class,
                 id: request.cmd,
@@ -2152,11 +2186,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !abi::native_body_applies(active, request.cmd, request.params_size) {
             return status::NOT_SUPPORTED;
         }
-        if request.cmd == crate::rmapi::gpu::CMD_PERF_LIMITS_SET_STATUS_V2
-            && !caller.admin
-            && !caller.is_kernel()
-        {
-            return status::INSUFFICIENT_PERMISSIONS;
+        // The flag checks of the original's control prologue (`_nv056312rm`): INTERNAL and the
+        // privilege flags of the exported method. The deprecated v1 converters above have no
+        // exported method of their own; they keep their synthetic descriptor's answer.
+        if !converted {
+            if let Err(status) = method.caller_check(caller.priv_level()) {
+                return status;
+            }
         }
         if object.internal_class != CLIENT_CLASS_ID {
             return objects.control(&object, method, params);
