@@ -593,8 +593,7 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                 0x7a => {
                     // INIT_ZM_REG
                     let addr = rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
-                    let data =
-                        rd32(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
+                    let data = rd32(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     off += 9;
                     self.wr32_reg(addr, data)?;
                 }
