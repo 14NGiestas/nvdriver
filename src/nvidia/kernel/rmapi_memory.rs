@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::alloc_registry::{
     pinned_area_bytes, sysmem_make_uncached, sysmem_may_release, AllocLedger, AllocRecord,
-    DmaMapLedger, DmaMapRecord, FileMappingLedger, FileMappingRecord, GpuSlotLedger,
+    DmaMapLedger, DmaMapRecord, FileMappingLedger, FileMappingRecord, FreshTrimPlan, GpuSlotLedger,
     PinnedRangeCache, PinnedSources, SysmemPageAttrs, SysmemPagePool, SysmemUncached,
     UvmCpuDmaLedger, UvmCpuDmaRecord, UvmCpuDmaSlot,
 };
@@ -1079,11 +1079,20 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_pool_popped(pages: u64) {
     ledger.pool_popped(pages);
 }
 
-/// Returns an admission whose pages were never registered.
+/// Returns an admission whose pages were never registered. Per-pool claim credit is retired
+/// explicitly by C via `nv_rs_alloc_reg_pool_popped`, so `unreserve` leaves `pool_claim` intact
+/// to avoid double-debiting another pool's in-flight claim.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_alloc_reg_unreserve(count: u64, user_pinned: bool) {
     let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
-    ledger.unreserve(count, user_pinned);
+    ledger.unreserve_with_claim(count, user_pinned, 0);
+}
+
+/// Pool pages currently claimed by in-flight driver reservations in the aggregate ledger.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_pool_claim() -> u64 {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    ledger.pool_claim()
 }
 
 /// Pages admitted and reserved whose record does not exist yet (0 while the driver is idle).
@@ -1109,6 +1118,32 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_pool_trim_target(
     let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
     let Some(target) = ledger.pool_trim_target(count, map_pages, pool_pages, total_max, mem_max) else {
         return false;
+    };
+    if !out_target.is_null() {
+        unsafe { *out_target = target };
+    }
+    true
+}
+
+/// Plans pool trimming before retrying a failed fresh charge of `pages` (which cannot reuse
+/// pooled pages), returning `true` when the charge can fit (setting `*out_target = pool_pages`
+/// when it already fits after concurrent reclaim, or `*out_target < pool_pages` when trimming to
+/// that size is needed) and `false` only when even an empty pool cannot admit `pages`.
+/// Called with `nv_rs_rmapi_alloc_lock` held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_pool_trim_target_fresh(
+    pages: u64,
+    user_pinned: bool,
+    pool_pages: u64,
+    total_max: u64,
+    mem_max: u64,
+    out_target: *mut u64,
+) -> bool {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    let target = match ledger.fresh_trim_plan(pages, user_pinned, pool_pages, total_max, mem_max) {
+        FreshTrimPlan::CannotFit => return false,
+        FreshTrimPlan::AlreadyFits => pool_pages,
+        FreshTrimPlan::TrimTo(t) => t,
     };
     if !out_target.is_null() {
         unsafe { *out_target = target };
@@ -1183,6 +1218,18 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_charge_map(
     true
 }
 
+/// Returns the fresh page count `nv_rs_alloc_reg_charge_map` needs beyond the record's own
+/// remaining map reservation (0 when `token` is absent/stale or `pages == 0`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_map_fresh_need(token: u64, pages: u64) -> u64 {
+    if token == 0 || pages == 0 {
+        return 0;
+    }
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    let slots = unsafe { &*ptr::addr_of!(ALLOC_SLOTS) };
+    ledger.map_fresh_need(slots.as_slice(), token, pages)
+}
+
 /// Gives back a map charge that never reached a map: what the record named by `token` had reserved for it returns
 /// to its reservation, or to the budget when the record is gone (`AllocLedger::return_map_charge`). A token, not the
 /// record's address: the map outlives the critical section that created it, and its record's address can be taken by
@@ -1229,13 +1276,14 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_insert(
     }
     let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
-    if let Some(tok) = ledger.insert(
+    if let Some(tok) = ledger.insert_with_claim(
         slots.as_mut_slice(),
         alloc_ptr as usize,
         count,
         charge,
         map_charge,
         user_pinned,
+        0,
     ) {
         unsafe { *out_token = tok };
         return true;
@@ -1243,13 +1291,14 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_insert(
     if slots.push(None).is_none() {
         return false;
     }
-    if let Some(tok) = ledger.insert(
+    if let Some(tok) = ledger.insert_with_claim(
         slots.as_mut_slice(),
         alloc_ptr as usize,
         count,
         charge,
         map_charge,
         user_pinned,
+        0,
     ) {
         unsafe { *out_token = tok };
         return true;
@@ -2220,4 +2269,111 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_release_storage() {
     let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
     ledger.reset();
     slots.clear_and_free();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_pool_trim_target_fresh_and_map_fresh_need_reclaim_path() {
+        unsafe {
+            assert_eq!(nv_rs_alloc_reg_total_pages(), 0);
+            assert_eq!(nv_rs_alloc_reg_reserved_pages(), 0);
+
+            assert!(nv_rs_alloc_reg_reserve(64, false, false, 0, 1000, 98));
+            assert!(nv_rs_alloc_reg_reserve_map(2, false, 0, 1000, 98));
+            let mut tok = 0u64;
+            assert!(nv_rs_alloc_reg_insert(
+                0x1000usize as *mut c_void,
+                64,
+                64,
+                2,
+                false,
+                &mut tok
+            ));
+            let mut taken = 0u64;
+            assert!(nv_rs_alloc_reg_charge_map(
+                tok, 2, false, 0, 1000, 98, &mut taken
+            ));
+            assert_eq!(taken, 2);
+
+            // Second-device DMA map blocked by 32 idle PAT pool pages at mem_max = 98.
+            assert!(!nv_rs_alloc_reg_charge_map(
+                tok, 2, false, 32, 1000, 98, &mut taken
+            ));
+            let need = nv_rs_alloc_reg_map_fresh_need(tok, 2);
+            assert_eq!(need, 2);
+            let mut target = u64::MAX;
+            assert!(nv_rs_alloc_reg_pool_trim_target_fresh(
+                need,
+                false,
+                32,
+                1000,
+                98,
+                &mut target
+            ));
+            assert_eq!(target, 30);
+            // After reclaiming the 32-page idle chunk, second-device DMA map succeeds.
+            assert!(nv_rs_alloc_reg_charge_map(
+                tok, 2, false, 0, 1000, 98, &mut taken
+            ));
+            assert_eq!(taken, 0);
+
+            // User-pinned registration ignores mem_max and trims against total_max.
+            assert!(nv_rs_alloc_reg_pool_trim_target_fresh(
+                150,
+                true,
+                32,
+                240,
+                98,
+                &mut target
+            ));
+            assert_eq!(target, 22);
+            // Concurrent shrinker already reclaimed the pool -> AlreadyFits returns true with target == pool_pages.
+            assert!(nv_rs_alloc_reg_pool_trim_target_fresh(
+                150,
+                true,
+                0,
+                240,
+                98,
+                &mut target
+            ));
+            assert_eq!(target, 0);
+            // Exceeding total_max even with an empty pool -> CannotFit returns false.
+            assert!(!nv_rs_alloc_reg_pool_trim_target_fresh(
+                200,
+                true,
+                0,
+                240,
+                98,
+                &mut target
+            ));
+
+            // Per-pool claim isolation through FFI: unreserve does not wipe sibling pool_claim.
+            assert!(nv_rs_alloc_reg_reserve(16, false, true, 32, 1000, 200));
+            assert_eq!(nv_rs_alloc_reg_pool_claim(), 16);
+            assert!(nv_rs_alloc_reg_reserve(8, false, false, 32, 1000, 200));
+            nv_rs_alloc_reg_unreserve(8, false);
+            assert_eq!(nv_rs_alloc_reg_pool_claim(), 16);
+            nv_rs_alloc_reg_pool_popped(16);
+            nv_rs_alloc_reg_unreserve(16, false);
+            assert_eq!(nv_rs_alloc_reg_pool_claim(), 0);
+
+            // Clean up all charges and records.
+            nv_rs_alloc_reg_uncharge_extra(2, false);
+            nv_rs_alloc_reg_return_map_charge(tok, 2, false);
+            let mut ptr_out: *mut c_void = core::ptr::null_mut();
+            let mut charge = 0u64;
+            assert!(nv_rs_alloc_reg_mark_freed_and_put(
+                tok,
+                &mut ptr_out,
+                &mut charge
+            ));
+            nv_rs_alloc_reg_release_charge(charge, false);
+            nv_rs_alloc_reg_release_storage();
+            assert_eq!(nv_rs_alloc_reg_total_pages(), 0);
+            assert_eq!(nv_rs_alloc_reg_reserved_pages(), 0);
+        }
+    }
 }
