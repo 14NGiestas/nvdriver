@@ -246,11 +246,8 @@ impl<'a, I: Io> ExecCtx<'a, I> {
     fn nvreg(&self, mut reg: u32) -> Option<u32> {
         reg &= !0x0000_0003;
         reg &= 0x00ff_fffc;
-        if reg == 0 {
-            None
-        } else {
-            Some(reg)
-        }
+        // Offset 0 is PMC_BOOT_0, which stock scripts read and write.
+        Some(reg)
     }
 
     #[inline]
@@ -429,11 +426,18 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     off += 3;
                     if self.is_exec() {
                         let wait = (u32::from(retry) * 50).min(100);
+                        let mut met = false;
                         for _ in 0..wait {
                             if self.condition_met(cond)? {
+                                met = true;
                                 break;
                             }
                             self.io.delay_us(20_000).map_err(ExecError::Io)?;
+                        }
+                        if !met {
+                            // Stock turns execution off when the retries run out and
+                            // continues with the next opcode (`init_exec_set(false)`).
+                            self.set_exec(false);
                         }
                     }
                 }
@@ -589,12 +593,9 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                 0x7a => {
                     // INIT_ZM_REG
                     let addr = rd32(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
-                    let mut data =
+                    let data =
                         rd32(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     off += 9;
-                    if addr == 0x0000_0200 {
-                        data |= 0x0000_0001;
-                    }
                     self.wr32_reg(addr, data)?;
                 }
                 0x8c | 0x8d | 0x92 => {
@@ -1003,6 +1004,65 @@ mod tests {
             exec_post(&rom[..0x9b], &mut io),
             Err(ExecError::Truncated(0x97))
         );
+        assert_eq!(io.nwrites, 0);
+    }
+
+    #[test]
+    fn zero_offset_register_is_pmc_boot0() {
+        let mut rom = make_bit_i_rom(0x90);
+        // INIT_NV_REG reg 0, mask 0xffff0000, data 0x1234.
+        rom[0x90] = 0x6e;
+        rom[0x91..0x95].copy_from_slice(&0u32.to_le_bytes());
+        rom[0x95..0x99].copy_from_slice(&0xffff_0000u32.to_le_bytes());
+        rom[0x99..0x9d].copy_from_slice(&0x1234u32.to_le_bytes());
+        rom[0x9d] = 0x71;
+        let mut io = MockIo {
+            writes: [(0, 0); 8],
+            nwrites: 0,
+            strap: 0,
+        };
+        exec_post(&rom, &mut io).unwrap();
+        assert_eq!(io.nwrites, 1);
+        assert_eq!(io.writes[0], (0, 0x1234));
+    }
+
+    #[test]
+    fn zm_reg_writes_the_rom_value_to_boot_registers() {
+        let mut rom = make_bit_i_rom(0x90);
+        // INIT_ZM_REG 0x200 = 0x2020: stock writes the ROM value, without OR-ing bit 0.
+        rom[0x90] = 0x7a;
+        rom[0x91..0x95].copy_from_slice(&0x200u32.to_le_bytes());
+        rom[0x95..0x99].copy_from_slice(&0x2020u32.to_le_bytes());
+        rom[0x99] = 0x71;
+        let mut io = MockIo {
+            writes: [(0, 0); 8],
+            nwrites: 0,
+            strap: 0,
+        };
+        exec_post(&rom, &mut io).unwrap();
+        assert_eq!(io.nwrites, 1);
+        assert_eq!(io.writes[0], (0x200, 0x2020));
+    }
+
+    #[test]
+    fn condition_time_expiry_turns_execution_off() {
+        let mut rom = make_bit_i_rom(0x90);
+        // INIT_CONDITION_TIME cond 3, retry 1: the test ROM has no condition table,
+        // so the condition is never met and the retries run out.
+        rom[0x90] = 0x56;
+        rom[0x91] = 0x03;
+        rom[0x92] = 0x01;
+        // INIT_ZM_REG after the expiry must not write.
+        rom[0x93] = 0x7a;
+        rom[0x94..0x98].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        rom[0x98..0x9c].copy_from_slice(&0x55u32.to_le_bytes());
+        rom[0x9c] = 0x71;
+        let mut io = MockIo {
+            writes: [(0, 0); 8],
+            nwrites: 0,
+            strap: 0,
+        };
+        exec_post(&rom, &mut io).unwrap();
         assert_eq!(io.nwrites, 0);
     }
 
