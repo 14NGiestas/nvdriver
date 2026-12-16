@@ -3159,6 +3159,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
             );
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
+        let mut legacy_arch = if profile.id.is_pascal() { 0x130u32 } else { 0x120u32 };
+        let mut legacy_impl = 0u32;
+        let mut legacy_ecc = false;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
                 facts.gp104_topology = read_p4_ce_topology(pci);
@@ -3347,11 +3350,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     }
                 }
             }
-            if profile.id.is_pascal() {
-                let ecc_ctl = rd(0x9a_050c);
-                if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
-                    facts.ecc_enabled = (ecc_ctl & 1) != 0;
-                }
+            // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
+            // for both Maxwell and Pascal so UVM receives the live ECC state at registration.
+            let ecc_ctl = rd(0x9a_050c);
+            if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
+                facts.ecc_enabled = (ecc_ctl & 1) != 0;
             }
             if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
                 use nv_rs_core::rmapi::gpu::gp100_pdi_from_fuses;
@@ -3364,20 +3367,34 @@ pub(crate) unsafe fn activate_legacy_runtime(
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
+            let [arch, imp, _] = facts.arch();
+            if arch != 0 {
+                legacy_arch = arch;
+                legacy_impl = imp;
+            }
+            legacy_ecc = facts.ecc_enabled;
         }
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
+        let legacy_family = nv_rs_core::gpu::chip_arch::ArchFamily::from_boot0_arch(legacy_arch)
+            .unwrap_or(if profile.id.is_pascal() {
+                nv_rs_core::gpu::chip_arch::ArchFamily::Pascal
+            } else {
+                nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
+            });
         let (legacy_pdev_cookie, legacy_bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
-        crate::uvm_interface_ffi::register_live_gv100(
+        crate::uvm_interface_ffi::register_live_legacy_gpu(
             gpu_id,
             legacy_uuid,
             legacy_pci_dev_id,
             total_vram,
+            legacy_family,
+            legacy_arch,
+            legacy_impl,
+            legacy_ecc,
             legacy_pdev_cookie,
             legacy_bar0_vaddr,
-            0,
-            0,
             (legacy_pma_base, legacy_pma_limit),
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
