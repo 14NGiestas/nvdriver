@@ -2015,7 +2015,7 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
         }
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.remove_gpu(gpu_id);
+            (&mut *ptr).gpu_nice.clear_gpu_scheduling(gpu_id);
             (&mut *ptr).classes.remove_gpu(gpu_id);
         }
     }
@@ -8895,6 +8895,33 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_copy_custom_comms(
         let n = (&*node).gpu_nice.copy_custom_desktop_comms(dst);
         ptr::write(out.add(n), 0);
         n
+    }
+}
+
+/// Sets (or clears when `pid == 0`) the active kernel-verified DRM Master for `gpu_id`
+/// and immediately drains any affected TSG scheduling updates.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_drm_master(
+    node: *mut Node,
+    gpu_id: u32,
+    pid: u32,
+    start_time: u64,
+) -> i32 {
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        let dirty = (&mut *node)
+            .gpu_nice
+            .set_drm_master(gpu_id, pid, start_time);
+        #[cfg(not(nv_rs_edu_guest))]
+        if dirty > 0 {
+            drain_gpu_nice_sync(node);
+        }
+        dirty as i32
     }
 }
 
