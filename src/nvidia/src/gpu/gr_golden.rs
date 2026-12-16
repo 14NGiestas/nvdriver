@@ -2345,4 +2345,152 @@ mod tests {
             TIMEOUT
         );
     }
+    #[test]
+    fn validate_regions_gm107_rejects_each_malformed_field() {
+        let ctx = [0u8; 12];
+        let bundle = [0u8; 8];
+        let methods = [0u8; 8];
+        let veid = [0u8; 8];
+        let mut counts = [0u8; 32];
+        counts[0] = 1;
+        let valid = GoldenRegions {
+            sw_bundle_init: &bundle,
+            sw_ctx_load: &ctx,
+            sw_method_init: &methods,
+            sw_veid_bundle_init: &veid,
+            gpc_tpc_counts: counts,
+            gpc_count: 1,
+            tpc_count: 1,
+        };
+        assert_eq!(validate_regions_gm107(&valid), Ok(()));
+        let bad = [
+            GoldenRegions {
+                sw_ctx_load: &[],
+                ..valid
+            },
+            GoldenRegions {
+                sw_ctx_load: &[0u8; 10],
+                ..valid
+            },
+            GoldenRegions {
+                sw_bundle_init: &[],
+                ..valid
+            },
+            GoldenRegions {
+                sw_bundle_init: &[0u8; 4],
+                ..valid
+            },
+            GoldenRegions {
+                sw_method_init: &[],
+                ..valid
+            },
+            GoldenRegions {
+                sw_veid_bundle_init: &[0u8; 4],
+                ..valid
+            },
+            GoldenRegions {
+                gpc_count: 0,
+                ..valid
+            },
+            GoldenRegions {
+                tpc_count: 0,
+                ..valid
+            },
+        ];
+        for regions in bad {
+            assert_eq!(
+                validate_regions_gm107(&regions),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+        }
+    }
+
+    #[test]
+    fn program_cwd_floorsweep_gm107_enumerates_tpcs_in_gpc_order() {
+        let mut counts = [0u8; 32];
+        counts[0] = 2;
+        counts[1] = 1;
+        let regions = GoldenRegions {
+            gpc_tpc_counts: counts,
+            gpc_count: 2,
+            tpc_count: 3,
+            ..GoldenRegions::default()
+        };
+
+        // No GPCs: nothing is programmed.
+        let mut gr = FakeGr::new();
+        program_cwd_floorsweep_gm107(
+            &mut gr,
+            &GoldenRegions {
+                gpc_count: 0,
+                ..regions
+            },
+        );
+        assert!(gr.writes.is_empty());
+
+        let mut gr = FakeGr::new();
+        program_cwd_floorsweep_gm107(&mut gr, &regions);
+        // 3 TPCs x 3 writes, 4 CWD + 4 PD GPC/TPC words, 8 zeroed words,
+        // 0x406500, CWD_FS, the TPC mask, one CWD SM word and 16 inverse words.
+        assert_eq!(gr.writes.len(), 9 + 8 + 8 + 1 + 1 + 1 + 1 + 16);
+        let tpc_bases = [
+            GPC_UNICAST_BASE + TPC_IN_GPC_BASE,
+            GPC_UNICAST_BASE + TPC_IN_GPC_BASE + TPC_STRIDE,
+            GPC_UNICAST_BASE + GPC_STRIDE + TPC_IN_GPC_BASE,
+        ];
+        let sm_sequence: Vec<u32> = tpc_bases
+            .iter()
+            .map(|&base| {
+                gr.writes
+                    .iter()
+                    .find(|&&(reg, _)| reg == base + 0x698)
+                    .unwrap()
+                    .1
+            })
+            .collect();
+        assert_eq!(sm_sequence, [0, 1, 2]);
+        assert!(gr.writes.contains(&(CWD_FS, (3 << 8) | 2)));
+        assert!(gr.writes.contains(&(0x40_41c4, 7)));
+        assert!(gr.writes.contains(&(CWD_GPC_TPC_ID_BASE, 0x12)));
+        assert!(gr.writes.contains(&(PD_GPC_TPC_ID_BASE, 0x12)));
+        assert!(gr.writes.contains(&(CWD_SM_ID_BASE, 0x0010_0100)));
+        assert!(gr.writes.contains(&(CWD_GPC_TPC_SM_ID_BASE, 0x100)));
+        assert!(gr.writes.contains(&(CWD_GPC_TPC_SM_ID_BASE + 4, 2)));
+    }
+
+    #[test]
+    fn program_global_ctx_buffers_gm107_writes_the_global_buffer_registers() {
+        let regions = GoldenRegions::default();
+        let cb = GlobalCtxBuffers {
+            bundle_cb_va: 0x1_0000_6000,
+            bundle_cb_size: 0x3000,
+            pagepool_va: 0x1_0020_0000,
+            attrib_cb_va: 0x1_0100_0000,
+            attrib_cb_size: 0x20_0000,
+        };
+        let mut gr = FakeGr::new();
+        assert_eq!(
+            program_global_ctx_buffers_gm107(&mut gr, &regions, &cb),
+            NvStatus::OK
+        );
+        assert!(gr.writes.contains(&(SCC_RM_PAGEPOOL_BASE, 0x0100_2000)));
+        assert!(gr.writes.contains(&(SCC_RM_PAGEPOOL, 0x8000_0080)));
+        assert!(gr.writes.contains(&(SCC_RM_BUNDLE_CB_BASE, 0x0100_0060)));
+        assert!(gr.writes.contains(&(GPCS_GCC_RM_PAGEPOOL, 0x80)));
+
+        // No global buffers: no register is touched.
+        let mut gr = FakeGr::new();
+        let empty = GlobalCtxBuffers {
+            bundle_cb_va: 0,
+            bundle_cb_size: 0,
+            pagepool_va: 0,
+            attrib_cb_va: 0,
+            attrib_cb_size: 0,
+        };
+        assert_eq!(
+            program_global_ctx_buffers_gm107(&mut gr, &regions, &empty),
+            NvStatus::OK
+        );
+        assert!(gr.writes.is_empty());
+    }
 }
