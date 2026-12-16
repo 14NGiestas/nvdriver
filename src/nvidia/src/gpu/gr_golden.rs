@@ -450,8 +450,22 @@ pub fn program_global_ctx_buffers_gm107<I: Io>(
     regions: &GoldenRegions<'_>,
     cb: &GlobalCtxBuffers,
 ) -> NvStatus {
-    if cb.bundle_cb_va == 0 || cb.pagepool_va == 0 || cb.attrib_cb_va == 0 {
+    let vas = [cb.bundle_cb_va, cb.pagepool_va, cb.attrib_cb_va];
+    if vas.iter().all(|&va| va == 0) {
         return NvStatus::OK;
+    }
+    // A partially populated set is incomplete setup, not no-buffer mode.
+    if vas.contains(&0) {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    // Each VA must be encodable in its register field without truncation:
+    // pagepool and bundle CB are stored >> 8 in 32 bits, attrib >> 12.
+    if cb.pagepool_va & 0xff != 0
+        || cb.bundle_cb_va & 0xff != 0
+        || cb.attrib_cb_va & 0xfff != 0
+        || vas.iter().any(|&va| va >> 40 != 0)
+    {
+        return NvStatus::INVALID_ARGUMENT;
     }
     const ATTRIB_DEFAULT: u32 = 0xaa0;
     const ATTRIB_MAX: u32 = 0xff0;
@@ -853,7 +867,11 @@ pub fn create_golden_diag<I: Io>(
         let mut diag = finish(io, st, 3, false);
         let reset_ok = ctxsw_reset(io) == NvStatus::OK;
         let idle_ok = wait_gr_idle(io) == NvStatus::OK;
-        if !(reset_ok && idle_ok) {
+        // Reset and idle alone do not prove the scratch context is unloaded:
+        // GR_CUR_CTX bit 31 stays set while it is live.
+        let cur = io.read32(GR_CUR_CTX);
+        let retired = !is_pri_error(cur) && (cur & 0x8000_0000) == 0;
+        if !(reset_ok && idle_ok && retired) {
             diag.unload_failed = true;
         }
         return diag;
@@ -975,6 +993,18 @@ pub fn validate_regions_gm107(regions: &GoldenRegions<'_>) -> Result<(), NvStatu
     {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
+    let gpc_count = usize::from(regions.gpc_count).min(32);
+    let active = &regions.gpc_tpc_counts[..gpc_count];
+    let unused = &regions.gpc_tpc_counts[gpc_count..];
+    // Each count is packed into a 4-bit register field, unused GPC entries
+    // must stay zero, and the active counts are the total TPC count.
+    let total: u32 = active.iter().map(|&count| u32::from(count)).sum();
+    if active.iter().any(|&count| count > 0xf)
+        || unused.iter().any(|&count| count != 0)
+        || total != u32::from(regions.tpc_count)
+    {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
     Ok(())
 }
 
@@ -1083,13 +1113,13 @@ pub fn ctxsw_reset_gm107<I: Io>(io: &mut I) -> NvStatus {
 
     io.write32(FECS_CTXSW_RESET_CTL, 0x70);
     io.delay_us(3);
-    if is_pri_error(io.read32(FECS_CTXSW_RESET_CTL)) {
-        io.write32(FE_CTXSW_USER_STATE, 0x10);
-        return TIMEOUT;
-    }
+    let assert_readback = io.read32(FECS_CTXSW_RESET_CTL);
+    // Release the reset even when the assert readback reported a PRI error:
+    // it must never stay asserted, and FE is unhalted either way.
     io.write32(FECS_CTXSW_RESET_CTL, 0x770);
     io.delay_us(3);
-    if is_pri_error(io.read32(FECS_CTXSW_RESET_CTL)) {
+    let release_readback = io.read32(FECS_CTXSW_RESET_CTL);
+    if is_pri_error(assert_readback) || is_pri_error(release_readback) {
         io.write32(FE_CTXSW_USER_STATE, 0x10);
         return TIMEOUT;
     }
@@ -1151,7 +1181,8 @@ pub fn create_golden_diag_gm107<I: Io>(
     let st = replay_init_lists_gm107(io, regions, global_cbs);
     if st != NvStatus::OK {
         let mut diag = finish(io, st, 4, false);
-        if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK {
+        if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK || wait_gr_idle(io) != NvStatus::OK
+        {
             diag.unload_failed = true;
             let _ = ctxsw_reset_gm107(io);
         }
@@ -1160,7 +1191,8 @@ pub fn create_golden_diag_gm107<I: Io>(
     let st = fecs_golden_save(io, inst_block_phys);
     if st != NvStatus::OK {
         let mut diag = finish(io, st, 5, false);
-        if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK {
+        if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK || wait_gr_idle(io) != NvStatus::OK
+        {
             diag.unload_failed = true;
             let _ = ctxsw_reset_gm107(io);
         }
@@ -2024,18 +2056,17 @@ mod tests {
                 fail_on_read,
             };
             assert_eq!(ctxsw_reset_gm107(&mut io), TIMEOUT);
-            assert_eq!(io.reset_reads, fail_on_read);
+            // Both readbacks run: the release is attempted even after the assert readback failed.
+            assert_eq!(io.reset_reads, 2);
             assert_eq!(
                 io.inner.writes.last().copied(),
                 Some((FE_CTXSW_USER_STATE, 0x10)),
                 "FE ctxsw must be unhalted on PRI error during reset readback #{fail_on_read}"
             );
-            if fail_on_read == 1 {
-                assert!(
-                    !io.inner.writes.contains(&(FECS_CTXSW_RESET_CTL, 0x770)),
-                    "must abort before releasing reset when assert readback returned PRI error"
-                );
-            }
+            assert!(
+                io.inner.writes.contains(&(FECS_CTXSW_RESET_CTL, 0x770)),
+                "reset must be released even when readback #{fail_on_read} returned a PRI error"
+            );
         }
     }
 
@@ -2396,6 +2427,30 @@ mod tests {
                 tpc_count: 0,
                 ..valid
             },
+            // Active counts must sum to tpc_count ...
+            GoldenRegions {
+                tpc_count: 2,
+                ..valid
+            },
+            // ... fit their 4-bit field ...
+            GoldenRegions {
+                gpc_tpc_counts: {
+                    let mut c = counts;
+                    c[0] = 0x10;
+                    c
+                },
+                tpc_count: 0x10,
+                ..valid
+            },
+            // ... and unused GPC entries must stay zero.
+            GoldenRegions {
+                gpc_tpc_counts: {
+                    let mut c = counts;
+                    c[1] = 1;
+                    c
+                },
+                ..valid
+            },
         ];
         for regions in bad {
             assert_eq!(
@@ -2477,6 +2532,45 @@ mod tests {
         assert!(gr.writes.contains(&(SCC_RM_PAGEPOOL, 0x8000_0080)));
         assert!(gr.writes.contains(&(SCC_RM_BUNDLE_CB_BASE, 0x0100_0060)));
         assert!(gr.writes.contains(&(GPCS_GCC_RM_PAGEPOOL, 0x80)));
+
+        // A partially populated or unencodable set is rejected before any write.
+        for bad in [
+            GlobalCtxBuffers {
+                bundle_cb_va: 0,
+                ..cb
+            },
+            GlobalCtxBuffers {
+                pagepool_va: 0,
+                ..cb
+            },
+            GlobalCtxBuffers {
+                attrib_cb_va: 0,
+                ..cb
+            },
+            GlobalCtxBuffers {
+                pagepool_va: cb.pagepool_va + 1,
+                ..cb
+            },
+            GlobalCtxBuffers {
+                bundle_cb_va: cb.bundle_cb_va + 1,
+                ..cb
+            },
+            GlobalCtxBuffers {
+                attrib_cb_va: cb.attrib_cb_va + 0x100,
+                ..cb
+            },
+            GlobalCtxBuffers {
+                bundle_cb_va: 1 << 40,
+                ..cb
+            },
+        ] {
+            let mut gr = FakeGr::new();
+            assert_eq!(
+                program_global_ctx_buffers_gm107(&mut gr, &regions, &bad),
+                NvStatus::INVALID_ARGUMENT
+            );
+            assert!(gr.writes.is_empty());
+        }
 
         // No global buffers: no register is touched.
         let mut gr = FakeGr::new();
