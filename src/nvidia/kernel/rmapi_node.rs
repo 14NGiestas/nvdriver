@@ -2649,6 +2649,60 @@ unsafe fn populate_live_inforom(
     props.populate_inforom_from_prom(&mut regs, scratch);
 }
 
+/// Applies any InfoROM `PBL` retired physical VRAM pages captured by the most recent
+/// `populate_live_inforom` scan (or GP100 block-FS fallback when `rd` is supplied) to
+/// `node.classes.memory` for `gpu_id` (#1683). Returns `-ENOMEM` (`-12`) if the
+/// retired-page ledger cannot be updated so activation fails closed rather than
+/// admitting allocations over known-bad VRAM pages.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn apply_live_inforom_retired_pages(
+    node: &mut Node,
+    gpu_id: u32,
+    ecc_enabled: bool,
+    pci: *mut core::ffi::c_void,
+    try_gp100_block_fs: bool,
+) -> Result<(), i32> {
+    let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
+    if scratch.pbl_entry_count == 0 && try_gp100_block_fs {
+        let mut regs = PciPromRegs { pci };
+        let rd32 = |addr: u64| {
+            use nv_rs_core::gpu::registers::RegisterIo;
+            regs.read32(addr as u32).unwrap_or(u32::MAX)
+        };
+        if let Some(len) =
+            nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, &mut scratch.obj_buf)
+        {
+            if let Ok((_, n)) =
+                nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
+                    &scratch.obj_buf[..len],
+                    false,
+                    &mut scratch.pbl_ecc_on_pages,
+                    &mut scratch.pbl_ecc_off_pages,
+                    &mut scratch.pbl_sources,
+                )
+            {
+                scratch.pbl_entry_count = n;
+            }
+        }
+    }
+    let count = scratch
+        .pbl_entry_count
+        .min(nv_rs_core::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES);
+    if count == 0 {
+        return Ok(());
+    }
+    let pfns = if ecc_enabled {
+        &scratch.pbl_ecc_on_pages[..count]
+    } else {
+        &scratch.pbl_ecc_off_pages[..count]
+    };
+    node.classes
+        .memory
+        .set_retired_pfns(gpu_id, pfns)
+        .map_err(|_| nv_rs_core::rmapi::system::ENOMEM)
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn check_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> Result<(), i32> {
     unsafe extern "C" {
@@ -2822,6 +2876,7 @@ pub(crate) unsafe fn activate_runtime(
             // the engine is active again; a failed read keeps it `Invalidated` (#500).
             refresh_invalidated_ce_states(node);
         }
+        let mut gv100_reg: Option<([u8; 16], u32, bool)> = None;
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
             f.gv100_gr_static_info_loaded =
                 (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();
@@ -2849,6 +2904,21 @@ pub(crate) unsafe fn activate_runtime(
             f.perf_test_spec = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
             refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
+            // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
+            // before selecting ECC-on vs ECC-off InfoROM PBL retired PFNs (#1683).
+            let ecc_ctl = rd(0x9a_050c);
+            if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
+                f.ecc_enabled = (ecc_ctl & 1) != 0;
+            }
+            gv100_reg = Some((uuid, f.pci_device_id, f.ecc_enabled));
+        }
+        if let Some((uuid, pci_device_id, gv100_ecc_enabled)) = gv100_reg {
+            if let Err(err) =
+                apply_live_inforom_retired_pages(node, gpu_id, gv100_ecc_enabled, pci, true)
+            {
+                let _ = deactivate_runtime(pci);
+                return Err(err);
+            }
             let (pdev_cookie, bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
             let (fault_ring_cpu, fault_ring_size) = (*ptr::addr_of!(LIVE_ENGINES))
                 .by_gpu(gpu_id)
@@ -2858,7 +2928,7 @@ pub(crate) unsafe fn activate_runtime(
             crate::uvm_interface_ffi::register_live_gv100(
                 gpu_id,
                 uuid,
-                f.pci_device_id,
+                pci_device_id,
                 clamped_vram,
                 pdev_cookie,
                 bar0_vaddr,
@@ -3373,6 +3443,16 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 legacy_impl = imp;
             }
             legacy_ecc = facts.ecc_enabled;
+        }
+        let (legacy_ecc_enabled, is_gp100) = node
+            .gpus
+            .facts(gpu_id)
+            .map_or((false, false), |f| (f.ecc_enabled, f.is_gp100()));
+        if let Err(err) =
+            apply_live_inforom_retired_pages(node, gpu_id, legacy_ecc_enabled, pci, is_gp100)
+        {
+            let _ = deactivate_runtime(pci);
+            return Err(err);
         }
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
