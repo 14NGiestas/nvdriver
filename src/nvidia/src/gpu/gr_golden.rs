@@ -921,9 +921,10 @@ pub fn create_golden_diag<I: Io>(
 
 /// GM107 CWD/PD floorsweep + SM ID programming (`_nv033405rm` writes `TPC + 0x698`,
 /// `GPC + 0xc10 + tpc*4`, `TPC + 0x088`, and `_nv033340rm` writes `0x406500 = 1`).
-pub fn program_cwd_floorsweep_gm107<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) {
-    if regions.gpc_count == 0 {
-        return;
+pub fn program_cwd_floorsweep_gm107<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) -> NvStatus {
+    // Direct callers get the same topology checks as the replay path.
+    if let Err(st) = validate_regions_gm107(regions) {
+        return st;
     }
     let gpc_count = usize::from(regions.gpc_count).min(32);
 
@@ -985,6 +986,7 @@ pub fn program_cwd_floorsweep_gm107<I: Io>(io: &mut I, regions: &GoldenRegions<'
     for (i, &w) in inv_sm_words.iter().enumerate() {
         io.write32(CWD_GPC_TPC_SM_ID_BASE + (i as u32) * 4, w);
     }
+    NvStatus::OK
 }
 
 /// Validates required GM107 netlist init-list regions and record widths before touching GR:
@@ -1000,6 +1002,7 @@ pub fn validate_regions_gm107(regions: &GoldenRegions<'_>) -> Result<(), NvStatu
         || !regions.sw_method_init.len().is_multiple_of(8)
         || !regions.sw_veid_bundle_init.len().is_multiple_of(8)
         || regions.gpc_count == 0
+        || regions.gpc_count > 32
         || regions.tpc_count == 0
     {
         return Err(NvStatus::INVALID_ARGUMENT);
@@ -1054,7 +1057,10 @@ pub fn replay_init_lists_gm107<I: Io>(
         io.write32(FE_CTXSW_HALT_REG, saved_404154);
         return st;
     }
-    program_cwd_floorsweep_gm107(io, regions);
+    let st = program_cwd_floorsweep_gm107(io, regions);
+    if st != NvStatus::OK {
+        return st;
+    }
 
     let st = wait_gr_idle(io);
     if st != NvStatus::OK {
@@ -1216,7 +1222,7 @@ pub fn create_golden_diag_gm107<I: Io>(
         return diag;
     }
     let st = wait_gr_idle(io);
-    finish(io, st, 7, false)
+    finish(io, st, 7, st != NvStatus::OK)
 }
 
 /// Complete GV100 golden context creation sequence:
@@ -2438,6 +2444,10 @@ mod tests {
                 tpc_count: 0,
                 ..valid
             },
+            GoldenRegions {
+                gpc_count: 33,
+                ..valid
+            },
             // Active counts must sum to tpc_count ...
             GoldenRegions {
                 tpc_count: 2,
@@ -2477,25 +2487,39 @@ mod tests {
         counts[0] = 2;
         counts[1] = 1;
         let regions = GoldenRegions {
+            sw_ctx_load: &[0u8; 12],
+            sw_bundle_init: &[0u8; 8],
+            sw_method_init: &[0u8; 8],
             gpc_tpc_counts: counts,
             gpc_count: 2,
             tpc_count: 3,
             ..GoldenRegions::default()
         };
 
-        // No GPCs: nothing is programmed.
-        let mut gr = FakeGr::new();
-        program_cwd_floorsweep_gm107(
-            &mut gr,
-            &GoldenRegions {
+        // An inconsistent topology is rejected before any programming.
+        for bad in [
+            GoldenRegions {
                 gpc_count: 0,
                 ..regions
             },
-        );
-        assert!(gr.writes.is_empty());
+            GoldenRegions {
+                tpc_count: 4,
+                ..regions
+            },
+        ] {
+            let mut gr = FakeGr::new();
+            assert_eq!(
+                program_cwd_floorsweep_gm107(&mut gr, &bad),
+                NvStatus::INVALID_ARGUMENT
+            );
+            assert!(gr.writes.is_empty());
+        }
 
         let mut gr = FakeGr::new();
-        program_cwd_floorsweep_gm107(&mut gr, &regions);
+        assert_eq!(
+            program_cwd_floorsweep_gm107(&mut gr, &regions),
+            NvStatus::OK
+        );
         // 3 TPCs x 3 writes, 4 CWD + 4 PD GPC/TPC words, 8 zeroed words,
         // 0x406500, CWD_FS, the TPC mask, one CWD SM word and 16 inverse words.
         assert_eq!(gr.writes.len(), 9 + 8 + 8 + 1 + 1 + 1 + 1 + 16);
