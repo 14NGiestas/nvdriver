@@ -374,8 +374,19 @@ pub fn program_global_ctx_buffers<I: Io>(
     regions: &GoldenRegions<'_>,
     cb: &GlobalCtxBuffers,
 ) -> NvStatus {
-    if cb.bundle_cb_va == 0 || cb.pagepool_va == 0 || cb.attrib_cb_va == 0 {
+    let vas = [cb.bundle_cb_va, cb.pagepool_va, cb.attrib_cb_va];
+    if vas.iter().all(|&va| va == 0) {
         return NvStatus::OK;
+    }
+    // A partially populated set is incomplete setup, not no-buffer mode, and
+    // each VA must be encodable in its register field without truncation.
+    if vas.contains(&0)
+        || cb.pagepool_va & 0xff != 0
+        || cb.bundle_cb_va & 0xff != 0
+        || cb.attrib_cb_va & 0xfff != 0
+        || vas.iter().any(|&va| va >> 40 != 0)
+    {
+        return NvStatus::INVALID_ARGUMENT;
     }
     let pagepool_base = (cb.pagepool_va >> 8) as u32;
     let bundle_base = (cb.bundle_cb_va >> 8) as u32;
@@ -2567,6 +2578,12 @@ mod tests {
             let mut gr = FakeGr::new();
             assert_eq!(
                 program_global_ctx_buffers_gm107(&mut gr, &regions, &bad),
+                NvStatus::INVALID_ARGUMENT
+            );
+            assert!(gr.writes.is_empty());
+            let mut gr = FakeGr::new();
+            assert_eq!(
+                program_global_ctx_buffers(&mut gr, &regions, &bad),
                 NvStatus::INVALID_ARGUMENT
             );
             assert!(gr.writes.is_empty());
