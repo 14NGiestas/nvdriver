@@ -2742,6 +2742,9 @@ pub struct GpuFacts {
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
     pub bios_oem_version: u8,
+    /// Activation has tried the PROM read of `bios_version` (whatever its result). Until then
+    /// the two fields above hold the registration seed, not this board's values.
+    pub bios_version_read: bool,
     /// Per-board P0 / Boost clock ratings parsed from PROM VBIOS (`BIT 'C'` + `BIT 'P'`).
     pub vbios_clocks: Option<crate::rmapi::nvml_ctrl::VbiosP0Clocks>,
     /// The VBIOS PERF TEST SPEC record (`nvml_ctrl::read_prom_perf_test_spec`) that
@@ -3066,6 +3069,7 @@ impl GpuFacts {
             gp100_inforom: None,
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
+            bios_version_read: false,
             vbios_clocks: None,
             perf_test_spec: None,
             vbios_ecc_capable: None,
@@ -12698,6 +12702,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 gpu.bios_oem_version,
                 params,
                 self.nested,
+            ),
+            // Before the batch-5 entry, which keeps the GV100 mock's reply for the
+            // multi-state oracle (`ctrl_ext5::mc_0810`).
+            ctrl_ext5::CMD_MC_0810 => crate::rmapi::nvml_ctrl::bios_info_v2_with_version(
+                gpu.bios_version_read
+                    .then_some((gpu.bios_version, gpu.bios_oem_version)),
+                params,
             ),
             CMD_GPU_QUERY_ECC_CONFIGURATION => {
                 crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(gpu.ecc_enabled, params)

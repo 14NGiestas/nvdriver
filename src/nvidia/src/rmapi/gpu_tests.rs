@@ -12288,6 +12288,23 @@ fn subdevice_control_on_gpu(
     device_id: u16,
     is_virtual: bool,
     cmd: u32,
+    params: Vec<u8>,
+) -> (u32, Vec<u8>) {
+    subdevice_control_with(
+        boot0,
+        device_id,
+        |f| f.props.is_virtual = is_virtual,
+        cmd,
+        params,
+    )
+}
+
+/// As `subdevice_control_on`, after `prepare` has adjusted the GPU's facts.
+fn subdevice_control_with(
+    boot0: u32,
+    device_id: u16,
+    prepare: impl FnOnce(&mut GpuFacts),
+    cmd: u32,
     mut params: Vec<u8>,
 ) -> (u32, Vec<u8>) {
     let mut node = Box::new(Node::new());
@@ -12300,7 +12317,7 @@ fn subdevice_control_on_gpu(
         boot0 as u8,
     ));
     if let Some(f) = g.facts.as_mut() {
-        f.props.is_virtual = is_virtual;
+        prepare(f);
     }
     node.gpus.add(g).unwrap();
     node.gpu_open(0).unwrap();
@@ -12325,6 +12342,44 @@ fn subdevice_control_on_gpu(
     let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
     assert_eq!(rc, 0);
     (word(&top, 28), params)
+}
+
+/// `0x20800810` (`BIOS_GET_INFO_V2`) on the native path answers REVISION and OEM_REVISION from
+/// the GPU's VBIOS facts (`_nv057395rm`, `bios_info_v2_tests`), as `0x20800802` does, not the
+/// zero words of the GV100 mock's variant-0 handler. Here the facts are `GpuFacts::new`'s,
+/// marked read; before activation has read the VBIOS the reply is `INVALID_STATE`.
+#[test]
+fn bios_info_v2_answers_the_vbios_revision_on_pre_gsp_chips() {
+    // GM107, GP102, GV100.
+    for (boot0, device_id) in [
+        (0x1170_00a2u32, 0x1380u16),
+        (0x1320_00a1, 0x1b06),
+        (0x1400_00a1, 0x1db1),
+    ] {
+        let mut params = std::vec![0u8; 124];
+        params[0..4].copy_from_slice(&3u32.to_le_bytes());
+        params[4..8].copy_from_slice(&1u32.to_le_bytes());
+        params[12..16].copy_from_slice(&0u32.to_le_bytes());
+        params[20..24].copy_from_slice(&2u32.to_le_bytes());
+        params[24..28].copy_from_slice(&0xa5a5_a5a5u32.to_le_bytes());
+        let (st, unread) = subdevice_control_on(boot0, device_id, 0x2080_0810, params.clone());
+        assert_eq!(st, 0x40, "boot0 {boot0:#x}: not read yet is INVALID_STATE");
+        assert_eq!(unread, params, "boot0 {boot0:#x}: list untouched");
+        let (st, reply) = subdevice_control_with(
+            boot0,
+            device_id,
+            |f| f.bios_version_read = true,
+            0x2080_0810,
+            params,
+        );
+        assert_eq!(st, 0x1f, "boot0 {boot0:#x}: index 2 sets INVALID_ARGUMENT");
+        let data = |i: usize| u32::from_le_bytes(reply[8 + 8 * i..12 + 8 * i].try_into().unwrap());
+        assert_eq!(
+            (data(0), data(1), data(2)),
+            (0x03, 0x8800_4300, 0),
+            "boot0 {boot0:#x}"
+        );
+    }
 }
 
 /// `0x20803001` / `0x20803002` on pre-GSP chips without a KernelNvlink child (#371).
