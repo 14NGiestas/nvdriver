@@ -7273,6 +7273,47 @@ fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
         u32::from_le_bytes(gsp_valid_ram[8..12].try_into().unwrap()),
         (phys_fb_12g >> 10) as u32
     );
+
+    // Dynamic BAR1 stats (0x1d BAR1_AVAIL_SIZE, 0x1f BAR1_MAX_CONTIGUOUS_AVAIL_SIZE) are
+    // patched in KiB when dynamic BAR1 is active, and left untouched when None.
+    let mut gsp_bar1 = [0u8; 4 + 2 * 8];
+    gsp_bar1[0..4].copy_from_slice(&2u32.to_le_bytes());
+    gsp_bar1[4..8].copy_from_slice(&0x1du32.to_le_bytes());
+    gsp_bar1[8..12].copy_from_slice(&0x1111u32.to_le_bytes());
+    gsp_bar1[12..16].copy_from_slice(&0x1fu32.to_le_bytes());
+    gsp_bar1[16..20].copy_from_slice(&0x2222u32.to_le_bytes());
+    patch_fb_info_v2_gsp_reply_with_bar1(
+        &mut gsp_bar1,
+        0,
+        phys_client_12g,
+        phys_client_12g,
+        phys_client_12g,
+        None,
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_bar1[8..12].try_into().unwrap()),
+        0x1111
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_bar1[16..20].try_into().unwrap()),
+        0x2222
+    );
+    patch_fb_info_v2_gsp_reply_with_bar1(
+        &mut gsp_bar1,
+        0,
+        phys_client_12g,
+        phys_client_12g,
+        phys_client_12g,
+        Some((0x95f_0000, 0x600_0000)),
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_bar1[8..12].try_into().unwrap()),
+        (0x95f_0000u64 >> 10) as u32
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_bar1[16..20].try_into().unwrap()),
+        (0x600_0000u64 >> 10) as u32
+    );
 }
 
 #[test]
@@ -22079,11 +22120,11 @@ mod pr10_tests {
                 offset: u64,
                 length: u64,
                 read_only: bool,
-            ) -> Result<(u64, u64), NvStatus> {
+            ) -> Result<(u64, u64, bool), NvStatus> {
                 let (_, cookie) = self.reserve_one(offset, length, read_only)?;
                 let kva = self.next_kva;
                 self.next_kva += 0x10_0000;
-                Ok((kva, cookie))
+                Ok((kva, cookie, true))
             }
             fn kernel_video_phys_with_cookie(
                 &mut self,
@@ -22091,9 +22132,9 @@ mod pr10_tests {
                 offset: u64,
                 length: u64,
                 read_only: bool,
-            ) -> Result<(u64, u64), NvStatus> {
+            ) -> Result<(u64, u64, bool), NvStatus> {
                 let (bar1_off, cookie) = self.reserve_one(offset, length, read_only)?;
-                Ok((BAR1_PHYS + bar1_off, cookie))
+                Ok((BAR1_PHYS + bar1_off, cookie, true))
             }
             fn kernel_unmap_io(&mut self, address: u64) {
                 self.unmap_events.push(("kernel_unmap_io", address));
@@ -22565,10 +22606,14 @@ mod pr10_tests {
         );
         let cookie_phys = *os.active_cookies.last().unwrap();
 
-        // Also seed a static-identity (`bar1_cookie == 0`) mapping on `gpu_id` and a dynamic
-        // BAR1 kernel mapping on an unrelated GPU (`gpu_other`) to verify strict filtering.
+        // Also seed a non-hybrid static (`runtime_bar1 == false`) mapping on `gpu_id`, two hybrid
+        // static-prefix (`bar1_cookie == 0, runtime_bar1 == true`) mappings (one ioremap, one
+        // phys_only) on `gpu_id`, and a dynamic BAR1 kernel mapping on an unrelated GPU
+        // (`gpu_other`) to verify strict filtering and teardown.
         let gpu_other = gpu_id + 0x100;
         let static_kva = 0xffff_b000_0000_1000u64;
+        let hybrid_static_io_kva = 0xffff_b000_0000_1800u64;
+        let hybrid_static_phys = 0x0000_00e0_0000_1000u64;
         let other_gpu_kva = 0xffff_b000_0000_2000u64;
         node.classes
             .memory
@@ -22583,6 +22628,39 @@ mod pr10_tests {
                 kernel_io: true,
                 userd_cookie: 0,
                 bar1_cookie: 0,
+                runtime_bar1: false,
+            })
+            .unwrap();
+        node.classes
+            .memory
+            .add_mapping(memory::Mapping {
+                client: kcl2,
+                memory: 0x205,
+                gpu: gpu_id,
+                address: hybrid_static_io_kva,
+                video: true,
+                kernel: true,
+                phys_only: false,
+                kernel_io: true,
+                userd_cookie: 0,
+                bar1_cookie: 0,
+                runtime_bar1: true,
+            })
+            .unwrap();
+        node.classes
+            .memory
+            .add_mapping(memory::Mapping {
+                client: kcl2,
+                memory: 0x206,
+                gpu: gpu_id,
+                address: hybrid_static_phys,
+                video: true,
+                kernel: true,
+                phys_only: true,
+                kernel_io: false,
+                userd_cookie: 0,
+                bar1_cookie: 0,
+                runtime_bar1: true,
             })
             .unwrap();
         node.classes
@@ -22598,6 +22676,7 @@ mod pr10_tests {
                 kernel_io: true,
                 userd_cookie: 0,
                 bar1_cookie: 99,
+                runtime_bar1: true,
             })
             .unwrap();
 
@@ -22605,7 +22684,7 @@ mod pr10_tests {
         node.classes
             .memory
             .release_bar1_mappings_for_gpu(&mut os, gpu_id);
-        assert_eq!(os.unmap_events.len(), 3);
+        assert_eq!(os.unmap_events.len(), 4);
         let io_pos = os
             .unmap_events
             .iter()
@@ -22619,6 +22698,25 @@ mod pr10_tests {
         assert!(os
             .unmap_events
             .contains(&("unmap_video_cookie", cookie_phys)));
+        assert!(
+            os.unmap_events
+                .contains(&("kernel_unmap_io", hybrid_static_io_kva)),
+            "hybrid static-prefix ioremap must call kernel_unmap_io on BAR1 teardown"
+        );
+        assert!(
+            node.classes
+                .memory
+                .take_mapping(kcl2, 0x205, hybrid_static_io_kva)
+                .is_none(),
+            "hybrid static-prefix ioremap record must be removed"
+        );
+        assert!(
+            node.classes
+                .memory
+                .take_mapping(kcl2, 0x206, hybrid_static_phys)
+                .is_none(),
+            "hybrid static-prefix phys_only record must be removed without iounmap"
+        );
         assert!(os.active_cookies.is_empty());
         assert_eq!(os.alloc.active_span_count(), 0);
 
