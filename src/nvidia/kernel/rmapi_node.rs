@@ -456,6 +456,7 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
     temp_max_c: u32,
     temp_crit_c: u32,
 ) {
+    // GSP telemetry updates live samples; GSP memory-clock validity stays Unread.
     unsafe {
         if power_cap_mw != 0 || temp_max_c != 0 || temp_crit_c != 0 {
             #[cfg(not(test))]
@@ -505,24 +506,12 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-struct LivePstateLowPowerSlot {
-    gpu_id: core::sync::atomic::AtomicU32,
-    low_power: core::sync::atomic::AtomicBool,
-}
+static LIVE_PSTATE_LOW_POWER_GPU_IDS: [nv_rs_core::gpu::telemetry_validity::GpuSlotKey; 32] =
+    [const { nv_rs_core::gpu::telemetry_validity::GpuSlotKey::empty() }; 32];
 
 #[cfg(not(nv_rs_edu_guest))]
-impl LivePstateLowPowerSlot {
-    const fn empty() -> Self {
-        Self {
-            gpu_id: core::sync::atomic::AtomicU32::new(u32::MAX),
-            low_power: core::sync::atomic::AtomicBool::new(false),
-        }
-    }
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-static LIVE_PSTATE_LOW_POWER_SLOTS: [LivePstateLowPowerSlot; 32] =
-    [const { LivePstateLowPowerSlot::empty() }; 32];
+static LIVE_PSTATE_LOW_POWER_VALUES: [core::sync::atomic::AtomicBool; 32] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; 32];
 
 #[cfg(not(nv_rs_edu_guest))]
 static LIVE_PSTATE_LOW_POWER_DIRTY: core::sync::atomic::AtomicBool =
@@ -534,35 +523,12 @@ static LIVE_PSTATE_LOW_POWER_DIRTY: core::sync::atomic::AtomicBool =
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn set_live_pstate_low_power(gpu_id: u32, low_power: bool) {
     use core::sync::atomic::Ordering;
-    if gpu_id == u32::MAX {
-        return;
-    }
-    for slot in &LIVE_PSTATE_LOW_POWER_SLOTS {
-        if slot.gpu_id.load(Ordering::Acquire) == gpu_id {
-            slot.low_power.store(low_power, Ordering::Release);
-            LIVE_PSTATE_LOW_POWER_DIRTY.store(true, Ordering::Release);
-            return;
-        }
-    }
-    for slot in &LIVE_PSTATE_LOW_POWER_SLOTS {
-        match slot.gpu_id.compare_exchange(
-            u32::MAX,
-            gpu_id,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                slot.low_power.store(low_power, Ordering::Release);
-                LIVE_PSTATE_LOW_POWER_DIRTY.store(true, Ordering::Release);
-                return;
-            }
-            Err(existing) if existing == gpu_id => {
-                slot.low_power.store(low_power, Ordering::Release);
-                LIVE_PSTATE_LOW_POWER_DIRTY.store(true, Ordering::Release);
-                return;
-            }
-            Err(_) => {}
-        }
+    if let Some(index) = nv_rs_core::gpu::telemetry_validity::find_or_claim_gpu_slot(
+        &LIVE_PSTATE_LOW_POWER_GPU_IDS,
+        gpu_id,
+    ) {
+        LIVE_PSTATE_LOW_POWER_VALUES[index].store(low_power, Ordering::Release);
+        LIVE_PSTATE_LOW_POWER_DIRTY.store(true, Ordering::Release);
     }
 }
 
@@ -574,13 +540,13 @@ fn sync_live_pstate_low_power(node: &mut Node) {
     if !LIVE_PSTATE_LOW_POWER_DIRTY.swap(false, Ordering::AcqRel) {
         return;
     }
-    for slot in &LIVE_PSTATE_LOW_POWER_SLOTS {
-        let gpu_id = slot.gpu_id.load(Ordering::Acquire);
+    for (index, key) in LIVE_PSTATE_LOW_POWER_GPU_IDS.iter().enumerate() {
+        let gpu_id = key.load();
         if gpu_id == u32::MAX {
             continue;
         }
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
-            f.live_pstate_low_power = slot.low_power.load(Ordering::Acquire);
+            f.live_pstate_low_power = LIVE_PSTATE_LOW_POWER_VALUES[index].load(Ordering::Acquire);
         }
     }
 }
@@ -589,15 +555,11 @@ fn sync_live_pstate_low_power(node: &mut Node) {
 #[cfg(not(nv_rs_edu_guest))]
 fn live_pstate_low_power_for(gpu_id: u32) -> Option<bool> {
     use core::sync::atomic::Ordering;
-    if gpu_id == u32::MAX {
-        return None;
-    }
-    for slot in &LIVE_PSTATE_LOW_POWER_SLOTS {
-        if slot.gpu_id.load(Ordering::Acquire) == gpu_id {
-            return Some(slot.low_power.load(Ordering::Acquire));
-        }
-    }
-    None
+    let index = nv_rs_core::gpu::telemetry_validity::find_gpu_slot(
+        &LIVE_PSTATE_LOW_POWER_GPU_IDS,
+        gpu_id,
+    )?;
+    Some(LIVE_PSTATE_LOW_POWER_VALUES[index].load(Ordering::Acquire))
 }
 
 /// Bytes of a GV100's video memory its BAR1 identity window maps from VRAM 0 (`bar1_bringup`'s
@@ -3132,32 +3094,63 @@ pub(crate) unsafe fn update_live_telemetry(
                 f.live_nvd_khz = khz;
             }
         }
+        let mut mclk_state = nv_rs_core::gpu::telemetry_validity::State::Unread;
         let mut invalidate_hwmon_mem_clk = false;
         if mclk_khz >= 400_000 {
             f.live_mclk_khz = mclk_khz;
             f.live_mclk_observed = true;
+            mclk_state = nv_rs_core::gpu::telemetry_validity::State::Valid;
         } else if mclk_khz == 0 {
             use nv_rs_core::gpu::legacy_hal::chip::{profile_for_arch_impl, ChipId};
 
             let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
             let profile =
                 profile_for_arch_impl((boot_id.boot0_arch >> 4) as u8, boot_id.boot0_impl as u8);
-            let live_mclk_khz = match profile.map(|p| p.id) {
-                Some(id) if nv_rs_core::gpu::gm107_clock::uses_pll_mclk_readback(id) => {
-                    nv_rs_core::gpu::gm107_clock::live_mclk_khz(|off| {
+            let (decoder_attempted, live_mclk_khz) = match profile.map(|p| p.id) {
+                Some(id) if nv_rs_core::gpu::gm107_clock::uses_pll_mclk_readback(id) => (
+                    true,
+                    nv_rs_core::gpu::gm107_clock::live_mclk_khz_status(|off| {
                         let mut v = 0;
-                        (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
-                    })
-                }
-                Some(ChipId::Gp100) => {
+                        (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0)
+                            .then_some(v)
+                            .ok_or(nv_rs_core::gpu::telemetry_validity::ReadFailure::Unreadable)
+                    }),
+                ),
+                Some(ChipId::Gp100) => (
+                    true,
                     // GP100 HBM2 PLL coefficient at FBPA site 2.
-                    nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz(rd(0x90_9250))
-                }
-                _ => None,
+                    {
+                        let mut coeff = 0;
+                        if nv_rs_pci_read32(pci, 0x90_9250, &mut coeff) != 0 {
+                            Err(nv_rs_core::gpu::telemetry_validity::ReadFailure::Unreadable)
+                        } else {
+                            nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz_status(coeff)
+                        }
+                    },
+                ),
+                _ => (false, Ok(None)),
             };
-            if let Some(khz) = live_mclk_khz {
-                f.live_mclk_khz = khz;
-                f.live_mclk_observed = true;
+            if decoder_attempted {
+                match live_mclk_khz {
+                    Ok(Some(khz)) => {
+                        f.live_mclk_khz = khz;
+                        f.live_mclk_observed = true;
+                        mclk_state = nv_rs_core::gpu::telemetry_validity::State::Valid;
+                    }
+                    Err(nv_rs_core::gpu::telemetry_validity::ReadFailure::Unreadable) => {
+                        mclk_state = nv_rs_core::gpu::telemetry_validity::State::Failed;
+                        invalidate_hwmon_mem_clk = true;
+                    }
+                    Ok(None) => {
+                        // Readable but undecodable: a failed read stays suppressed until a
+                        // successful sample, otherwise the architecture seed is served.
+                        mclk_state = nv_rs_core::gpu::telemetry_validity::undecodable_sample_state(
+                            f.mclk_state,
+                        );
+                        invalidate_hwmon_mem_clk = mclk_state
+                            == nv_rs_core::gpu::telemetry_validity::State::Failed;
+                    }
+                }
             } else if boot_id.boot0_arch == 0x140 && boot_id.boot0_impl == 0 {
                 // GV100 passes `mclk_khz == 0` when `HbmSession` is in `ClockUnknown` /
                 // `SurveyFailed` (e.g. awaiting deferred rollback): invalidate the stored
@@ -3168,6 +3161,11 @@ pub(crate) unsafe fn update_live_telemetry(
                 invalidate_hwmon_mem_clk = true;
             }
         }
+        f.mclk_state = nv_rs_core::gpu::telemetry_validity::sampled_state(
+            f.mclk_state,
+            mclk_khz,
+            mclk_state,
+        );
         if let Some(uv) = hw_volt_uv {
             if (500_000..=1_500_000).contains(&uv) {
                 f.live_volt_uv = uv;
@@ -3212,7 +3210,7 @@ pub(crate) unsafe fn update_live_telemetry(
                 Some(f.temp_celsius.max(0) as u32),
                 Some(f.live_power_mw),
                 Some(f.live_gpc_khz),
-                Some(f.live_mclk_khz),
+                f.reported_mclk_khz(),
                 Some(f.live_gpu_util_pct),
                 Some(f.live_mem_util_pct),
             )
