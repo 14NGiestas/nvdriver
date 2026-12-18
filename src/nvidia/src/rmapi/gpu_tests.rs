@@ -2487,9 +2487,10 @@ fn gpu_info_compression_backing_copy_type_follows_the_gpu_and_memory_manager() {
     }
 }
 
-/// `0x20800102` indices 0x23/0x24 (GPU PDI) on a Tesla P100 PCIe 16 GB: stock 580.178.04 prints
-/// the value of BAR0 0x21358 (low 16 bits) and 0x21344 [O]. Without the words, and on every
-/// other board and chip, the answer stays the first six bytes of the GPU UUID.
+/// `0x20800102` indices 0x23/0x24 (GPU PDI): on a Tesla P100 PCIe 16 GB stock 580.178.04
+/// prints the value of BAR0 0x21358 (low 16 bits) and 0x21344 [O]; on GP102 and GP104 their fuse
+/// table gives 0x21348 and 0x21344 [D]. Without the words, and on every other board and chip, the
+/// answer stays the first six bytes of the GPU UUID.
 #[test]
 fn gp100_pdi_comes_from_the_fuse_words_other_chips_unchanged() {
     // Made-up fuse words.
@@ -2499,7 +2500,11 @@ fn gp100_pdi_comes_from_the_fuse_words_other_chips_unchanged() {
     );
     assert_eq!(gp100_pdi_from_fuses(0xbadf_1100, 0x0000_4567), None);
     assert_eq!(gp100_pdi_from_fuses(0x89ab_cdef, u32::MAX), None);
-    assert_eq!(gp100_pdi_from_fuses(0x89ab_cdef, 0x0001_4567), None);
+    // Stock returns the high word unmasked: bits above 16 are kept, not rejected.
+    assert_eq!(
+        gp100_pdi_from_fuses(0x89ab_cdef, 0x0001_4567),
+        Some(0x0001_4567_89ab_cdef)
+    );
     let info = |sub: &mut Gp100Subdevice| {
         let mut params = std::vec![0u8; 564];
         params[0..4].copy_from_slice(&2u32.to_le_bytes());
@@ -2520,13 +2525,38 @@ fn gp100_pdi_comes_from_the_fuse_words_other_chips_unchanged() {
     assert_eq!((word(&after, 8), word(&after, 16)), (0x89ab_cdef, 0x4567));
     p100.facts().gp100_pdi = None;
     assert_eq!(info(&mut p100), before);
-    // The 12 GB P100 board, GV100, GP102 and GP104 keep their bytes even with a PDI in their
-    // facts.
+    // GP102 reads the GP102 table's words (0x21344, 0x21348). The value is the PDI a
+    // Tesla P40 prints on stock; the split into words is derived from it, not read.
+    assert_eq!(
+        gp100_pdi_from_fuses(0x9b0d_ace3, 0x0000_59ab),
+        Some(0x59ab_9b0d_ace3)
+    );
+    // GP104 binds the same OBJFUSE table as GP102.
+    for (boot0, pci) in [
+        (0x1320_00a1, 0x1b38_10de),
+        (0x1320_00a1, 0x1b06_10de),
+        (0x1340_00a1, 0x1b80_10de),
+    ] {
+        let mut gp102 = Gp100Subdevice::with_chip(boot0, pci);
+        assert_eq!(
+            super::gpu::pdi_fuse_offsets(gp102.facts()),
+            Some((0x2_1344, 0x2_1348))
+        );
+        gp102.facts().uuid = uuid;
+        gp102.facts().gp100_pdi = Some(0x59ab_9b0d_ace3);
+        let read = info(&mut gp102);
+        assert_eq!((word(&read, 8), word(&read, 16)), (0x9b0d_ace3, 0x59ab));
+    }
+    assert_eq!(
+        super::gpu::pdi_fuse_offsets(p100.facts()),
+        Some((0x2_1344, 0x2_1358))
+    );
+    // The 12 GB P100 board, GV100 and GP106 (table binding not traced) keep their bytes
+    // even with a PDI in their facts.
     for (boot0, pci) in [
         (0x1300_00a1, 0x15f7_10de),
         (0x1400_00a1, 0x1db5_10de),
-        (0x1320_00a1, 0x1b06_10de),
-        (0x1340_00a1, 0x1b80_10de),
+        (0x1360_00a1, 0x1c03_10de),
     ] {
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
         other.facts().uuid = uuid;

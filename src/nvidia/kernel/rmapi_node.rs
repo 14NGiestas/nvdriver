@@ -3547,11 +3547,13 @@ pub(crate) unsafe fn activate_legacy_runtime(
             if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
                 facts.ecc_enabled = (ecc_ctl & 1) != 0;
             }
-            if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
+            if let Some((low, high)) = nv_rs_core::rmapi::gpu::pdi_fuse_offsets(facts) {
                 use nv_rs_core::rmapi::gpu::gp100_pdi_from_fuses;
-                facts.gp100_pdi = try_rd(0x2_1344)
-                    .zip(try_rd(0x2_1358))
+                facts.gp100_pdi = try_rd(u64::from(low))
+                    .zip(try_rd(u64::from(high)))
                     .and_then(|(low, high)| gp100_pdi_from_fuses(low, high));
+            } else {
+                facts.gp100_pdi = None;
             }
             refresh_live_fb_geometry(facts, &rd);
             refresh_live_pcie_link_caps(facts, pci);
