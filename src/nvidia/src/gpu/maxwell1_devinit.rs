@@ -597,6 +597,23 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     off += 9;
                     self.wr32_reg(addr, data)?;
                 }
+                0x69 => {
+                    // INIT_IO: 5-byte operand (port u16, mask u8, data u8). The VGA
+                    // enable ports are not BAR0 registers: stock makes no BAR0
+                    // access for them in the GTX 750 Ti cold-POST capture. Any
+                    // other port needs real I/O-port access, which this executor
+                    // has no channel for, so it is refused instead of guessed.
+                    let port = rd16(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
+                    let _mask = rd8(self.rom, off + 3).ok_or(ExecError::Truncated(off as u16))?;
+                    let _data = rd8(self.rom, off + 4).ok_or(ExecError::Truncated(off as u16))?;
+                    off += 5;
+                    if self.is_exec() && port != 0x03c3 && port != 0x03c2 {
+                        return Err(ExecError::UnsupportedOpcode {
+                            opcode: op,
+                            offset: op_off,
+                        });
+                    }
+                }
                 0x8c | 0x8d | 0x92 => {
                     // RESET_BEGUN / RESET_END / RESERVED(1B)
                     off += 1;
@@ -1002,6 +1019,44 @@ mod tests {
         assert_eq!(
             exec_post(&rom[..0x9b], &mut io),
             Err(ExecError::Truncated(0x97))
+        );
+        assert_eq!(io.nwrites, 0);
+    }
+
+    #[test]
+    fn init_io_vga_enable_ports_make_no_bar0_access() {
+        let mut rom = make_bit_i_rom(0x90);
+        rom[0x90] = 0x69;
+        rom[0x91] = 0xc3; // port 0x03c3
+        rom[0x92] = 0x03;
+        rom[0x93] = 0x0f;
+        rom[0x94] = 0x01;
+        rom[0x95] = 0x7a; // INIT_ZM_REG, reached after the INIT_IO
+        rom[0x96..0x9a].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        rom[0x9a..0x9e].copy_from_slice(&0x55u32.to_le_bytes());
+        rom[0x9e] = 0x71;
+        let mut io = MockIo {
+            writes: [(0, 0); 8],
+            nwrites: 0,
+            strap: 0,
+        };
+        exec_post(&rom, &mut io).unwrap();
+        assert_eq!(io.nwrites, 1);
+        assert_eq!(io.writes[0], (0x0010_0000, 0x55));
+
+        // A port that would need real I/O-port access is refused, not guessed.
+        rom[0x91] = 0xd4;
+        let mut io = MockIo {
+            writes: [(0, 0); 8],
+            nwrites: 0,
+            strap: 0,
+        };
+        assert_eq!(
+            exec_post(&rom, &mut io),
+            Err(ExecError::UnsupportedOpcode {
+                opcode: 0x69,
+                offset: 0x90,
+            })
         );
         assert_eq!(io.nwrites, 0);
     }
