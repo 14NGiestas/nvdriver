@@ -2154,8 +2154,9 @@ pub(crate) fn pre(
         wr(top, 28, 0);
         return Some(0);
     }
-    // the host-only controls below (`gsp_host_side_control`) stay on nvdriver's host Node on the GMCAPI path too:
-    // 0x2080_8165 has bit 15 set, so the GSS-legacy rule of `pass_through_gmc` would otherwise send it to GSP-RM
+    // the host-only controls (`gsp_host_side_control`) stay on nvdriver's host Node on the GMCAPI path too; every
+    // other control, including GSS-legacy 0x2080_8165 (bit 15, ROUTE_TO_PHYSICAL as in stock), goes through
+    // `pass_through_gmc` to GSP-RM
     if g.gmc() && !nv_rs_core::rmapi::server::gsp_host_side_control(cmd) {
         if let Some(mut st) = pass_through_gmc(g, m.class, client, object, cmd, params) {
             if st == 0x69 && try_unlock_nvenc_acquire(g, m.class, client, object, cmd, params) {
@@ -2205,8 +2206,7 @@ pub(crate) fn pre(
         return bus_get_info_v1_gsp(g, client, object, top, params, nested);
     }
     // Belt-and-suspenders: never send remaining v1 pointer controls raw to GSP-RM even when
-    // `nested` is empty (e.g. null-pointer / zero-count probe). Also keep host-only `_nv057857rm`
-    // (`0x2080_8165`) on host `Node` so GSP-RM does not log spurious `0x57` refusals.
+    // `nested` is empty (e.g. null-pointer / zero-count probe).
     // NV0080_CTRL_CMD_HOST_GET_CAPS_V2 (`0x0080_1402`, flags 0x518: not ROUTE_TO_PHYSICAL) is the CPU-RM's own
     // (`deviceCtrlCmdHostGetCapsV2_IMPL` -> `kbusGetDeviceCaps`, identical in 580 and 615): the host bridge and the
     // chipset's IO coherence, which GSP-RM does not see (it set EXPLICIT_CACHE_FLUSH_REQD, trial 615-9); nvdriver's
@@ -2215,8 +2215,10 @@ pub(crate) fn pre(
     // kernel-side OBJDMA flags, 0x19 on every 580.178.04 Turing+ chip (`_nv005860rm`); GSP-RM's copy lacks 0x01 (0x18).
     // `0x2080_183c` (BUS_GET_PCI_INFO_V2) is newer than the 580.178.04 export table; it has a
     // synthetic descriptor for the pre-GSP path only, so keep it on host `Node` here as before.
-    // CPU-RM's compute policy query (`0x2080_0195`) stays here too: GSP-RM refuses it with
-    // `0x57`, and cuInit then returns 100.
+    // `_nv057857rm` (`0x2080_8165`) has flags 0x10248, including ROUTE_TO_PHYSICAL; like stock,
+    // it reaches GSP-RM on GSP clients (which may refuse it with 0x57). Its local handler remains
+    // the fallback on pre-GSP devices. CPU-RM's compute policy query (`0x2080_0195`) stays here too:
+    // GSP-RM refuses it with `0x57`, and cuInit then returns 100.
     if nv_rs_core::rmapi::server::gsp_host_side_control(cmd) {
         return None;
     }
