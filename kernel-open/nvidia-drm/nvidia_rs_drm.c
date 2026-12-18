@@ -505,9 +505,11 @@ struct nv_rs_semsurf_wait_cb {
 	struct nv_rs_gem_object *ctx_gem;
 	u64 ctx_gen;
 	u64 index;
+	u64 pre_wait_value;
 	u64 post_wait_value;
 	bool fired;
 	bool drop_only;
+	unsigned int retry_us;
 };
 
 struct nv_rs_drm_fb {
@@ -938,6 +940,13 @@ static int nv_rs_gem_open_object(struct drm_gem_object *obj,
 	if (nv_gem->fence_ctx_open_handles == 0) {
 		u64 next_gen = nv_gem->fence_ctx_gen + 1;
 
+		if (nv_gem->kind == NV_RS_GEM_FENCE_CTX &&
+		    nv_gem->fence_ctx_closing &&
+		    !nv_rs_kms_semsurf_cancel_advances(nv_gem->semsurf)) {
+			mutex_unlock(&nv_gem->fence_ctx_lifecycle_lock);
+			return -EBUSY;
+		}
+
 		/* Any previous handle generation has completely drained while
 		 * holding fence_ctx_lifecycle_lock. Advance the generation
 		 * before clearing fence_ctx_closing so no stale work/ioctl
@@ -1011,8 +1020,10 @@ static void nv_rs_gem_close_object(struct drm_gem_object *obj,
 	nv_rs_cancel_active_fences(nv_gem);
 	if (nv_rs_fence_wq)
 		flush_workqueue(nv_rs_fence_wq);
-	if (nv_gem->kind == NV_RS_GEM_FENCE_CTX)
+	if (nv_gem->kind == NV_RS_GEM_FENCE_CTX) {
 		nv_rs_semsurf_drop_queued(nv_gem);
+		nv_rs_kms_semsurf_cancel_advances(nv_gem->semsurf);
+	}
 
 	mutex_unlock(&nv_gem->fence_ctx_lifecycle_lock);
 }
@@ -1610,14 +1621,14 @@ static void nv_rs_semsurf_drop_queued(struct nv_rs_gem_object *ctx_gem)
 
 static int nv_rs_semsurf_signal_retry(struct nv_rs_gem_object *ctx_gem,
 				      struct nv_rs_kms_semsurf *semsurf,
-				      u64 index, u64 value)
+				      u64 index, u64 pre, u64 value)
 {
 	int attempt, rc = -EINVAL;
 
-	if (!semsurf || !nv_kms.semsurf_signal)
+	if (!semsurf || pre >= value)
 		return -EINVAL;
 	for (attempt = 0; attempt < 20; attempt++) {
-		rc = nv_kms.semsurf_signal(semsurf, index, value);
+		rc = nv_rs_kms_semsurf_advance(semsurf, index, pre, value);
 		if (rc != -EAGAIN || nv_rs_drm_exiting ||
 		    (ctx_gem && READ_ONCE(ctx_gem->fence_ctx_closing)))
 			return rc;
@@ -1650,8 +1661,27 @@ static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem)
 			break;
 		if (!drop_only) {
 			rc = nv_rs_semsurf_signal_retry(ctx_gem, wcb->semsurf, wcb->index,
+							wcb->pre_wait_value,
 							wcb->post_wait_value);
-			if (rc < 0) {
+			if (rc == -ENOMEM || rc == -EAGAIN) {
+				/* Keep the list ref until registration succeeds or last
+				 * close drains it. Back off outside the signal mutex. */
+				unsigned int delay = READ_ONCE(wcb->retry_us);
+
+				spin_lock_irqsave(&ctx_gem->fence_signal_lock, flags);
+				if (!ctx_gem->fence_ctx_closing && !nv_rs_drm_exiting &&
+				    ctx_gem->fence_ctx_gen == wcb->ctx_gen && nv_rs_fence_wq) {
+					if (delay < 16000)
+						WRITE_ONCE(wcb->retry_us, delay ? delay * 2 : 1000);
+					list_add_tail(&wcb->node, &ctx_gem->fence_signal_list);
+					refcount_inc(&wcb->refs);
+					if (!queue_work(nv_rs_fence_wq, &wcb->signal_work))
+						refcount_dec(&wcb->refs);
+					spin_unlock_irqrestore(&ctx_gem->fence_signal_lock, flags);
+					return;
+				}
+				spin_unlock_irqrestore(&ctx_gem->fence_signal_lock, flags);
+			} else if (rc < 0) {
 				pr_err_ratelimited("nvidia_rs_drm: deferred semsurf_signal failed (rc=%d, index=%llu, val=%llu)\n",
 						   rc, wcb->index, wcb->post_wait_value);
 				atomic_cmpxchg(&ctx_gem->fence_signal_err, 0, rc);
@@ -1666,7 +1696,10 @@ static void nv_rs_semsurf_wait_cb_work(struct work_struct *work)
 	struct nv_rs_semsurf_wait_cb *wcb =
 		container_of(work, struct nv_rs_semsurf_wait_cb, signal_work);
 	struct nv_rs_gem_object *ctx_gem = wcb->ctx_gem;
+	unsigned int delay = READ_ONCE(wcb->retry_us);
 
+	if (delay && !READ_ONCE(ctx_gem->fence_ctx_closing))
+		usleep_range(delay, delay + 500);
 	mutex_lock(&ctx_gem->fence_signal_mutex);
 	nv_rs_semsurf_drain_pending(ctx_gem);
 	mutex_unlock(&ctx_gem->fence_signal_mutex);
@@ -1684,7 +1717,7 @@ static void nv_rs_semsurf_wait_cb_fn(struct dma_fence *fence,
 	bool queued;
 
 	(void)fence;
-	/* Never call nv_kms.semsurf_signal or drm_gem_object_put inside a
+	/* Never call nv_rs_kms_semsurf_advance or drm_gem_object_put inside a
 	 * dma_fence callback (runs with fence->lock held / IRQ context).
 	 * Keep wcb tracked under nv_rs_pending_waits_lock across removing
 	 * pending_link, checking fence_ctx_closing/gen, enqueuing onto the
@@ -2657,6 +2690,8 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 	bool closing_early;
 	int idx, ret = 0;
 
+	if (p->pre_wait_value >= p->post_wait_value)
+		return -EINVAL;
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
 	ctx_obj = drm_gem_object_lookup(file_priv, p->fence_context_handle);
@@ -2710,13 +2745,12 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 	wcb->ctx_gem = ctx_gem;
 	wcb->ctx_gen = ctx_gen;
 	wcb->index = ctx_gem->fence_sem_index;
+	wcb->pre_wait_value = p->pre_wait_value;
 	wcb->post_wait_value = p->post_wait_value;
 
 	drm_gem_object_get(ctx_obj);
 	ret = dma_fence_add_callback(in_fence, &wcb->cb, nv_rs_semsurf_wait_cb_fn);
 	if (ret == -ENOENT) {
-		int sig_err;
-
 		/* Input fence is already signaled; flush any older queued
 		 * signals for this context first so inline completion stays ordered. */
 		mutex_lock(&ctx_gem->fence_signal_mutex);
@@ -2728,10 +2762,7 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 		} else {
 			ret = nv_rs_semsurf_signal_retry(ctx_gem, ctx_gem->semsurf,
 							 ctx_gem->fence_sem_index,
-							 p->post_wait_value);
-			sig_err = atomic_xchg(&ctx_gem->fence_signal_err, 0);
-			if (ret == 0 && sig_err < 0)
-				ret = sig_err;
+							 p->pre_wait_value, p->post_wait_value);
 		}
 		mutex_unlock(&ctx_gem->fence_signal_mutex);
 		nv_rs_semsurf_put_wcb(wcb); /* Drop unused callback ref. */

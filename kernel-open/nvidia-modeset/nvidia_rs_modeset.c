@@ -463,6 +463,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV0073_DP_ERR_ENABLE_FEC              (1U << 7)
 #define NV0073_DP_AUXCH_CMD_NATIVE_WRITE      0x08U
 #define NV0073_DP_AUXCH_CMD_NATIVE_READ       0x09U
+#define NV_ERR_NO_MEMORY                      0x00000051U
 #define NV_ERR_BUSY_RETRY                     0x00000003U
 #define NV_ERR_TIMEOUT                        0x00000065U
 #define NV_ERR_TIMEOUT_RETRY                  0x00000066U
@@ -776,6 +777,7 @@ struct nv_rs_kms_semsurf_waiter {
 	unsigned long id;
 	u64 index;
 	u64 wait_value;
+	u64 post;
 	nv_rs_kms_semsurf_cb_t cb;
 	void *ctx;
 	bool armed;
@@ -793,6 +795,7 @@ struct nv_rs_kms_semsurf {
 	u32 rm_sem_mem_handle;
 	u32 rm_max_mem_handle;
 	struct list_head waiters;
+	struct nv_rs_kms_semsurf_waiter *last_advance;
 };
 
 struct nv_rs_modeset_file;
@@ -7241,10 +7244,76 @@ static u64 kms_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 index)
 	return val;
 }
 
-static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value)
+/* Sort software advances by threshold ahead of the FIFO of ordinary
+ * callbacks. The subsequence for any index is then monotonic, so even
+ * reverse-armed chains need only one pass with interrupts disabled.
+ */
+static void kms_semsurf_link_local(struct nv_rs_kms_semsurf *ss,
+				   struct nv_rs_kms_semsurf_waiter *w)
+{
+	struct nv_rs_kms_semsurf_waiter *pos, *tmp;
+	struct list_head *before = &ss->waiters;
+
+	if (w->post) {
+		struct nv_rs_kms_semsurf_waiter *last = ss->last_advance;
+
+		/* Monotonic submissions append directly, before callbacks. */
+		if (!last || last->wait_value <= w->wait_value) {
+			before = last ? last->link.next : ss->waiters.next;
+			ss->last_advance = w;
+		} else {
+			list_for_each_entry_safe(pos, tmp, &ss->waiters, link) {
+				if (pos->wait_value > w->wait_value) {
+					before = &pos->link;
+					break;
+				}
+			}
+		}
+	}
+	list_add_tail(&w->link, before);
+}
+
+static void kms_semsurf_unlink_local(struct nv_rs_kms_semsurf *ss,
+				     struct nv_rs_kms_semsurf_waiter *w)
+{
+	if (ss->last_advance == w)
+		ss->last_advance = w->link.prev == &ss->waiters ? NULL :
+			container_of(w->link.prev, struct nv_rs_kms_semsurf_waiter, link);
+	w->armed = false;
+	list_del_init(&w->link);
+}
+
+/* Enter with ss->lock held and release it before notifying callbacks. */
+static void kms_semsurf_publish_unlock(struct nv_rs_kms_semsurf *ss, u64 index,
+				       u64 value, unsigned long flags)
 {
 	struct nv_rs_kms_semsurf_waiter *w, *tmp;
 	LIST_HEAD(ready);
+
+	list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
+		if (w->index != index || value < w->wait_value)
+			continue;
+		if (w->post > value)
+			value = w->post;
+		kms_semsurf_unlink_local(ss, w);
+		list_add_tail(&w->link, &ready);
+	}
+	ss->values[index] = value;
+	spin_unlock_irqrestore(&ss->lock, flags);
+
+	list_for_each_entry_safe(w, tmp, &ready, link) {
+		nv_rs_kms_semsurf_cb_t cb = w->cb;
+		void *ctx = w->ctx;
+
+		list_del_init(&w->link);
+		kms_semsurf_waiter_put(w);
+		if (cb)
+			cb(ctx);
+	}
+}
+
+static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value)
+{
 	unsigned long flags;
 
 	if (!ss)
@@ -7266,29 +7335,12 @@ static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value
 		return -EINVAL;
 
 	spin_lock_irqsave(&ss->lock, flags);
-	ss->values[index] = value;
-	list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
-		if (w->index == index && value >= w->wait_value) {
-			w->armed = false;
-			list_move_tail(&w->link, &ready);
-		}
-	}
-	spin_unlock_irqrestore(&ss->lock, flags);
-
-	list_for_each_entry_safe(w, tmp, &ready, link) {
-		nv_rs_kms_semsurf_cb_t cb = w->cb;
-		void *ctx = w->ctx;
-
-		list_del_init(&w->link);
-		kms_semsurf_waiter_put(w);
-		if (cb)
-			cb(ctx);
-	}
+	kms_semsurf_publish_unlock(ss, index, value, flags);
 	return 0;
 }
 
-static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
-				       u64 index, u64 wait_value,
+static int kms_semsurf_arm(struct nv_rs_kms_semsurf *ss,
+				       u64 index, u64 wait_value, u64 post,
 				       nv_rs_kms_semsurf_cb_t cb, void *ctx,
 				       struct nv_rs_kms_semsurf_waiter **out_waiter)
 {
@@ -7317,6 +7369,7 @@ static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 	w->id = id;
 	w->index = index;
 	w->wait_value = wait_value;
+	w->post = post;
 	w->cb = cb;
 	w->ctx = ctx;
 	w->armed = true;
@@ -7340,7 +7393,7 @@ static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 		*out_waiter = (struct nv_rs_kms_semsurf_waiter *)(uintptr_t)id;
 		params[0] = index;
 		params[1] = wait_value;
-		params[2] = 0ULL; /* newValue = 0 (notify only, no auto-update) */
+		params[2] = post;
 		params[3] = (u64)(uintptr_t)&w->kcb;
 		st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
 				    NV_SEMSURF_CMD_REGISTER_WAITER,
@@ -7363,6 +7416,8 @@ static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 
 		if (st == NV_RM_STATUS_ALREADY_SIGNALLED)
 			return 1;
+		if (post && st == NV_ERR_NO_MEMORY)
+			return -ENOMEM;
 		if (st == NV_ERR_BUSY_RETRY)
 			return -EAGAIN;
 		return -EIO;
@@ -7371,16 +7426,45 @@ static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 	refcount_set(&w->refs, 1);
 	spin_lock_irqsave(&ss->lock, flags);
 	if (ss->values[index] >= wait_value) {
+		if (post > ss->values[index]) {
+			kfree(w);
+			kms_semsurf_publish_unlock(ss, index, post, flags);
+			return 1;
+		}
 		spin_unlock_irqrestore(&ss->lock, flags);
 		kfree(w);
 		return 1; /* Already signaled. */
 	}
 	*out_waiter = (struct nv_rs_kms_semsurf_waiter *)(uintptr_t)id;
-	list_add_tail(&w->link, &ss->waiters);
+	kms_semsurf_link_local(ss, w);
 	spin_unlock_irqrestore(&ss->lock, flags);
 
 	return 0;
 }
+
+static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
+				       u64 index, u64 wait_value,
+				       nv_rs_kms_semsurf_cb_t cb, void *ctx,
+				       struct nv_rs_kms_semsurf_waiter **out_waiter)
+{
+	return kms_semsurf_arm(ss, index, wait_value, 0, cb, ctx, out_waiter);
+}
+
+/* Use a distinct callback identity even for automatic advances. Other
+ * imports can keep the same RM surface alive after our last handle closes.
+ */
+int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index,
+			      u64 pre, u64 post)
+{
+	struct nv_rs_kms_semsurf_waiter *cookie;
+	int ret;
+
+	if (pre >= post)
+		return -EINVAL;
+	ret = kms_semsurf_arm(ss, index, pre, post, NULL, NULL, &cookie);
+	return ret == 1 ? 0 : ret;
+}
+EXPORT_SYMBOL(nv_rs_kms_semsurf_advance);
 
 static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
 				      struct nv_rs_kms_semsurf_waiter *waiter)
@@ -7405,8 +7489,7 @@ static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
 				wait_value = w->wait_value;
 				notify_handle = (u64)(uintptr_t)&w->kcb;
 			} else {
-				w->armed = false;
-				list_del_init(&w->link);
+				kms_semsurf_unlink_local(ss, w);
 			}
 			break;
 		}
@@ -7423,10 +7506,19 @@ static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
 
 	{
 		u64 params[3] = { index, wait_value, notify_handle };
-		u32 st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
-					NV_SEMSURF_CMD_UNREGISTER_WAITER,
-					params, sizeof(params));
+		u32 st;
 		bool canceled = false;
+
+		/* Keep the lookup ref across a claimed write. A rolled-back write
+		 * can then be removed, without waiting for a future KCB. */
+		for (;;) {
+			st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
+					    NV_SEMSURF_CMD_UNREGISTER_WAITER,
+					    params, sizeof(params));
+			if (!matched->post || st != NV_ERR_BUSY_RETRY)
+				break;
+			usleep_range(50, 100);
+		}
 
 		if (st == 0U) {
 			spin_lock_irqsave(&ss->lock, flags);
@@ -7438,11 +7530,44 @@ static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
 			spin_unlock_irqrestore(&ss->lock, flags);
 			if (canceled)
 				kms_semsurf_waiter_put(matched); /* Drop RM/list ref. */
+		} else if (matched->post && st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */) {
+			/* The write is retired. RM still owns the callback reference. */
+			spin_lock_irqsave(&ss->lock, flags);
+			matched->post = 0;
+			spin_unlock_irqrestore(&ss->lock, flags);
 		}
 		kms_semsurf_waiter_put(matched); /* Drop temporary lookup ref. */
 		return canceled;
 	}
 }
+
+/* The caller has drained all producers for this handle generation. */
+bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss)
+{
+	struct nv_rs_kms_semsurf_waiter *w, *tmp;
+	unsigned long flags, id, failed = 0;
+
+	while (ss) {
+		id = 0;
+		spin_lock_irqsave(&ss->lock, flags);
+		list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
+			if (w->armed && w->post) {
+				id = w->id;
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&ss->lock, flags);
+		if (!id)
+			break;
+		if (id == failed)
+			return false;
+		if (!kms_semsurf_cancel_waiter(ss,
+				(struct nv_rs_kms_semsurf_waiter *)(uintptr_t)id))
+			failed = id;
+	}
+	return true;
+}
+EXPORT_SYMBOL(nv_rs_kms_semsurf_cancel_advances);
 
 static int kms_open_for_rm_device(u32 rm_device_id,
 				  struct nv_rs_kms_device **out_dev)
