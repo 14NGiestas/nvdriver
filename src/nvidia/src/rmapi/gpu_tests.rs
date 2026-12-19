@@ -4194,6 +4194,34 @@ fn perf_get_info_a034_keeps_the_padding_bytes() {
     assert_eq!(short, [0xa5u8; 19]);
 }
 
+/// `0x20802605` (`_nv058697rm`): `NOT_SUPPORTED`, with the parameters untouched, once stock built
+/// its VOLT 3.x groups (OBJVOLT `+0x152`); otherwise the 20-byte legacy block, still zero here.
+#[test]
+fn volt_get_rail_info_2605_follows_the_volt3x_groups() {
+    use super::ctrl_ext::volt_get_rail_info_2605;
+
+    let mut params = [0xaau8; 20];
+    assert_eq!(
+        volt_get_rail_info_2605(&mut params, Some(true)),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(params, [0xaau8; 20]);
+    for built in [Some(false), None] {
+        let mut params = [0xaau8; 20];
+        assert_eq!(volt_get_rail_info_2605(&mut params, built), status::OK);
+        assert_eq!(params, [0u8; 20]);
+    }
+    // The size check comes first, whatever the VOLT 3.x state.
+    for built in [Some(true), Some(false), None] {
+        let mut short = [0xaau8; 19];
+        assert_eq!(
+            volt_get_rail_info_2605(&mut short, built),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(short, [0xaau8; 19]);
+    }
+}
+
 /// `0x2080a709` (`_nv058610rm`) returns GPU+0x6b40 as a u64. Stock's HAL binder sets it to
 /// 8,000,000 on Maxwell and 20,000,000 on Pascal and GV100; other chips keep 0 here.
 #[test]
