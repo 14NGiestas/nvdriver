@@ -13660,10 +13660,15 @@ mod tests {
             if offset == 0x10_0e60 {
                 return Ok(self.hub_fault_status);
             }
-            if self.fail_gr_cur_ctx_read
-                && offset as u32 == nv_rs_core::gpu::gr_golden::GR_CUR_CTX
-            {
-                return Err(status::INVALID_STATE);
+            if self.fail_gr_cur_ctx_read {
+                use nv_rs_core::gpu::gr_golden as gg;
+                // GR is out of reset, so `wait_gr_idle` goes on to read `GR_CUR_CTX`: it
+                // treats a clear `PMC_ENABLE_GR` as idle without reading PGRAPH.
+                match offset as u32 {
+                    gg::PMC_ENABLE => return Ok(gg::PMC_ENABLE_GR),
+                    gg::GR_CUR_CTX => return Err(status::INVALID_STATE),
+                    _ => {}
+                }
             }
             if self.gr_busy_forever {
                 use nv_rs_core::gpu::gr_golden as gg;
