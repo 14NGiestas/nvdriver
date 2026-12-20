@@ -1000,6 +1000,8 @@ pub(crate) struct Ga10xGpu {
     pub scrub: crate::ga10x_scrub::CeScrubber,
     /// The UVM kernel channel (`uvm_kchan`): replays and cancels of the replayable fault servicer.
     pub uvm_kchan: crate::uvm_kchan::UvmKchan,
+    /// The replayable fault buffer serviced on that channel (`uvm_r620`).
+    pub uvm_r620: crate::uvm_r620::UvmR620,
     pub ev: Events,
     pub mem_mapper_next_slot: usize,
     /// One RPC's parameters and reply (`fw::MAX_RPC_PAYLOAD` + header room).
@@ -2553,6 +2555,21 @@ impl Ga10xGpu {
     pub(crate) fn internal_control_status(&mut self, cmd: u32, params: &mut [u8]) -> Result<u32, i32> {
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
         self.rm_control(c, s, cmd, params)
+    }
+
+    /// A control on GSP-RM's internal subdevice whose `Ok` status is GSP-RM's own answer: a reply without the control
+    /// header and `NV_ERR_TIMEOUT` are errors (`ETIMEDOUT`, as [`is_ga10x_ambiguous_staged`] classifies them), as is
+    /// any transport failure, so a caller that frees memory on a refusal never frees it on a reply that may not be
+    /// one. [`Self::internal_control_status`] gives such a reply as a status (0x40) instead.
+    #[inline(never)]
+    pub(crate) fn internal_control_answered(
+        &mut self,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<u32, i32> {
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        self.rm_page_directory_control(c, s, cmd, params)
+            .map_err(|(e, _)| e)
     }
 
     /// A control on GSP-RM's internal subdevice (the kernel side's own queries); RM errors as `EREMOTEIO`.
@@ -5474,6 +5491,7 @@ impl Ga10xGpu {
         self.hwmon_i2c_skip = 0;
         self.hwmon_i2c_free_pending = false;
         self.hwmon_i2c_alloc_uncertain = false;
+        crate::uvm_r620::unlink(self);
         crate::uvm_kchan::tear_down(self);
         crate::ga10x_events::stop(self, true);
         let down = crate::ga10x_scrub::teardown(self);
@@ -5499,6 +5517,7 @@ impl Ga10xGpu {
             let fini = unsafe { &mut *gsp_ptr }.fini();
             if fini.dma_closed {
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
+                crate::uvm_r620::after_gsp_stop(self);
                 self.scrub.free_ring_after_gsp_stop(&mut self.sys);
                 crate::uvm_kchan::free_after_gsp_stop(self);
                 for buf in &mut self.gr_global_dma {
@@ -5574,6 +5593,8 @@ impl Ga10xGpu {
     }
 
     fn abandon_dma(&mut self) -> bool {
+        // the R620 replayable fault buffer: OS pages GSP-RM may still write, like the channel buffer below
+        crate::uvm_r620::abandon(self);
         // the UVM kernel channel's buffer is OS pages of its own, owned by neither GSP-RM's memory nor `SysPool`
         crate::uvm_kchan::abandon(self);
         let gsp_ptr = self.gsp;
@@ -6262,6 +6283,7 @@ fn publish_facts(gpu_id: u32) {
     let mut tgp_outcome = LaptopTgpSyncOutcome::Settled;
     if let Some(g) = get(gpu_id) {
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
+        crate::uvm_r620::link(g);
         clk_sync_ok = g.sync_clock_overrides_locked();
         tgp_outcome = g.sync_laptop_tgp_override_locked(None);
         g.poll_telemetry_locked(true);
