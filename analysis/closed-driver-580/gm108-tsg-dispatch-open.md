@@ -1078,3 +1078,24 @@ exists with the absolute relocations applied before analysis
   the vtable the creator stores) to recover the exact TSG-header and
   channel-entry words stock writes, and compare with
   `fifo::encode_runlist_tsg_v1` / `encode_runlist_channel_v1`.
+
+### Independent confirmation against nvkm (Linux source, 2026-12-20)
+
+Cross-checked our encodings against `nvkm/engine/fifo/gm107.c`/`gk110.c`/`gf100.c`
+[O]:
+
+- Channel runlist entry: `gm107_runl_insert_chan` writes `[chan->id,
+  inst->addr >> 12]` - exactly `fifo::encode_runlist_channel_v1(chid, inst)`.
+- TSG header: `gk110_runl_insert_cgrp` writes `(chan_nr << 26) | (128 << 18) |
+  (3 << 14) | 0x2000 | cgrp->id`, word1 0 - exactly
+  `fifo::encode_runlist_tsg_v1` with timeout 128, scale 3 (and the `_nv055353rm`
+  packing we recovered).
+- Preempt: `gk110_cgrp_preempt` writes `0x2634 = 0x01000000 | cgrp->id` (TSG);
+  `gf100_chan_preempt` writes the channel id; `gf100_runl_preempt_pending`
+  tests `0x2634 & 0x100000`. Our code also polls `0x2638` per-runlist bits,
+  which the closed driver uses too (`_nv028063rm`, `_nv028344rm`,
+  `_nv027673rm` shift the runlist bit into `0x2638`), so both registers are
+  in use: `0x2634` channel/TSG preempt, `0x2638` runlist preempt.
+- The PTIMER alarm writes (`0x9420`) track elapsed time at ~1 GHz with a
+  roughly constant offset, retried with the same value; the timeout they
+  implement is not established from the trace.
