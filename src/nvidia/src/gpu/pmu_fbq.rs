@@ -30,10 +30,24 @@
 //!
 //! Not reproduced, and refused when met: a reply for an unknown sequence, a
 //! message with unit 0 or with a length the original never gets past (it
-//! reads the same element again without end), command memory that is not
-//! immediately available, the callback form of a request and anything after
-//! a request timed out.  The outer `Err` is a provider failure or one of
-//! these refusals; the inner status is what the original returns.
+//! reads the same element again without end), and the callback form of a
+//! request.  A reply wait
+//! of 0x65 cancels that sequence (`_nv028625rm`) and keeps its command
+//! memory; a later request is a new sequence, and a late reply for the
+//! cancelled one retires the slot without copying to the expired waiter.
+//!
+//! A command queue holds at most 15 unanswered commands.  As in the original
+//! the tail is the driver's own (queue object +0xc0), not the PMU's tail
+//! register: the post _nv013406rm marks an element in use, the retirement
+//! _nv028653rm -> _nv013390rm clears the mark and moves the tail past every
+//! free element, and the post refuses to publish while head + 1 is the tail
+//! (_nv013395rm).  A cancelled command therefore keeps its element too.  On a
+//! full queue the post waits with the request's own timeout (_nv052635rm at
+//! line 0x4ea); on expiry nothing was published and the status is 0x65.  It
+//! waits the same way for command memory that unanswered commands still hold
+//! (_nv052001rm, line 0xc3).
+//! The outer `Err` is a provider failure or one of these refusals; the inner
+//! status is what the original returns.
 use super::{
     pmu_command_memory::{Allocation, CommandMemory},
     pmu_events, pmu_irq_service,
@@ -68,6 +82,10 @@ pub const REQUEST_OFFSET: u32 = 0x14;
 pub const REQUEST_BYTES_LIMIT: usize = 0x7f0;
 pub const SEQUENCES: u8 = 64;
 pub const REPLY_CHECK_LINE: u32 = 0x3d7;
+/// The post's wait for a free command element (_nv052441rm -> _nv055424rm).
+pub const QUEUE_CHECK_LINE: u32 = 0x4ea;
+/// The post's wait for command memory (_nv052001rm -> _nv055426rm).
+pub const MEMORY_CHECK_LINE: u32 = 0xc3;
 /// Preset of the request's status word.
 pub const STATUS_PRESET: u8 = 0x1b;
 
@@ -324,14 +342,72 @@ pub fn bootstrap_request(falcon: u32, reset: bool) -> [u8; ACR_REQUEST_BYTES] {
     request
 }
 
+/// What a published command occupies until its reply: the queue element and
+/// the command memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Pending {
+struct Slot {
     queue: Queue,
-    sequence: u8,
     index: u32,
     heap_offset: u16,
+}
+
+impl Slot {
+    /// The queue and element in one byte: the element index, plus 16 for the
+    /// low-priority queue.
+    const fn element_byte(self) -> u8 {
+        (self.queue as u32 * ELEMENTS + self.index % ELEMENTS) as u8
+    }
+
+    const fn from_element_byte(element: u8, heap_offset: u16) -> Self {
+        let element = element as u32;
+        Self {
+            queue: if element < ELEMENTS {
+                Queue::High
+            } else {
+                Queue::Low
+            },
+            index: element % ELEMENTS,
+            heap_offset,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Pending {
+    slot: Slot,
+    sequence: u8,
     bytes: usize,
     done: bool,
+}
+
+/// The driver's side of one command queue: which elements hold a command
+/// whose reply has not arrived, and the oldest element not yet given back.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Elements {
+    in_use: u16,
+    tail: u32,
+}
+
+impl Elements {
+    const fn bit(index: u32) -> u16 {
+        1 << (index % ELEMENTS)
+    }
+
+    /// The advance of `_nv013390rm`: the tail passes free elements until it
+    /// meets the head or an element still in use.
+    fn advance(&mut self, head: u32) {
+        for _ in 0..ELEMENTS {
+            if self.tail == head || self.in_use & Self::bit(self.tail) != 0 {
+                return;
+            }
+            self.tail = (self.tail + 1) % ELEMENTS;
+        }
+    }
+
+    /// `_nv013395rm`: no element is left for a command at `head`.
+    const fn is_full(&self, head: u32) -> bool {
+        (head + 1) % ELEMENTS == self.tail
+    }
 }
 
 pub struct Transport {
@@ -344,6 +420,20 @@ pub struct Transport {
     /// Messages whose number or checksum the original would report.
     pub irregular_messages: u32,
     pending: Option<Pending>,
+    /// Sequences `_nv028625rm` cancelled after a 0x65 wait (bit i = sequence i).
+    /// Firmware still owns that reservation until a late reply runs
+    /// `_nv028653rm` / `_nv028656rm`.
+    cancelled_mask: u64,
+    /// Command-heap offset of each cancelled sequence, indexed by sequence
+    /// id like stock's 64 slots: every id that can be cancelled has a place
+    /// for its offset, so a late reply always returns the memory. An entry
+    /// means something only while its bit in `cancelled_mask` is set.
+    cancelled_off: [u16; SEQUENCES as usize],
+    /// The queue element of the same sequence (`Slot::element_byte`). Not a
+    /// `[Slot; 64]`: initialising that in place becomes a memcpy call.
+    cancelled_element: [u8; SEQUENCES as usize],
+    /// The elements of each command queue, indexed by `Queue`.
+    elements: [Elements; 2],
     /// The region command was accepted (OBJACR+37d).
     region_sent: bool,
     pub build: [[u8; BUILD_FIELD_BYTES]; 2],
@@ -375,6 +465,13 @@ impl Default for Transport {
             next_number: 1,
             irregular_messages: 0,
             pending: None,
+            cancelled_mask: 0,
+            // An opaque zero: a constant fill this long sits next to the
+            // other zeroed fields and the in-place initialiser would become
+            // a memset call, which check_kernel_module.py refuses.
+            cancelled_off: [core::hint::black_box(0); SEQUENCES as usize],
+            cancelled_element: [core::hint::black_box(0); SEQUENCES as usize],
+            elements: [Elements::default(); 2],
             region_sent: false,
             build: [[0; BUILD_FIELD_BYTES]; 2],
             message: [0; MESSAGE_ELEMENT as usize],
@@ -404,10 +501,37 @@ impl Transport {
         self.failed
     }
 
+    /// Marks the transport failed (e.g. after observing a halted PMU Falcon) so subsequent
+    /// `execute*` calls immediately return `Err(INVALID_STATE)` without allocating or publishing
+    /// commands to a dead PMU.
+    pub fn mark_failed(&mut self) {
+        self.failed = true;
+    }
+
     /// Returns whether the most recent `execute*` call completed its queue-head
     /// doorbell store (`Io::write32` returned `Ok(())`), so the PMU may have observed it.
     pub fn last_execute_published(&self) -> bool {
         self.last_execute_published
+    }
+
+    /// Mask bit of a sequence id. A reply byte of 64 or more has no bit; the
+    /// shift only runs once the range check has passed, so it can't overflow.
+    fn cancelled_bit(sequence: u8) -> Option<u64> {
+        if sequence < SEQUENCES {
+            1u64.checked_shl(u32::from(sequence))
+        } else {
+            None
+        }
+    }
+
+    /// Command-heap offset still held for a sequence cancelled by a 0x65 wait.
+    #[cfg(test)]
+    fn cancelled_offset(&self, sequence: u8) -> Option<u16> {
+        let bit = Self::cancelled_bit(sequence)?;
+        if self.cancelled_mask & bit == 0 {
+            return None;
+        }
+        self.cancelled_off.get(usize::from(sequence)).copied()
     }
 
     /// The transport's teardown at unload (_nv052443rm with the kernel-side
@@ -415,7 +539,9 @@ impl Transport {
     pub fn shut_down(&mut self) {
         self.ready = false;
         self.pending = None;
+        self.cancelled_mask = 0;
         self.memory = None;
+        self.elements = [Elements::default(); 2];
     }
 
     /// The first message: _nv052433rm with the PMU not yet initialised.
@@ -546,31 +672,67 @@ impl Transport {
             let (sequence, flags) = (self.message[0x14], self.message[0x15]);
             let pending = match self.pending {
                 Some(pending) if sequence == pending.sequence && !pending.done => pending,
-                _ => return Err(NOT_SUPPORTED),
+                _ => {
+                    // Phase 3 (`_nv052433rm` 0xa07689): retire without
+                    // copying into the caller's buffer.
+                    if let Some(slot) = self.take_cancelled(sequence) {
+                        self.retire(io, slot)?;
+                        continue;
+                    }
+                    return Err(NOT_SUPPORTED);
+                }
             };
-            // With flags bit 1 the original copies 0x10 bytes into a buffer
-            // of its own: the caller's request keeps what was posted.
-            let source = pending.queue.offset() + pending.index * COMMAND_ELEMENT + REQUEST_OFFSET;
-            if flags & 2 != 0 {
-                let mut short = [0u8; 0x10];
-                io.surface_read(source, &mut short)?;
-            } else {
-                // A caller's buffer shorter than the pending request is a
-                // refusal, never an index past its end.
-                let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
-                io.surface_read(source, target)?;
-            }
-            io.read32(pending.queue.head())?;
-            if let Some(memory) = self.memory.as_mut() {
-                memory
-                    .release(u32::from(pending.heap_offset))
-                    .map_err(|_| INVALID_STATE)?;
-            }
+            // The message is consumed, so this reply can't come again: the
+            // request is over and its slot is given back even when the copy
+            // fails. The original also only reports a failed copy (0xa07e58)
+            // and retires the sequence.
             self.pending = Some(Pending {
                 done: true,
                 ..pending
             });
+            let copied = Self::copy_reply(io, &pending, flags, reply);
+            let retired = self.retire(io, pending.slot);
+            // The copy failed first, so its status is the one to report.
+            copied.and(retired)?;
         }
+    }
+
+    /// The reply of `pending`, which the PMU wrote over the request in the
+    /// command element.
+    fn copy_reply<S: Io>(
+        io: &mut S,
+        pending: &Pending,
+        flags: u8,
+        reply: &mut [u8],
+    ) -> Result<(), NvStatus> {
+        let Slot { queue, index, .. } = pending.slot;
+        let source = queue.offset() + index * COMMAND_ELEMENT + REQUEST_OFFSET;
+        // With flags bit 1 the original copies 0x10 bytes into a buffer
+        // of its own: the caller's request keeps what was posted.
+        if flags & 2 != 0 {
+            let mut short = [0u8; 0x10];
+            io.surface_read(source, &mut short)
+        } else {
+            // A caller's buffer shorter than the pending request is a
+            // refusal, never an index past its end.
+            let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
+            io.surface_read(source, target)
+        }
+    }
+
+    /// `_nv028653rm` for a reply, in time or late: the command memory, then
+    /// the queue element (`_nv013390rm`, which reads the head).
+    fn retire<S: Io>(&mut self, io: &mut S, slot: Slot) -> Result<(), NvStatus> {
+        let released = match self.memory.as_mut() {
+            Some(memory) => memory
+                .release(u32::from(slot.heap_offset))
+                .map_err(|_| INVALID_STATE),
+            None => Ok(()),
+        };
+        self.elements[slot.queue as usize].in_use &= !Elements::bit(slot.index);
+        let head = io.read32(slot.queue.head())?;
+        self.elements[slot.queue as usize].advance(head);
+        released
     }
 
     /// What a wait pass runs when the PMU interrupt was pending.
@@ -594,6 +756,18 @@ impl Transport {
             return Ok(NvStatus::OK);
         }
         let mut timeout = io.timeout_start()?;
+        self.poll(io, line, scratch, &mut timeout, done)
+    }
+
+    /// The loop of _nv052635rm, for a timeout already started.
+    fn poll<S: Io>(
+        &mut self,
+        io: &mut S,
+        line: u32,
+        scratch: &mut [u8],
+        timeout: &mut S::Timeout,
+        done: impl Fn(&Self) -> bool,
+    ) -> Result<NvStatus, NvStatus> {
         loop {
             if io.interrupt_pass()? {
                 self.pass(io, scratch)?;
@@ -601,7 +775,7 @@ impl Transport {
             if done(self) {
                 return Ok(NvStatus::OK);
             }
-            let status = io.timeout_check(&mut timeout, line)?;
+            let status = io.timeout_check(timeout, line)?;
             if status == TIMEOUT {
                 if io.interrupt_pass()? {
                     self.pass(io, scratch)?;
@@ -659,48 +833,85 @@ impl Transport {
             1 => return Ok(NO_CALLBACK),
             _ => return Err(NOT_SUPPORTED),
         }
+        let Some(sequence) = self.next_sequence() else {
+            return Ok(NO_MEMORY);
+        };
         let mut timeout = io.timeout_start()?;
-        let sequence = (self.last_sequence + 1) % SEQUENCES;
         let heap_bytes = (request.len().saturating_add(scratch_bytes) + 0x17) & !3;
         if heap_bytes >= COMMAND_ELEMENT as usize {
             return Ok(NO_MEMORY);
         }
-        let memory = self.memory.as_mut().ok_or(NOT_SUPPORTED)?;
-        let heap_offset = match memory.allocate(heap_bytes as u16) {
-            Allocation::Allocated { offset } => u16::try_from(offset).map_err(|_| INVALID_STATE)?,
-            _ => return Err(NOT_SUPPORTED),
+        let mut allocation = self.allocate_command(heap_bytes)?;
+        if allocation == Allocation::Pending {
+            // Unanswered commands hold the memory. Only a message pass can
+            // take their late replies, so refusing here without one would
+            // refuse every later request too, even from a PMU that answers.
+            let waited = self.poll(io, MEMORY_CHECK_LINE, request, &mut timeout, |transport| {
+                transport
+                    .memory
+                    .as_ref()
+                    .is_some_and(|memory| memory.largest_free_bytes() as usize >= heap_bytes)
+            })?;
+            if waited != NvStatus::OK {
+                return Ok(TIMEOUT);
+            }
+            allocation = self.allocate_command(heap_bytes)?;
+        }
+        let Allocation::Allocated { offset: reserved } = allocation else {
+            return Err(NOT_SUPPORTED);
         };
         self.last_sequence = sequence;
-        let index = io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        if index >= ELEMENTS {
-            return Err(INVALID_STATE);
-        }
-        let (header, _) =
-            command_header_with_scratch(index, heap_offset, sequence, request, scratch_bytes)
-                .ok_or(INVALID_STATE)?;
-        io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
-        io.bus_flush()?;
-        io.write32(queue.head(), (index + 1) % ELEMENTS)?;
-        self.last_execute_published = true;
-        self.pending = Some(Pending {
+        // Until the queue-head store the PMU cannot see the command, and no
+        // pending or cancelled record holds its memory: an exit before the
+        // store gives the reservation back. `Io::write32` returning `Err`
+        // means the store was not issued. After the store the PMU may own
+        // the memory and only its reply releases it.
+        let published = self.publish(
+            io,
             queue,
+            reserved,
             sequence,
-            index,
-            heap_offset,
+            request,
+            scratch_bytes,
+            &mut timeout,
+        );
+        let slot = match published {
+            Ok(Some(slot)) => slot,
+            unpublished => {
+                // `reserved` is the start `allocate` just returned.
+                if let Some(memory) = self.memory.as_mut() {
+                    let _ = memory.release(reserved);
+                }
+                // No element came free within the request's timeout: the
+                // original returns that 0x65 (0xa06c51) after giving back
+                // the memory and the sequence.
+                return unpublished.map(|_| TIMEOUT);
+            }
+        };
+        self.last_execute_published = true;
+        self.elements[queue as usize].in_use |= Elements::bit(slot.index);
+        self.pending = Some(Pending {
+            slot,
+            sequence,
             bytes: request.len(),
             done: false,
         });
         // The pending record ends with this call on every exit: a provider
         // failure inside the wait must not leave it for a later caller's
         // shorter buffer.
-        let waited = self.wait_reply(io, request, &mut timeout);
-        self.pending = None;
+        let waited = self.poll(io, REPLY_CHECK_LINE, request, &mut timeout, |transport| {
+            transport.pending.is_some_and(|pending| pending.done)
+        });
+        // `_nv028625rm` (0x5726f2): phase = 3, DMEM kept. `_nv052441rm`
+        // (0xa07258) returns 0x65 without a transport-wide failed flag.
+        // An `Err` exit with the reply still outstanding is cancelled the
+        // same way: the PMU may still own the command, so its sequence and
+        // memory stay reserved until the late reply retires them.
+        if let Some(pending) = self.pending.take().filter(|pending| !pending.done) {
+            self.cancel_published(pending);
+        }
         let status = waited?;
         if status != NvStatus::OK {
-            // The original cancels the sequence and keeps the PMU's memory.
-            self.failed = true;
             return Ok(status);
         }
         Ok(match firmware_status(request[5]) {
@@ -709,32 +920,106 @@ impl Transport {
         })
     }
 
-    /// The wait of `execute_on` for the reply of the pending request.
-    fn wait_reply<S: Io>(
+    /// The post of `_nv052441rm` up to and including the queue-head store:
+    /// what the published command occupies. `None` means the queue stayed
+    /// full until the timeout; then and on `Err` the store was not issued.
+    #[allow(clippy::too_many_arguments)]
+    fn publish<S: Io>(
         &mut self,
         io: &mut S,
+        queue: Queue,
+        reserved: u32,
+        sequence: u8,
         request: &mut [u8],
+        scratch_bytes: usize,
         timeout: &mut S::Timeout,
-    ) -> Result<NvStatus, NvStatus> {
-        let done = |transport: &Self| transport.pending.is_some_and(|pending| pending.done);
-        loop {
-            if io.interrupt_pass()? {
-                self.pass(io, request)?;
-            }
-            if done(self) {
-                return Ok(NvStatus::OK);
-            }
-            let status = io.timeout_check(timeout, REPLY_CHECK_LINE)?;
-            if status == TIMEOUT {
-                if io.interrupt_pass()? {
-                    self.pass(io, request)?;
-                }
-                return Ok(if done(self) { NvStatus::OK } else { TIMEOUT });
-            }
-            if status != NvStatus::OK {
-                return Err(NOT_SUPPORTED);
+    ) -> Result<Option<Slot>, NvStatus> {
+        let heap_offset = u16::try_from(reserved).map_err(|_| INVALID_STATE)?;
+        let index = io.read32(queue.head())?;
+        io.read32(queue.head())?;
+        io.read32(queue.head())?;
+        if index >= ELEMENTS {
+            return Err(INVALID_STATE);
+        }
+        // Only this function moves the head, so `index` stays valid while
+        // the passes below retire elements. The advance here is for a head
+        // that was not 0 when the queue was set up: elements before it that
+        // never held a command of ours are free.
+        self.elements[queue as usize].advance(index);
+        if self.elements[queue as usize].is_full(index) {
+            let waited = self.poll(io, QUEUE_CHECK_LINE, request, timeout, |transport| {
+                !transport.elements[queue as usize].is_full(index)
+            })?;
+            if waited != NvStatus::OK {
+                return Ok(None);
             }
         }
+        let (header, _) =
+            command_header_with_scratch(index, heap_offset, sequence, request, scratch_bytes)
+                .ok_or(INVALID_STATE)?;
+        io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
+        io.bus_flush()?;
+        io.write32(queue.head(), (index + 1) % ELEMENTS)?;
+        Ok(Some(Slot {
+            queue,
+            index,
+            heap_offset,
+        }))
+    }
+
+    fn allocate_command(&mut self, bytes: usize) -> Result<Allocation, NvStatus> {
+        let memory = self.memory.as_mut().ok_or(NOT_SUPPORTED)?;
+        Ok(memory.allocate(bytes as u16))
+    }
+
+    fn sequence_in_use(&self, sequence: u8) -> bool {
+        self.pending
+            .is_some_and(|pending| pending.sequence == sequence)
+            || Self::cancelled_bit(sequence).is_some_and(|bit| self.cancelled_mask & bit != 0)
+    }
+
+    /// `_nv028648rm`: successor of the last allocated index, wrapping, skipping
+    /// any slot that is not free (including phase 3).
+    fn next_sequence(&self) -> Option<u8> {
+        let mut sequence = self.last_sequence;
+        for _ in 0..SEQUENCES {
+            sequence = (sequence + 1) % SEQUENCES;
+            if !self.sequence_in_use(sequence) {
+                return Some(sequence);
+            }
+        }
+        None
+    }
+
+    /// What a cancelled sequence still occupies, which the caller retires;
+    /// `None` when the sequence was not cancelled. The entry is free for the
+    /// id's next use afterwards.
+    fn take_cancelled(&mut self, sequence: u8) -> Option<Slot> {
+        let bit = Self::cancelled_bit(sequence)?;
+        if self.cancelled_mask & bit == 0 {
+            return None;
+        }
+        let offset = self.cancelled_off.get(usize::from(sequence)).copied()?;
+        let element = self.cancelled_element.get(usize::from(sequence)).copied()?;
+        self.cancelled_mask &= !bit;
+        Some(Slot::from_element_byte(element, offset))
+    }
+
+    /// `_nv028625rm`: the sequence stays reserved and keeps its command
+    /// memory and queue element. The mask bit and the two entries are stored
+    /// together or not at all.
+    fn cancel_published(&mut self, pending: Pending) {
+        let (Some(bit), Some(offset), Some(element)) = (
+            Self::cancelled_bit(pending.sequence),
+            self.cancelled_off.get_mut(usize::from(pending.sequence)),
+            self.cancelled_element
+                .get_mut(usize::from(pending.sequence)),
+        ) else {
+            return;
+        };
+        *offset = pending.slot.heap_offset;
+        *element = pending.slot.element_byte();
+        self.cancelled_mask |= bit;
     }
 
     /// _nv043191rm -> _nv016743rm for a GPU without SEC2-managed bootstrap:

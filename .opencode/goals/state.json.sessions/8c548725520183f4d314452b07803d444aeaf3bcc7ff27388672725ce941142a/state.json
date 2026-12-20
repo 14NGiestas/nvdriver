@@ -1,0 +1,107 @@
+{
+  "version": 1,
+  "goals": [
+    {
+      "goalId": "5a0ec64d-fe32-4419-b2fd-b84d76d8e981",
+      "runId": "7698d569-2f90-417f-9427-81abe32bd016",
+      "condition": "ok proceed working on nvdriver",
+      "successCriteria": "",
+      "constraints": "",
+      "mode": "normal",
+      "sessionID": "ses_dac1c0da0ffezlFoGVq9s3dDlU",
+      "turnCount": 2,
+      "startedAt": 1796704503682,
+      "pausedAt": 0,
+      "totalTokens": 39897,
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "reasoning": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "cost": 0,
+        "costKnown": false
+      },
+      "options": {
+        "maxTurns": 10,
+        "maxDurationMs": 900000,
+        "maxTokens": 4000000,
+        "maxCostUsd": 0,
+        "minDelayMs": 1500,
+        "maxRecentMessages": 50,
+        "noProgressTokenThreshold": 50,
+        "noProgressTurnsBeforePause": 2,
+        "noToolCallTurnsBeforePause": 1,
+        "noInterruptOnUserMessage": true,
+        "noContinueWhileChildrenActive": false,
+        "budgetWrapupRatio": 0.95,
+        "warnTurnsRemaining": 3,
+        "warnDurationMsRemaining": 60000,
+        "warnTokensRemaining": 25000,
+        "maxPromptFailures": 3,
+        "resultRetentionMs": 604800000,
+        "maxStoredResults": 200
+      },
+      "lastStatus": "Goal auto-continue paused after 2 low-progress turn(s); the latest turn produced 0 output token(s). Run /goal resume to continue.",
+      "lastAssistantText": "",
+      "lastAssistantMessageID": "msg_253efabe7001cgWNe0zd2Mam4g",
+      "lastContinueAt": 1796704545259,
+      "lastProgressAt": 1796704532037,
+      "noProgressTurns": 2,
+      "noToolCallTurns": 0,
+      "blockedReason": "",
+      "budgetWrapupSent": false,
+      "stopped": true,
+      "stopReason": "no progress",
+      "promptFailures": 0,
+      "formatFailures": 0,
+      "compactionEpoch": 0,
+      "stalledCompactions": 0,
+      "lastCompactionEventID": "",
+      "messageSeenSinceCompaction": true,
+      "compactionSourceAssistantMessageID": "",
+      "executionContext": null,
+      "continuationClaim": null,
+      "messageIDs": [
+        "msg_253ef083b001RepsApc6JW2ATO",
+        "msg_253ef3479001W8mNiip1nsT5Nc",
+        "msg_253ef3cc0001dqkdTiKqCOjN8C",
+        "msg_253ef5952001WXm7si2ev3ZwXg"
+      ],
+      "history": [
+        {
+          "type": "set",
+          "detail": "Goal created with limits: 10 auto-continues, 900s, 4,000,000 tracked tokens.",
+          "timestamp": 1796704503682
+        },
+        {
+          "type": "auto-continue",
+          "detail": "Sent auto-continue prompt 1/10.",
+          "timestamp": 1796704538579
+        },
+        {
+          "type": "warning",
+          "detail": "Observed a low-progress turn below 50 output tokens; grace count 1/2.",
+          "timestamp": 1796704545259
+        },
+        {
+          "type": "auto-continue",
+          "detail": "Sent auto-continue prompt 2/10.",
+          "timestamp": 1796704545272
+        },
+        {
+          "type": "paused",
+          "detail": "Paused after 2 low-progress turn(s) below 50 output tokens.",
+          "timestamp": 1796704550793
+        }
+      ],
+      "checkpoints": [],
+      "lastCheckpoint": null,
+      "skipNextTerminalCheck": false,
+      "focused": false
+    }
+  ],
+  "results": [],
+  "archives": [],
+  "orderedSessions": []
+}
