@@ -1054,6 +1054,9 @@ was re-read against `nvkm/engine/fifo/gk104.c`/`gf100.c`. Facts, all [O]:
   writes `0x100403/0x100407` = memory/IO enable + bus master), not a FIFO
   register.
 
+`0x70000` is the FB flush (`NV_UFLUSH_FB_FLUSH`): stock writes 1 and polls
+until the low bits read 0 (534 writes / 546 reads), the same pulse our
+`flush_pascal_bar1` performs.
+
 Open questions from this trace: the channel-to-runlist assignment (4 vs 0);
-the `0x70000` `W 1` / `R 0` pattern (534/546 accesses, unidentified - likely a
-doorbell or semaphore); and which timeout each PTIMER alarm delta implements.
+and which timeout each PTIMER alarm delta implements.
