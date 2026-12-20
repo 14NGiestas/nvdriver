@@ -4,6 +4,16 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0. Latest status (2026-12-20)
+
+### 2026-12-20 - PRs, slices and the parked core-slice merge
+
+- **PRs.** #1789 (`gpu/gr_golden` Maxwell golden-context programming, library half of NVD-20) and #1522 (initramfs staging cleared under its lock) are merged. #693 (GM108 BIT 'I' cold-boot devinit) is open, MERGEABLE, every code check green (the `security-scan` job fails with a dependency-review 403, an infrastructure error unrelated to the diff), blocked only on ehartford's outstanding CHANGES_REQUESTED. It now carries h4rm0n1c's GM107 cold-POST replay captures and passes all 1,079 stock script writes in order.
+- **Slices on the fork** (no PRs): `gm108-rea-tools` (Ghidra workspace + reloc pre-pass + trace tools + stock captures), `gm108-maxwell-core` (UVM v1, FIFO/channel, RM page directory, GR golden, lifecycle C), `gm108-analysis-docs` (this file, MERGE-STATE, REA notes) and `gm108-vm-support`.
+- **Core-slice merge with master is parked.** Rebasing `gm108-maxwell-core` on current master hits a semantic collision: master's new UVM pin/scrub lifecycle and `Channel.roots` model versus our Maxwell root tracking (`channel_secondary_roots`, `displaced_global_roots`). Mechanical conflicts are resolved; the remaining port needs a dedicated pass, not a blind resolution.
+- **Stock FIFO trace re-analysis** (`analysis/closed-driver-580/gm108-tsg-dispatch-open.md`): GM108 CUDA uses runlists 0 and 4; `0x2634` is channel/TSG preempt and `0x2638` runlist preempt (both REA-backed); stock arms PTIMER alarms; PBDMA registers are untouched; `0x70000` is the FB flush. Our runlist channel entry and TSG header match nvkm exactly.
+- **CUDA on Maxwell is still not working**: GR never executes the promoted context. Everything above is offline evidence.
+
 ## 0. Latest status (2026-12-12)
 
 ### 2026-12-12 late - where the GM108 CUDA line stands
