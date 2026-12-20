@@ -11,7 +11,7 @@
 //! client); the controls that are the kernel side's own are answered here; when GSP-RM refuses one, nvdriver's own
 //! answer is used. Frees and file closes are mirrored. All entry points run under the RM API node's lock.
 use crate::ga10x::{self, is_ga10x_ambiguous_staged, Ga10xGpu};
-use crate::ga10x_objects as objs;
+use crate::ga10x_objects::{self as objs, rm_free_confirmed};
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::cpu_rm_info;
 use nv_rs_core::gpu::ga10x_gsp as fw;
@@ -1220,11 +1220,6 @@ fn add(m: Mirror) -> bool {
         set_mirror_hi(idx + 1);
     }
     true
-}
-
-#[inline]
-fn rm_free_confirmed(r: Result<u32, i32>) -> bool {
-    matches!(r, Ok(0 | objs::ST_OBJECT_NOT_FOUND))
 }
 
 /// Records a new GSP-RM object; with the table full it is freed in GSP-RM again and the escape fails.
@@ -6840,6 +6835,12 @@ fn free_memory_users(
     for &gpu in &gpus[..n] {
         let Some(g) = ga10x::get(gpu) else { continue };
         while let Some((chan, tsg)) = objs::channel_using_memory(g, client, object) {
+            if let Some(result) = objs::release_pending_channel(g, client, chan) {
+                if result != Ok(0) {
+                    return Some(status(result));
+                }
+                continue;
+            }
             let r = g.rm_free(client, tsg, chan);
             trace(
                 b"free channel before its memory (channel, memory, status)\0",
@@ -7013,8 +7014,16 @@ pub(crate) fn free_channel_groups_of_gpu(node: &mut Node, engine: &mut dyn Engin
     }
 }
 
+/// The DMA adapter takes a Linux page index. USERD and notifier offsets are in bytes.
+fn channel_host_page(offset: u64, page_size: u64) -> Option<(u64, u64)> {
+    if !crate::ga10x_gsp::DmaBuf::valid_dma_alignment(page_size) {
+        return None;
+    }
+    Some((offset >> page_size.trailing_zeros(), offset & (page_size - 1)))
+}
+
 /// `AMPERE_CHANNEL_GPFIFO_A`: USERD = hUserdMemory[0] + userdOffset[0] (+0x20 / +0x40 on 580, +0x24 / +0x48 on 615:
-/// [`objs::channel_layout`]), which must be video memory with the 512-byte USERD inside it; the error notifier =
+/// [`objs::channel_layout`]), in video memory or ZERO_FB system memory; the error notifier =
 /// hObjectError (+0), its first system-memory page. 615's `kchannelConstruct_IMPL` first refuses a nonzero
 /// `subDeviceId` that is not one-hot within `NVA06F_DMA_SUBDEVICE_MASK` (INVALID_ARGUMENT).
 #[inline(never)]
@@ -7054,17 +7063,46 @@ fn channel(
     let userd_raw = rd(p, l.h_userd_memory);
     let userd_h = node.classes.resolve_memory_handle(client, userd_raw);
     wr(p, l.h_userd_memory, userd_h);
-    let userd = node.classes.memory.find(client, userd_h).map(|m| m.backing);
-    let userd_pa = match userd {
-        Some(nv_rs_core::rmapi::memory::Backing::Video {
-            offset,
-            bytes,
-            scatter_id: 0,
-            ..
-        }) if userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) => offset + userd_off,
+    let userd_mem_obj = node.classes.memory.find(client, userd_h);
+    let userd = userd_mem_obj.map(|m| (m.gpu, m.backing, m.size));
+    let (userd_pa, userd_vram) = match userd {
+        Some((
+            _,
+            nv_rs_core::rmapi::memory::Backing::Video {
+                offset,
+                bytes,
+                scatter_id: 0,
+                ..
+            },
+            _,
+        )) if userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) => {
+            (offset + userd_off, true)
+        }
+        Some((mem_gpu, nv_rs_core::rmapi::memory::Backing::System { pages, .. }, mem_size))
+            if g.is_zero_fb()
+                && !node.classes.rusd.is_buffer(mem_gpu, pages)
+                && !node.classes.rusd.is_buffer(g.gpu_id, pages)
+                && userd_off
+                    .checked_add(0x200)
+                    .is_some_and(|end| end <= mem_size)
+                && ((userd_off & 0xfff) + 0x200) <= 0x1000 =>
+        {
+            let Some((index, within)) = channel_host_page(userd_off, g.host_page_size) else {
+                return Ok(ST_INVALID_STATE);
+            };
+            let mut dma_pa = 0u64;
+            if unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, pages, index, &mut dma_pa) } != 0
+            {
+                return Ok(ST_INVALID_ARGUMENT);
+            }
+            let Some(addr) = dma_pa.checked_add(within) else {
+                return Ok(ST_INVALID_ARGUMENT);
+            };
+            (addr, false)
+        }
         other => {
             // kind: 0 no memory object, 1 video, 2 register, 3 system, 4 virtual, 5 other
-            let (kind, bytes, scatter) = match other {
+            let (kind, bytes, scatter) = match other.map(|(_, b, _)| b) {
                 None => (0, 0, 0),
                 Some(nv_rs_core::rmapi::memory::Backing::Video {
                     bytes, scatter_id, ..
@@ -7129,8 +7167,9 @@ fn channel(
                     nv_rs_core::rmapi::memory::Backing::System { pages, .. }
                         if ctx_off < m.size =>
                     {
-                        let page_idx = ctx_off >> 12;
-                        let page_off = ctx_off & 0xfff;
+                        let Some((page_idx, page_off)) = channel_host_page(ctx_off, g.host_page_size) else {
+                            return Ok(ST_INVALID_STATE);
+                        };
                         let avail = m.size - ctx_off;
                         if unsafe {
                             nv_rs_rmapi_os_page_dma(g.gpu_id, pages, page_idx, &mut err_pa)
@@ -7194,6 +7233,7 @@ fn channel(
         class,
         p,
         userd_pa,
+        userd_vram,
         err_pa,
         err_token,
         err_off,
@@ -13228,6 +13268,16 @@ mod tests {
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
 
     #[test]
+    fn channel_userd_and_notifier_use_native_dma_pages() {
+        assert_eq!(channel_host_page(0x1000, 0x1000), Some((1, 0)));
+        assert_eq!(channel_host_page(0x1000, 0x10000), Some((0, 0x1000)));
+        assert_eq!(channel_host_page(0x11e00, 0x4000), Some((4, 0x1e00)));
+        assert_eq!(channel_host_page(0x11e00, 0x10000), Some((1, 0x1e00)));
+        assert_eq!(channel_host_page(0, 0), None);
+        assert_eq!(channel_host_page(0, 0x1800), None);
+    }
+
+    #[test]
     fn mapper_rejects_reused_operands_and_notifies_without_another_submit() {
         use nv_rs_core::rmapi::{
             server::{Alloc, Caller, NoObjects},
@@ -14154,8 +14204,8 @@ mod tests {
                     );
                     let mut user = [0u8; 0x170];
                     let retry_st = objs::channel_alloc(
-                        g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, 0, 0, 0, 0, false,
-                        0, 0, 0, 0,
+                        g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, true, 0, 0, 0, 0,
+                        false, 0, 0, 0, 0,
                     );
                     let chan_records = g.objs.test_count_chan(client, handle);
                     (rec_res, retry_st, chan_records)
