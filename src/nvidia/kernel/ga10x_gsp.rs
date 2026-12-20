@@ -699,8 +699,9 @@ pub(crate) struct PostedEvent {
     pub info16: u16,
     pub status: u32,
     pub notify_list: bool,
-    pub plug_mask: u32,
-    pub unplug_mask: u32,
+    /// The first two words of `eventData[]` (the callee's `pEventData`) and how many arrived.
+    pub ev_data: [u32; 2],
+    pub ev_data_words: u8,
 }
 
 const POSTED_EVENT_RING: usize = 256;
@@ -2590,23 +2591,17 @@ impl Ga10xGsp {
                 // +0x10 info16 (u16), +0x14 status, +0x18 eventDataSize,
                 // +0x1c bNotifyList (u8), +0x1d eventData[].
                 if n >= 0x1d {
-                    let notify_index = fw::rd32(p, 0x08).unwrap_or(0);
-                    let mut plug_mask = 0u32;
-                    let mut unplug_mask = 0u32;
-                    if n >= 0x1d + 8 {
-                        plug_mask = fw::rd32(p, 0x1d).unwrap_or(0);
-                        unplug_mask = fw::rd32(p, 0x21).unwrap_or(0);
-                    }
+                    let (ev_data, ev_data_words) = fw::posted_event_words(p);
                     let ev = PostedEvent {
                         client: fw::rd32(p, 0x00).unwrap_or(0),
                         event: fw::rd32(p, 0x04).unwrap_or(0),
-                        notify_index,
+                        notify_index: fw::rd32(p, 0x08).unwrap_or(0),
                         data: fw::rd32(p, 0x0c).unwrap_or(0),
                         info16: fw::rd16(p, 0x10).unwrap_or(0),
                         status: fw::rd32(p, 0x14).unwrap_or(0),
                         notify_list: p[0x1c] != 0,
-                        plug_mask,
-                        unplug_mask,
+                        ev_data,
+                        ev_data_words,
                     };
                     if !self.push_posted_event(ev) {
                         self.error(
@@ -2752,10 +2747,16 @@ impl Ga10xGsp {
                 && cur.info16 == ev.info16
                 && cur.status == ev.status
                 && cur.notify_list == ev.notify_list
+                && cur.ev_data_words == ev.ev_data_words
             {
-                cur.plug_mask |= ev.plug_mask;
-                cur.unplug_mask |= ev.unplug_mask;
-                return true;
+                if cur.notify_index & 0xffff == fw::NV2080_NOTIFIERS_HOTPLUG {
+                    cur.ev_data[0] |= ev.ev_data[0];
+                    cur.ev_data[1] |= ev.ev_data[1];
+                    return true;
+                }
+                if cur.ev_data == ev.ev_data {
+                    return true;
+                }
             }
         }
         self.reserve_spill_slot() && self.posted_spill.0.push(ev).is_some()
