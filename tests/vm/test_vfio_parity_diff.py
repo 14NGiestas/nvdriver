@@ -1683,6 +1683,19 @@ class LastRoundTests(unittest.TestCase):
         for text in ("GA10X_CUDA_SMOKE_PASS   \r\n", "  GA10X_CUDA_SMOKE_PASS\t\n", "GA10X_CUDA_SMOKE_PASS"):  # serial log CR/blanks
             self.assertEqual(vdiff.parse_workload_summary(text)["counts"]["pass"], 1, repr(text))
 
+    def test_named_failure_rejects_even_identical_logs(self) -> None:
+        log = "COPY: OK\nCOPY: FAIL mismatch\n" + _smi_block("1 MHz")
+        self.assertFalse(self._cmp(log, log)["passed"])
+        self.assertEqual(vdiff.parse_workload_summary(log)["checks"]["COPY#2"],
+                         {"status": "FAIL", "detail": "mismatch"})
+        self.assertEqual(vdiff.parse_workload_summary("COPY: FAILED")["counts"]["fail"], 0)
+
+    def test_interleaved_repeats_keep_per_name_order(self) -> None:
+        log = "DEVICE: card A\nDEVICE_COUNT: OK\nCOPY: FAIL bad\nDEVICE: card B\nCOPY: OK\nFAIL COPY again"
+        checks = vdiff.parse_workload_summary(log)["checks"]
+        self.assertEqual(list(checks), ["DEVICE", "DEVICE_COUNT", "COPY", "DEVICE#2", "COPY#2", "COPY#3"])
+        self.assertEqual(checks["COPY#3"], {"status": "FAIL", "detail": "again"})
+
     def test_a_malformed_fail_line_is_a_failure_not_nothing(self) -> None:
         for line in ("FAIL mem/copy bad", "FAIL: copy", "FAIL"):
             wl = vdiff.parse_workload_summary(f"PASS a ok\n{line}\n")
