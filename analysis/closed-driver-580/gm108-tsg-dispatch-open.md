@@ -1060,3 +1060,21 @@ until the low bits read 0 (534 writes / 546 reads), the same pulse our
 
 Open questions from this trace: the channel-to-runlist assignment (4 vs 0);
 and which timeout each PTIMER alarm delta implements.
+
+### Ghidra project on the closed object (2026-12-20)
+
+A headless Ghidra 12.1.2 project of the relocatable `nv-kernel.o_binary` now
+exists with the absolute relocations applied before analysis
+(`tools/ghidra/relocs.py` + `ApplyRelocs2.java` on the REA-tools slice).
+
+- `_nv028064rm` (0x0062c8f0) drives the runlist entry writer object at
+  channel `+0x858`: it first calls method `+0x50` with 7 arguments (instance,
+  and `+0x128`, `+0x130`, `+0x140`, `+0x180` of a context object), then method
+  `+0x48` with 11 arguments including `+0x274`, `+0x3c0`, `+0x3a4`, `+0x3a8`.
+- Both `0x2634` (5 uses) and `0x2638` (12 uses) appear in the closed object, so
+  our `0x2638` runlist-preempt poll has REA support next to stock's channel
+  preempt on `0x2634`.
+- Next hop: decompile the `+0x48` / `+0x50` method bodies (locate them through
+  the vtable the creator stores) to recover the exact TSG-header and
+  channel-entry words stock writes, and compare with
+  `fifo::encode_runlist_tsg_v1` / `encode_runlist_channel_v1`.
