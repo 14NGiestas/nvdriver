@@ -1016,3 +1016,44 @@ Goal: why the channel GR context never loads (PBDMA holds SET_OBJECT).
 - 2026-12-13 ROOT CAUSE PROVEN by in-driver walk: WFI ptr verified (0x200004/0x8) but the instance PDB (0x200 = 0x184d1c06 -> 0x184d1c000) has an EMPTY PDE for the context VA 0x800200000 (6110/6111 = 0/0). PGRAPH cannot fetch the context, so the load never completes and the PBDMA holds SET_OBJECT. Most likely the registration mapping was skipped: map_channel_resource returns Ok silently when find_tree_mut(gpu_va_space) is None. Next: why the VA-space tree is missing at UVM_REGISTER_CHANNEL (or the mapping targets another root than the instance PDB).
 - 2026-12-13 CONCLUSION: instance PDB 0x200 = 0x184d1c06 / 0x204 = 1 is a SYSMEM root = UVM own tree. Master builds it in MMU v2 format while Maxwell walks v1, so the context PDE reads empty though UVM mapped the VA (matches SAFry76 wall: v2 tables, fixed by v1). Our pre-merge branch had v1-aware UVM mapping; the merge replaced it with master v2-only. FIX: build v1 tables in the UVM tree mapping (64K dual-PDE dir, 256K small-page tables, convert PTEs, big page size from 0x100c80 bit 0).
 - 2026-12-13: v1 support ported into the merged UVM tree (6b8c29f2; build and 2625 tests green) but the context PDE is still empty on hardware (6110 = 0, PDB 0x200 = 0x23cbfc06). UVM maps v1 into its own tree; the channel instance PDB never receives that root: master uvm_set_page_directory (rmapi_engine 5352) is the v2 migration implementation and our Maxwell v1 branch (copy PDEs from copy_src, update instance +0x200 in bound channels) is missing. NEXT PORT TARGET: our v1 branch from e72e1c57 (our_engine.rs 2479-2650).
+
+## Stock FIFO mmiotrace re-analysis (2026-12-20)
+
+The stock 580.178.04 `cuCtxCreate` mmiotrace captured on this card
+(`target/mmiotrace/stock-fifo-mmiotrace.txt`, 745,489 entries, BAR0
+`0x91000000`, window 510.0-513.2 s, `cuCtxCreate_v2 = 0`) is still on disk and
+was re-read against `nvkm/engine/fifo/gk104.c`/`gf100.c`. Facts, all [O]:
+
+- **Runlist submits** (`0x2270 = target << 28 | addr >> 12`, `0x2274 = id << 20 | count`):
+  target 0 (VRAM) on every submit. Runlist **4** gets single-entry submits
+  `0x400001..0x400008` at buffers `0x7fd82000` / `0x7fd86000` (alternating);
+  runlist **0** gets `count = 2` at `0x7fc60000` / `0x7fc80000`, later
+  `count = 0xb`. So GM108 CUDA uses at least runlists 0 and 4, not only 0.
+- **Pending reads**: `0x2284` (runlist 0) and `0x22a4` (runlist 4) after each
+  submit; the value is the pending entry count and increments per submit
+  (`gk104_runl_pending` reads `0x2284 + id * 8` bit 20).
+- **PTIMER**: 16 writes of the alarm `0x9420` during the window (values like
+  `0xcc9140e0`, `0x15d91ea0` = now + delta) and 292 reads of the time
+  `0x9410`. Stock drives timeslice/timeout handling from the timer; our driver
+  never writes `0x9420`.
+- **Channel preempt**: `0x2634` is written with channel ids (`0x3`, `0x4`,
+  `0x10..0x13`, `0x01000005`, `0x1`, `0x0`) and read back after each write
+  (`gf100_chan_preempt` writes the id; `gf100_runl_preempt_pending` tests bit
+  20). Stock does not touch `0x2638` in this window, which our schedule path
+  polls.
+- **PFIFO INTR**: `0x2100` stays 0 through all submissions, and `0x2a00` is
+  never accessed in this window; the runlist-event path is not exercised by a
+  healthy `cuCtxCreate` here. `0x100` (PMC_INTR_0) is handled as
+  `W 0 / W 0x80000000 / R = 0xc1100000 / W 0`.
+- **PBDMA registers** (`0x4xxxx`) are not accessed at all.
+- **CCSR** (`0x800000 + chid * 8`, bind/enable/runlist field) does **not**
+  appear in this capture: channels were bound before the capture started, so
+  which channel sits on runlist 4 vs 0 still needs an earlier capture or the
+  runlist image.
+- `0x88000` is the PCI config mirror (reads `10de:134d`, class `030200`;
+  writes `0x100403/0x100407` = memory/IO enable + bus master), not a FIFO
+  register.
+
+Open questions from this trace: the channel-to-runlist assignment (4 vs 0);
+the `0x70000` `W 1` / `R 0` pattern (534/546 accesses, unidentified - likely a
+doorbell or semaphore); and which timeout each PTIMER alarm delta implements.
