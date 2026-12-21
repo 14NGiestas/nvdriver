@@ -1099,3 +1099,30 @@ Cross-checked our encodings against `nvkm/engine/fifo/gm107.c`/`gk110.c`/`gf100.
 - The PTIMER alarm writes (`0x9420`) track elapsed time at ~1 GHz with a
   roughly constant offset, retried with the same value; the timeout they
   implement is not established from the trace.
+
+### CCSR channel setup from the same trace (2026-12-21)
+
+The `0x800000 + chid * 8` block was missed by an earlier filter, so here is
+what stock actually does [O]:
+
+- Bind: `W 0x800000+ch*8 = 0x80000000 | (inst >> 12)` (e.g. ch0 =
+  `0x8007fca0`, inst `0x7fca0000`), then `R 0x800004+ch*8 = 0x11000000`,
+  `W = 0x11000400`, `R = 0x11000001`. The trigger is `0x400` and the runlist
+  field (bits 16-19) is **0 for every channel** - all ~20 channels are bound to
+  runlist 0 in CCSR.
+- Teardown: read `0x11000001` (or `0x11000000`), `W = 0x11000801`
+  (disable trigger `0x800`), `W 0x800000+ch*8 = 0`, then poll until the
+  control reads 0. Channels 8-15 are disabled once before they are even bound.
+- The instance blocks are 4 KiB (`0x7fca0000`, `0x7fc45000`, `0x7f74a000`,
+  `0x7f749000` .. `0x7f726000`).
+
+Open question this raises: the runlist submits use `0x2274 = 0x400001 ..
+0x400008` (id 4 under `id << 20 | count`) and `0x2274 = 2` / `0xb` (id 0), yet
+every CCSR entry is on runlist 0. Either the id field on Maxwell is not the
+runlist (bit 22 could be a flag), or runlist 4 carries entries for channels
+bound outside this capture. Not settled.
+
+The PRAMIN stream in the same window (85,000 writes) covers
+`0x7fd40000-0x7fd7ffff` (four 64 KiB blocks), one block at `0x7fd80000` and
+`0x7ffe0000`/`0x7fff0000`; it does **not** cover the runlist buffers
+(`0x7fc60000`, `0x7fd82000`), so their contents are still unrecovered.
