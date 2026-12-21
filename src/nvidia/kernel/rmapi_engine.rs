@@ -17094,6 +17094,64 @@ mod tests {
     }
 
     #[test]
+    fn maxwell_promote_maps_the_golden_image_in_the_switched_pdb() {
+        // End to end: the page directory is switched first (instance 0x200/0x204
+        // updated, RM branch copied into the new PDB), then promote_ctx maps the
+        // golden image into the PDB the instance now points at.
+        let mock = MockPraminGuard::install();
+        let (mut eng, old_pdb, inst) = maxwell_ctx_engine(&mock);
+        let new_pdb = eng.alloc_vram(0x2_0000, 0x1000).unwrap();
+        eng.pramin_zero(new_pdb, 0x2_0000);
+        eng.pramin_write64(old_pdb, 0x1111_2222_3333_4444);
+        // A bound channel needs the GPFIFO window (slots 64..72 at 64 KiB big pages).
+        eng.pramin_write64(old_pdb + 64 * 8, 0x5555_6666_7777_8888);
+        eng.gr_ctx_vram = 0x3000_0000;
+
+        assert_eq!(
+            eng.uvm_set_page_directory(
+                1,
+                video_root(old_pdb),
+                video_root(new_pdb),
+                Some(old_pdb),
+                old_pdb,
+                &[inst]
+            ),
+            status::OK
+        );
+        let instance = Instance {
+            address: inst,
+            aperture: Aperture::Video,
+        };
+        let entry = PromoteEntry {
+            gpu_phys_addr: 0,
+            gpu_virt_addr: 0x8_0020_0000,
+            size: 0x1000,
+            phys_attr: 0,
+            buffer_id: 0,
+            initialize: false,
+            nonmapped: false,
+        };
+        let direct = eng.map_ctx_va_v1(new_pdb, 0x7f_fff0_0000u64 + 0x2000, 0x3000_0000);
+        assert_eq!(direct, 0, "map_ctx_va_v1 stage");
+        assert_eq!(eng.promote_ctx(0, 0, 1, instance, &[entry]), status::OK);
+
+        // The instance points at the new PDB (with the copied RM branch) ...
+        let pdb_word = u64::from(eng.pramin_read32(inst + 0x200))
+            | (u64::from(eng.pramin_read32(inst + 0x204)) << 32);
+        // The instance PDB word carries flags beyond the address (bit 11: 64 KiB big
+        // pages on Maxwell 2), so only the address field is compared.
+        let bound = (pdb_word & 0xffff_f000) | (((pdb_word >> 32) & 0xff) << 32);
+        assert_eq!(bound, new_pdb);
+        assert_eq!(mock.with(|m| m.read64(new_pdb)), 0x1111_2222_3333_4444);
+        // ... and the golden image is mapped in that same PDB.
+        let golden_va = 0x7f_fff0_0000u64 + 0x1000;
+        assert_ne!(v1_pte_at(&mock, new_pdb, golden_va), 0);
+        let walk = mmu_v1::walk_va(golden_va, 16).unwrap();
+        assert_eq!(mock.with(|m| m.read64(old_pdb + u64::from(walk.pde_index) * 8)), 0);
+        eng.clear_and_free();
+    }
+
+    #[test]
     fn maxwell_promote_ctx_maps_the_golden_image_and_promotes_its_va() {
         let mock = MockPraminGuard::install();
         let (mut eng, pdb, inst) = maxwell_ctx_engine(&mock);

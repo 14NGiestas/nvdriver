@@ -2194,7 +2194,13 @@ impl SysmemPageTree {
         let mut cur = 0u64;
         while cur < length {
             let va = base.wrapping_add(cur);
-            if self.v1_big_shift == 0 && (va & (PAGE_2M - 1)) == 0 && (length - cur) >= PAGE_2M {
+            if self.v1_big_shift != 0 {
+                // A version 1 tree has no 2 MiB or 64 KiB entries: walk 4 KiB pages.
+                self.unmap_page_4k(va);
+                cur += PAGE_4K;
+                continue;
+            }
+            if (va & (PAGE_2M - 1)) == 0 && (length - cur) >= PAGE_2M {
                 if let Some((p0, i0)) = self.pde0_of(va) {
                     let big_pt = self.find_big_child(p0, i0);
                     if let Some(bp) = big_pt
