@@ -1153,3 +1153,24 @@ Open point: in the same run stock wrote a nonzero value to `0x4188b4` but
 zero to `0x100cc8`, although the dossier pairs both with the MMU write page.
 Either the descriptors differ at those two call sites or `0x100cc8` receives
 a different buffer. Not settled; do not "fix" the values without that.
+
+### FECS golden save runs on the channel's instance (2026-12-21)
+
+Ordered `0x409500/0x409504` pairs from the stock trace [O]:
+
+```
+510.792  data=0x3fffffff method=0x21
+510.792  data=0         method=0x10   discover image size
+510.792  data=0         method=0x16   zcull size
+510.792  data=0         method=0x25   pm size
+512.4448 data=0x8007fc44 method=0x03  bind, instance 0x7fc44000
+512.4759 data=0x8007fc44 method=0x09  golden save
+```
+
+Stock binds FECS to **the channel's own instance block** (the same
+`0x7fc44000` that CCSR binds at 512.4795) for the golden save, so GR state is
+saved into the context buffer the channel will execute. Our
+`setup_golden_instance_block_v1` builds a separate scratch instance and binds
+FECS to that, then maps/promotes the saved image at a fresh VA - a different
+architecture. Whether it is equivalent for GR execution is not established;
+changing it would need a hardware run.
