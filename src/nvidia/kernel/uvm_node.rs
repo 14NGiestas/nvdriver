@@ -4962,6 +4962,13 @@ const MANAGED_FLUSH_WORKER_TRIES: u32 = 32;
 static MANAGED_FLUSH_TRIES_LEFT: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(MANAGED_FLUSH_WORKER_TRIES);
 
+/// Schedules the deferred reclaim worker to retry pending RC `SCHED_DISABLE` restores
+/// on the existing 100 ms retry cadence until hardware confirms restoration.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn queue_rc_sched_restore_reclaim() {
+    crate::uvm_interface_ffi::queue_backing_reclaim();
+}
+
 fn arm_managed_flush_worker() {
     MANAGED_FLUSH_TRIES_LEFT.store(
         MANAGED_FLUSH_WORKER_TRIES,
@@ -5911,7 +5918,11 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
                 // the managed flush retry budget was exhausted on the first pass above.
                 drain_deferred_tlb_and_frees(true);
             }
-            removal_pending || pending_unset || flush_retry
+            #[cfg(not(nv_rs_edu_guest))]
+            let sched_retry = rmapi_node::retry_pending_rc_sched_restores();
+            #[cfg(nv_rs_edu_guest)]
+            let sched_retry = false;
+            removal_pending || pending_unset || flush_retry || sched_retry
         })
     }
 }
