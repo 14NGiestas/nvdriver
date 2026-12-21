@@ -774,6 +774,11 @@ pub trait Engine {
     fn video_scrub_rearm(&mut self, _gpu: u32) -> bool {
         false
     }
+    /// Whether re-arm was deferred solely because `SCRUB_VAS` invalidation is still pending,
+    /// so RMAPI can keep allocations on checked CPU zeroing without permanently closing CE scrub.
+    fn video_scrub_rearm_pending(&mut self, _gpu: u32) -> bool {
+        false
+    }
 
     /// Retries any deferred dynamic BAR1 hardware unmaps on `gpu` so recovered hardware
     /// can retire both BAR1 aperture reservations and their retained VRAM backing extents.
@@ -1325,6 +1330,11 @@ fn finish_stopped_scrubber<A: RmAlloc>(
     }
     if !memory.scrub_closed(gpu) && engine.video_scrub_rearm(gpu) {
         let _ = memory.arm_scrub(gpu);
+        memory.clear_video_hold(gpu);
+    } else if !memory.scrub_closed(gpu) && engine.video_scrub_rearm_pending(gpu) {
+        // Temporary VAS-retirement cooldown: keep video grants on checked CPU zeroing without
+        // permanently closing CE scrubbing so recovery can re-arm once SCRUB_VAS retires.
+        memory.drop_scrub_channel(gpu);
         memory.clear_video_hold(gpu);
     } else {
         memory.disarm_scrub(gpu);

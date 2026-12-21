@@ -13344,6 +13344,18 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn video_scrub_rearm_pending(&mut self, gpu: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            return crate::gsp_route::scrub_rearm_pending(gpu);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+            false
+        }
+    }
+
     fn retry_bar1_pending_unmaps(&mut self, gpu: u32) {
         if let Some(e) = self.by_gpu_mut(gpu) {
             LiveEngine::retry_bar1_pending_unmaps(e);

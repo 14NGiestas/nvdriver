@@ -316,7 +316,39 @@ pub(crate) fn xid_line(line: &[u8]) {
     unsafe { nv_rs_ga10x_xid(line.as_ptr(), line.len() as u32) };
 }
 
+#[cfg(test)]
+static TEST_CLOCK_OVERRIDE_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) struct TestClockGuard;
+
+#[cfg(test)]
+impl TestClockGuard {
+    pub(crate) fn set(ns: u64) -> Self {
+        TEST_CLOCK_OVERRIDE_NS.store(ns, core::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+
+    pub(crate) fn advance_to(&self, ns: u64) {
+        TEST_CLOCK_OVERRIDE_NS.store(ns, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestClockGuard {
+    fn drop(&mut self) {
+        TEST_CLOCK_OVERRIDE_NS.store(0, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub(crate) fn now_ns() -> u64 {
+    #[cfg(test)]
+    {
+        let v = TEST_CLOCK_OVERRIDE_NS.load(core::sync::atomic::Ordering::SeqCst);
+        if v != 0 {
+            return v;
+        }
+    }
     unsafe { nv_rs_clock_monotonic_ns() }
 }
 
@@ -325,6 +357,11 @@ pub(crate) fn sleep_us(us: u32) {
 }
 
 pub(crate) fn busy_us(us: u32) {
+    #[cfg(test)]
+    if TEST_CLOCK_OVERRIDE_NS.load(core::sync::atomic::Ordering::SeqCst) != 0 {
+        TEST_CLOCK_OVERRIDE_NS.fetch_add(u64::from(us).max(1) * 1_000, core::sync::atomic::Ordering::SeqCst);
+        return;
+    }
     unsafe { nv_rs_os_busy_us(us) };
 }
 

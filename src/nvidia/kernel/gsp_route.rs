@@ -6282,8 +6282,10 @@ fn post_alloc_virtual_sparse(
 }
 
 /// Clears sparse PDE/PTE entries back to `0` (`INVALID`) before freeing a `FLAG_SPARSE`
-/// `0x50a0` virtual range on a GA10x GPU. Returns `Some(ST_NO_MEMORY)` if splitting a partial
-/// sparse PDE/PTE fails so the caller preserves the reservation and can retry.
+/// `0x50a0` virtual range on a GA10x GPU. Fails closed (`ST_NO_MEMORY` on split OOM or
+/// `ST_TIMEOUT` if FB flush / TLB invalidate fails) and restores sparse entries on the
+/// retained object so subsequent GPU accesses keep receiving sparse zero-fill rather than
+/// faulting while the reservation stays live awaiting a retry.
 #[inline(never)]
 fn pre_free_virtual_sparse(
     node: &Node,
@@ -6342,16 +6344,40 @@ fn pre_free_virtual_sparse(
     } else {
         node_space_id
     };
+    // If active DMA mappings still reference this virtual handle, let `Node::free` tear
+    // them down first (retaining pinned backings on any failed unmap) and then retire the
+    // sparse reservation via `unmap_range_for_space(..., false)` so a timeout here cannot
+    // clear live mapped PTEs.
+    let mut has_active_dma = false;
+    node.classes
+        .for_each_dma_map_for_handle(client, handle, |_| has_active_dma = true);
+    if has_active_dma {
+        return None;
+    }
     let len = range.last.saturating_sub(range.base).saturating_add(1);
     let res = g.mem.unsparsify_range(root, range.base, len);
     let flush_ok = g.fb_flush().is_ok();
     let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
-    if res.is_err() {
-        Some(ST_NO_MEMORY)
-    } else {
-        if flush_ok && tlb_ok {
-            record_pre_unmapped_dma(mem.gpu, root, receipt_space_id, range.base, len);
+    if res.is_err() || !flush_ok || !tlb_ok {
+        // Restore sparse PDE/PTE entries on the retained `FLAG_SPARSE` object so subsequent
+        // GPU accesses continue to receive sparse zero-fill rather than faulting while the
+        // reservation remains live awaiting a retry.
+        let _ = g.mem.sparsify_range(root, range.base, len);
+        if flush_ok {
+            let _ = g.fb_flush();
+        } else {
+            g.mem.drain_bar1_wc();
         }
+        if tlb_ok {
+            let _ = g.mem.tlb_invalidate(root);
+        }
+        Some(if res.is_err() {
+            ST_NO_MEMORY
+        } else {
+            ST_TIMEOUT
+        })
+    } else {
+        record_pre_unmapped_dma(mem.gpu, root, receipt_space_id, range.base, len);
         None
     }
 }
@@ -12108,6 +12134,10 @@ pub(crate) fn scrub_sync_zero(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
 /// New scrub channel after a clean stop. False when the old client is still live.
 pub(crate) fn scrub_rearm(gpu: u32) -> bool {
     ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::rearm(g))
+}
+
+pub(crate) fn scrub_rearm_pending(gpu: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::vas_retire_pending(g))
 }
 
 /// Semaphore value after draining the GSP queue. `None` when the channel is not active,
@@ -19528,6 +19558,195 @@ mod tests {
         drop(_cleanup);
         assert_eq!(mem_mappers_hi(), 0);
         assert_eq!(*mm_pending_count(), 0);
+    }
+
+    #[test]
+    fn sparse_virtual_free_retains_range_until_tlb_invalidate_succeeds() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+            fn fixture_tlb_invalidate_stuck(stuck: bool);
+            fn fixture_pci_create() -> *mut core::ffi::c_void;
+            fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+        }
+        struct RegsReset(*mut core::ffi::c_void);
+        impl Drop for RegsReset {
+            fn drop(&mut self) {
+                // SAFETY: `fixture_gsp_regs` toggles test-only register fixture state, and
+                // `self.0` is the live fixture PCI handle created in this test.
+                unsafe {
+                    fixture_gsp_regs(false);
+                    if !self.0.is_null() {
+                        let _ = fixture_pci_close(self.0);
+                    }
+                }
+            }
+        }
+
+        let gpu = 0x7777_00f1u32;
+        let owner = 0x1736_0001u64;
+        let client = 0xc136_0001u32;
+        let dev_h = 0x0080_0001u32;
+        let vas_h = 0x90f1_0001u32;
+        let mem_h = 0x50a0_0001u32;
+        let space_id = 0x736u64;
+        let base_va = 0x0002_0000_0000u64;
+        let len = 0x0020_0000u64;
+
+        // SAFETY: Test-only register and PCI fixture setup; torn down unconditionally by `_reset`.
+        let pci = unsafe {
+            fixture_gsp_regs(true);
+            fixture_pci_create()
+        };
+        assert!(!pci.is_null());
+        let _reset = RegsReset(pci);
+
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).expect("test gpu");
+                g.sys.open(pci, 0x1000).expect("open test syspool");
+                g.mem
+                    .init_zero_fb_sized(
+                        core::ptr::null_mut(),
+                        fw::StaticInfo::default(),
+                        false,
+                        false,
+                        &mut g.sys,
+                        1 << 20,
+                    )
+                    .expect("init test page-table pool");
+                let root_pa = g.mem.alloc(0x1000, 0x1000).expect("alloc test root pd3");
+                g.mem
+                    .sparsify_range(root_pa, base_va, len)
+                    .expect("sparsify test range");
+                assert_eq!(
+                    g.mem.probe4k(root_pa, base_va),
+                    (3, 0, crate::ga10x_mem::SPARSE_PDE),
+                    "initial page table must mark the 2 MiB PD0 entry sparse"
+                );
+                objs::seed_test_vas(g, 0, client, dev_h, vas_h, root_pa, space_id);
+
+                let mut node = Node::default();
+                node.classes
+                    .memory
+                    .insert(nv_rs_core::rmapi::memory::Object {
+                        client,
+                        handle: mem_h,
+                        gpu,
+                        size: len,
+                        backing: nv_rs_core::rmapi::memory::Backing::Virtual {
+                            space: vas_h,
+                            range: Some(nv_rs_core::rmapi::memory::Extent {
+                                base: base_va,
+                                last: base_va + len - 1,
+                            }),
+                            pte_kind: 0,
+                            page_size: 0x1000,
+                            sparse: true,
+                        },
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                    })
+                    .expect("insert sparse virtual object");
+                assert!(add(Mirror {
+                    used: true,
+                    gpu,
+                    owner,
+                    client,
+                    parent: 0,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+
+                // 0. While an active DMA mapping still references `mem_h`, `pre_free_virtual_sparse`
+                // must defer to `Node::free` without clearing the page table or recording a receipt.
+                node.classes
+                    .record_dma_map(nv_rs_core::rmapi::gpu::DmaMapRecord {
+                        client,
+                        dma: mem_h,
+                        memory: 0x0040_0001,
+                        resolved_mem: 0x0040_0001,
+                        gpu,
+                        space_pdb: root_pa,
+                        space_id,
+                        va: base_va,
+                        size: 0x1000,
+                        phys_gpu: gpu,
+                        phys_size: 0x1000,
+                        phys_backing: None,
+                        pending_cleanup: false,
+                        hw_mapped: true,
+                        mem_mapper_cleanup: false,
+                        dma_sparse: true,
+                    })
+                    .expect("record active dma map");
+                assert_eq!(
+                    pre_free_virtual_sparse(&node, client, dev_h, mem_h, owner),
+                    None
+                );
+                assert!(
+                    !take_pre_unmapped_dma(gpu, root_pa, space_id, base_va, len),
+                    "deferred active-dma free must not record a pre-unmapped receipt"
+                );
+                assert_eq!(
+                    g.mem.probe4k(root_pa, base_va),
+                    (3, 0, crate::ga10x_mem::SPARSE_PDE),
+                    "deferred active-dma free must leave page-table entries untouched"
+                );
+                assert!(node
+                    .classes
+                    .take_dma_map(client, mem_h, base_va, 0x1000)
+                    .is_some());
+
+                // 1. Stuck TLB invalidate: pre_free_virtual_sparse MUST fail closed (ST_TIMEOUT),
+                // leaving the sparse 0x50a0 reservation intact, unrecorded as pre-unmapped, and
+                // keeping its page-table entry sparse so subsequent accesses zero-fill instead of
+                // faulting.
+                // SAFETY: Test-only register fixture toggle.
+                unsafe { fixture_tlb_invalidate_stuck(true) };
+                assert_eq!(
+                    pre_free_virtual_sparse(&node, client, dev_h, mem_h, owner),
+                    Some(ST_TIMEOUT)
+                );
+                assert!(
+                    node.classes.memory.find(client, mem_h).is_some(),
+                    "sparse virtual object must stay reserved while TLB invalidate fails"
+                );
+                assert!(
+                    !take_pre_unmapped_dma(gpu, root_pa, space_id, base_va, len),
+                    "failed invalidate must not record a pre-unmapped receipt"
+                );
+                assert_eq!(
+                    g.mem.probe4k(root_pa, base_va),
+                    (3, 0, crate::ga10x_mem::SPARSE_PDE),
+                    "retained sparse object must keep its sparse PD0 entry after TLB timeout"
+                );
+
+                // 2. Once TLB invalidate unstucks, retry succeeds, clears the sparse PDE to
+                // INVALID (0), and records the pre-unmapped receipt.
+                // SAFETY: Test-only register fixture toggle.
+                unsafe { fixture_tlb_invalidate_stuck(false) };
+                assert_eq!(
+                    pre_free_virtual_sparse(&node, client, dev_h, mem_h, owner),
+                    None
+                );
+                assert!(
+                    take_pre_unmapped_dma(gpu, root_pa, space_id, base_va, len),
+                    "successful retry must record the pre-unmapped receipt"
+                );
+                assert_eq!(
+                    g.mem.probe4k(root_pa, base_va),
+                    (3, 0, 0),
+                    "successful sparse free must clear the PD0 entry back to INVALID"
+                );
+
+                g.mem.fini();
+                g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
+                assert!(g.sys.close());
+                forget_gpu(gpu, None);
+            });
+        });
     }
 
     #[test]

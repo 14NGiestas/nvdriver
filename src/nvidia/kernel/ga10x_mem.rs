@@ -364,7 +364,7 @@ impl Ga10xMem {
     }
 
     #[inline(never)]
-    fn init_zero_fb_sized(
+    pub(crate) fn init_zero_fb_sized(
         &mut self,
         pci: *mut c_void,
         info: fw::StaticInfo,
