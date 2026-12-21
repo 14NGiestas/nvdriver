@@ -1118,9 +1118,14 @@ what stock actually does [O]:
 
 Open question this raises: the runlist submits use `0x2274 = 0x400001 ..
 0x400008` (id 4 under `id << 20 | count`) and `0x2274 = 2` / `0xb` (id 0), yet
-every CCSR entry is on runlist 0. Either the id field on Maxwell is not the
-runlist (bit 22 could be a flag), or runlist 4 carries entries for channels
-bound outside this capture. Not settled.
+every CCSR entry is on runlist 0. The id is not a flag: `_nv028203rm`
+(0x00642db0, decompiled) builds `0x2274` as `count | (param_5 & 0xf) << 20`
+and `0x2270` as `addr & 0xfffffff | (param_4 & 3) << 28`, i.e. a genuine
+4-bit runlist id and a 2-bit target. So either a channel is scheduled on
+runlist 4 without a CCSR field (the engine-to-runlist mapping from PTOP), or
+runlist 4 carries entries for channels bound outside this capture. Not
+settled; the next evidence would be an earlier capture covering channel
+creation, or REA of `_nv027760rm`'s engine-to-runlist table.
 
 The PRAMIN stream in the same window (85,000 writes) covers
 `0x7fd40000-0x7fd7ffff` (four 64 KiB blocks), one block at `0x7fd80000` and
