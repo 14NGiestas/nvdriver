@@ -429,7 +429,8 @@ impl InternalVramPlan {
 ///   initial alignment padding from a `pool_align`-aligned `int_floor` otherwise)
 /// - `fixed = align_up(gr_global_bytes, 4 KiB) + floor_pad + align_up(bar1_pt_bytes, 4 KiB)`
 ///   `+ (64 KiB if has_display else 0) + 64 KiB /* CE scrub + boot margin */`
-/// - `headroom = (40 * gr_ctx_bytes + heap / 512).clamp(24 MiB, 256 MiB)` (heuristic sizing
+/// - `headroom = (slots * gr_ctx_bytes + heap / 512).clamp(24 MiB, 256 MiB)`, `slots` = 128 with a
+///   display and the whole heap behind BAR1, else 40 (heuristic sizing
 ///   target for GR context sets and kernel VAS page tables, not a capacity guarantee or admission
 ///   limit: clamping to `[24 MiB, 256 MiB]` means larger context sets or denser 4 KiB page-table
 ///   workloads can still exhaust the pool earlier)
@@ -456,6 +457,7 @@ pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<Internal
     const DISP_INSTMEM_BYTES: u64 = 0x1_0000;
     const SCRUB_AND_MARGIN_BYTES: u64 = 0x1_0000;
     const GR_CTX_HEADROOM_SLOTS: u64 = 40;
+    const GR_CTX_DESKTOP_SLOTS: u64 = 128;
     const MIN_HEADROOM_BYTES: u64 = 24 * MIB;
     const MAX_HEADROOM_BYTES: u64 = 256 * MIB;
     const MAX_POOL_ALIGN: u64 = 64 * MIB;
@@ -510,9 +512,15 @@ pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<Internal
         return None;
     };
 
+    // A desktop's parallel shader workers hold 3 contexts each; a small BAR1 has no room for the larger pool.
+    let ctx_slots = if spec.has_display && spec.bar1_usable >= align_down(heap_end, PAGE_2M) {
+        GR_CTX_DESKTOP_SLOTS
+    } else {
+        GR_CTX_HEADROOM_SLOTS
+    };
     let raw_headroom = spec
         .gr_ctx_bytes
-        .saturating_mul(GR_CTX_HEADROOM_SLOTS)
+        .saturating_mul(ctx_slots)
         .saturating_add(heap / 512);
     let headroom = if raw_headroom < MIN_HEADROOM_BYTES {
         MIN_HEADROOM_BYTES
@@ -6516,7 +6524,7 @@ mod tests {
         .expect("GB205 ReBAR plan");
 
         assert_eq!(rebar.int_floor % (64 * MIB), 0);
-        assert!(rebar.internal_bytes >= 160 * MIB && rebar.internal_bytes <= 192 * MIB);
+        assert!(rebar.internal_bytes >= 312 * MIB && rebar.internal_bytes <= 384 * MIB);
         assert_eq!(rebar.int_top - rebar.int_floor, rebar.internal_bytes);
         assert_eq!(rebar.client_base, heap_base);
         assert_eq!(rebar.client_last, rebar.int_floor - 1);
@@ -6572,13 +6580,45 @@ mod tests {
         })
         .expect("AD102 plan");
 
-        assert_eq!(plan.internal_bytes, 174 * MIB);
+        assert_eq!(plan.internal_bytes, 288 * MIB);
         assert_eq!(plan.int_top, 0x5_ed00_0000);
-        assert_eq!(plan.int_floor, plan.int_top - 174 * MIB);
+        assert_eq!(plan.int_floor, plan.int_top - 288 * MIB);
         assert_eq!(plan.client_base, heap_base);
         assert_eq!(plan.client_last, plan.int_floor - 1);
         assert!(plan.pt_wc_eligible(bar1_usable));
-        assert_eq!(512 * MIB - plan.internal_bytes, 338 * MIB);
+        assert_eq!(512 * MIB - plan.internal_bytes, 224 * MIB);
+    }
+
+    #[test]
+    fn plan_internal_vram_split_ad107_8g_holds_parallel_shader_workers() {
+        const GIB: u64 = 1 << 30;
+
+        // RTX 4060 Laptop (AD107, 8 GiB, ReBAR): static info and GR0 buffer sizes from its boot log.
+        let (bar1_usable, bar1_pt_bytes) =
+            bar1_usable_and_pt_bytes(8 * GIB, 0x1_ffc0_0000, false).unwrap();
+        let gr_ctx_bytes = 0xd_e000 + 0x8000 + 0x4000;
+        let gr_global_bytes = 0x3000 + 0x2_0000 + 0x25e_9000 + 0x8_0000;
+        let plan = plan_internal_vram_split(InternalVramSpec {
+            heap_base: 0x204_0000,
+            heap_limit: 0x1_eda4_ffff,
+            bar1_usable,
+            vram_limit_mb: 0,
+            gr_global_bytes,
+            gr_global_max_align: 0x10000,
+            gr_ctx_bytes,
+            bar1_pt_bytes,
+            has_display: true,
+        })
+        .expect("AD107 plan");
+
+        // A Vulkan device holds 3 GR contexts: 24 shader workers beside 7 desktop processes.
+        let free = plan.internal_bytes - gr_global_bytes - bar1_pt_bytes - 0x2_0000;
+        assert!(
+            free / gr_ctx_bytes >= (24 + 7) * 3,
+            "{}",
+            free / gr_ctx_bytes
+        );
+        assert!(plan.pt_wc_eligible(bar1_usable));
     }
 
     #[test]
