@@ -4901,6 +4901,12 @@ pub extern "C" fn nv_rs_modeset_unregister_gpu(_gpu_id: u32) -> bool {
 }
 
 #[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_modeset_retire_gpu(_gpu_id: u32) -> bool {
+    true
+}
+
+#[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn service_replayable_faults(
     _mapper: &mut impl nv_rs_core::uvm::replayable_faults::FaultPageMapper,
 ) -> Option<(nv_rs_core::uvm::replayable_faults::ServiceSummary, u32)> {
@@ -9092,6 +9098,25 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i3
             return EINVAL;
         }
         match (&mut *node).gpu_open(minor) {
+            Ok(()) => 0,
+            Err(error) => error,
+        }
+    }
+}
+
+/// An external kernel client took (`incr` nonzero) or released the GPU behind device node `minor`
+/// (`rm_set_external_kernel_client_count`, [OGKM 615] `osapi.c:5599`; `GpuTable::set_external_kernel_client`).
+/// Returns 0 or a negative errno.
+///
+/// # Safety
+/// As for `nv_rs_rmapi_gpu_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_external_client(node: *mut Node, minor: u32, incr: u32) -> i32 {
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        match (&mut *node).gpus.set_external_kernel_client(minor, incr != 0) {
             Ok(()) => 0,
             Err(error) => error,
         }
