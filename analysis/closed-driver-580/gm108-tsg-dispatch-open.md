@@ -1131,3 +1131,25 @@ The PRAMIN stream in the same window (85,000 writes) covers
 `0x7fd40000-0x7fd7ffff` (four 64 KiB blocks), one block at `0x7fd80000` and
 `0x7ffe0000`/`0x7fff0000`; it does **not** cover the runlist buffers
 (`0x7fc60000`, `0x7fd82000`), so their contents are still unrecovered.
+
+### MMU dummy-page registers: stock's exact values (2026-12-21)
+
+The trace also has a second BAR0 mapping at `0xb0000000`, which an earlier
+filter missed. With it, stock's sequence in this run is [O]:
+
+| Access | Value |
+|---|---|
+| `W 0x4188b4` | `0x007fd400` (buffer_word of `0x7fd40000`) |
+| `W 0x4188b8` | `0x007fd600` |
+| `W 0x100cc8` | `0x00000000` |
+| `W 0x1facc8` | `0x00000000` (readback of `0x100cc8`) |
+
+Closed-driver REA [D]: `_nv045271rm` calls `_nv045270rm` (writes `0x100cc8/ccc`
+from the `MEMSYS+0x410/0x408` descriptors) and then `_nv046031rm` only when
+`GPU+0x52fc == 0`; `_nv033298rm` writes `0x8b4/0x8b8` under the same
+condition with `(flag & 1) << 2 | (addr >> 12) << 4 | target & 3`.
+
+Open point: in the same run stock wrote a nonzero value to `0x4188b4` but
+zero to `0x100cc8`, although the dossier pairs both with the MMU write page.
+Either the descriptors differ at those two call sites or `0x100cc8` receives
+a different buffer. Not settled; do not "fix" the values without that.
