@@ -6331,6 +6331,22 @@ mod tests {
     }
 
     #[test]
+    fn v1_tree_has_only_a_root_and_leaf_tables() {
+        let mut tree = v1_tree(16);
+        // Spread the mappings over several big pages.
+        for big in 0..3u64 {
+            for page in 0..3u64 {
+                let va = (big << 26) | (page << 12);
+                assert!(tree.map_page_4k(va, 0x1000 + va, false, Protection::ReadWrite, true));
+            }
+        }
+        // Root plus one small table per big page - no v2 PDE0/big-page tables.
+        assert_eq!(tree.pages.len(), 1 + 3);
+        assert!(tree.pages.iter().skip(1).all(|page| page.level == 4));
+        assert!(tree.pages.iter().all(|page| page.big_children.is_null()));
+    }
+
+    #[test]
     fn v1_geometry_matches_the_maxwell_mmu() {
         let mut tree = SysmemPageTree::new();
         tree.v1_big_shift = 16;
