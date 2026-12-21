@@ -1694,26 +1694,26 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 				}
 				if (!core_init_ok)
 					pr_warn("nvidia_rs_modeset: core channel init did not complete\n");
-				for (h = 0; h < head_count; h++) {
+				for (h = 0; core_init_ok && h < head_count; h++) {
 					u32 h_pb_mem = NV_KMS_H_WIN_PB_MEM_BASE + h;
 					u32 h_pb_ctx = NV_KMS_H_WIN_PB_CTX_BASE + h;
 
 					if (nv_rs_modeset_dma_alloc(dev->gpu_id,
 								    NVDISP_PB_RING_BYTES,
 								    &dev->win_pb[h]) != 0)
-						continue;
+						break;
 					if (nv_rs_modeset_gsp_register_mem(
 						    dev->gpu_id, h_client, NV_KMS_H_DEVICE,
 						    h_pb_mem, 0x003eU,
 						    dev->win_pb[h].dma_addr,
 						    dev->win_pb[h].size, 0, 0) != 0)
-						continue;
+						break;
 					if (nv_rs_modeset_gsp_alloc_ctxdma(
 						    dev->gpu_id, h_client, NV_KMS_H_DEVICE,
 						    NV_KMS_H_SUBDEVICE, h_pb_ctx,
 						    h_pb_mem, 0, 0,
 						    dev->win_pb[h].size - 1) != 0)
-						continue;
+						break;
 					memset(&ch_p, 0, sizeof(ch_p));
 					ch_p.channel_instance = h;
 					ch_p.h_object_buffer = h_pb_ctx;
@@ -1797,6 +1797,8 @@ win_crc_notifier:
 									&dev->heads[h].crc_notifier_buf);
 							}
 						}
+					} else {
+						break;
 					}
 					if (dev->caps.cursor_channel_class != 0) {
 						memset(&cur_p, 0, sizeof(cur_p));
@@ -1808,12 +1810,11 @@ win_crc_notifier:
 							dev->cursor_ready[h] = true;
 					}
 				}
-				/* Hardware channel readiness means the core engine
-				 * completed its setup; the windows are useless without
-				 * it.  win_ready[] stays set so teardown still frees
-				 * every object that was allocated. */
+				/* Keep the initialized Core and each allocated Window visible
+				 * to teardown even after a later allocation fails. */
 				dev->hw_channels_ready = core_init_ok;
-				ca_capture_boot_route(dev, head_count);
+				if (core_init_ok && h == head_count)
+					ca_capture_boot_route(dev, head_count);
 			} else {
 				pr_warn("nvidia_rs_modeset: core channel alloc failed rc=0x%x\n", st);
 			}
@@ -1823,11 +1824,6 @@ win_crc_notifier:
 	} else if (dev->caps.display_present && dev->caps.core_channel_class != 0 &&
 		   dev->caps.window_channel_class != 0) {
 		pr_warn("nvidia_rs_modeset: core push buffer DMA alloc failed\n");
-	}
-
-	for (h = 0; h < head_count; h++) {
-		if (!dev->win_ready[h])
-			pr_warn("nvidia_rs_modeset: win ch %u not allocated\n", h);
 	}
 
 	dev->rm_disp_ready = true;
@@ -2244,6 +2240,8 @@ static bool kms_has_closing_device(u32 gpu_id)
 	return found;
 }
 
+static void kms_put_device_locked(struct nv_rs_kms_device *dev);
+
 static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 {
 	struct nv_rs_kms_device *dev, *existing;
@@ -2339,6 +2337,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	ida_init(&dev->fb_slot_ida);
 	mutex_init(&dev->scanout_bind_lock);
 	mutex_init(&dev->commit_lock);
+	INIT_LIST_HEAD(&dev->link); /* Also valid for rollback before publication. */
 	dev->refcount = 1;
 	dev->gpu_id = gpu_id;
 	dev->hotplug_irq_slot = -1;
@@ -2426,6 +2425,26 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		dev->num_heads = dev->caps.max_heads;
 		if (dev->num_heads == 0 || dev->num_heads > NV_RS_KMS_MAX_HEADS)
 			dev->num_heads = 1;
+	}
+
+	/* 580.178.04 _nv003147kms -> _nv002625kms: a failed Window
+	 * allocation tears down the whole session. Once RM has granted Core,
+	 * every exposed head needs its primary Window. Keep software and
+	 * non-Core devices on their existing paths. Never publish or register
+	 * callbacks for a partial session: another open must be able to retry. */
+	if (dev->core_ch_ready) {
+		for (i = 0; i < (int)dev->num_heads; i++) {
+			if (!dev->win_ready[i]) {
+				pr_warn("nvidia_rs_modeset: gpu_id=%u missing Window for head %d\n",
+					gpu_id, i);
+				break;
+			}
+		}
+		if (!dev->hw_channels_ready || i != (int)dev->num_heads) {
+			kms_put_device_locked(dev);
+			mutex_unlock(&nv_rs_kms_open_lock);
+			return -EIO;
+		}
 	}
 
 	/* NvDisplay user area (0x680000..0x6e0000: Core, Window, WindowImm,
@@ -2644,29 +2663,18 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 	kfree(entry);
 }
 
-static void kms_close_device(struct nv_rs_kms_device *dev)
+/* Called with nv_rs_kms_open_lock held throughout close or open rollback. */
+static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_mem_entry *entry, *tmp;
 	bool client_freed = true;
 	u32 client_h = 0;
 	int i;
 
-	if (!dev)
-		return;
-
-	/* Final close programs the same display registers a concurrent open
-	 * would initialize for a new session on this GPU.  The device is off the
-	 * list by then, so the open side cannot see it; holding the open lock
-	 * across the whole teardown makes the next open wait until the hardware
-	 * is quiet.  Openers take this lock first, and close is always entered
-	 * with no other nv_rs lock held. */
-	mutex_lock(&nv_rs_kms_open_lock);
-
 	mutex_lock(&nv_rs_kms_lock);
 	if (dev->refcount > 1) {
 		dev->refcount--;
 		mutex_unlock(&nv_rs_kms_lock);
-		mutex_unlock(&nv_rs_kms_open_lock);
 		return;
 	}
 	dev->refcount = 0;
@@ -3071,6 +3079,21 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	mutex_destroy(&dev->scanout_bind_lock);
 	mutex_destroy(&dev->commit_lock);
 	kfree(dev);
+}
+
+static void kms_close_device(struct nv_rs_kms_device *dev)
+{
+	if (!dev)
+		return;
+
+	/* Final close programs the same display registers a concurrent open
+	 * would initialize for a new session on this GPU.  The device is off the
+	 * list by then, so the open side cannot see it; holding the open lock
+	 * across the whole teardown makes the next open wait until the hardware
+	 * is quiet.  Openers take this lock first, and close is always entered
+	 * with no other nv_rs lock held. */
+	mutex_lock(&nv_rs_kms_open_lock);
+	kms_put_device_locked(dev);
 	mutex_unlock(&nv_rs_kms_open_lock);
 }
 
