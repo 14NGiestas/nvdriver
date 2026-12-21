@@ -23,6 +23,7 @@
 #include <linux/idr.h>
 #include <linux/io.h>
 #include <linux/ioctl.h>
+#include <linux/hrtimer.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
@@ -844,6 +845,10 @@ struct nv_rs_kms_head_state {
 	s32 layer_y;
 	int vblank_irq_slot;
 	struct delayed_work vblank_work;
+	/* Platform heads only. Both fields are protected by vblank_work_lock. */
+	struct hrtimer virtual_timer;
+	u64 virtual_deadline_ns;
+	u64 virtual_period_ns;
 	struct list_head vblank_waiters;
 	atomic_t vblank_waiters_count;
 	atomic64_t hw_vblank_seq;
@@ -1139,28 +1144,137 @@ static u32 kms_rm_dup(u32 h_client, u32 h_parent, u32 h_object,
 	return cmd.status;
 }
 
-static unsigned long kms_vblank_delay_jiffies(const struct nv_rs_kms_head_state *hs)
+static u64 kms_vblank_ticks(const struct nv_rs_kms_head_state *hs, u32 frequency)
 {
 	u64 clock_hz, ticks;
 	u32 htotal, vtotal, flags;
 
 	if (!hs)
-		return msecs_to_jiffies(16);
+		return 0;
 	htotal = READ_ONCE(hs->mode.htotal);
 	vtotal = READ_ONCE(hs->mode.vtotal);
 	clock_hz = (u64)READ_ONCE(hs->mode.pixel_clock_khz) * 1000;
 	if (!htotal || !vtotal || !clock_hz)
-		return msecs_to_jiffies(16);
+		return 0;
 
-	/* DRM supplies full-frame totals. An interlaced field takes half a
-	 * frame and double-scan repeats each line. Round only in timer ticks. */
+	/* DRM totals are 16-bit. This also keeps double-scan nanoseconds
+	 * representable if a non-DRM caller supplies malformed timings. */
+	if (htotal > U16_MAX || vtotal > U16_MAX)
+		return 0;
 	flags = READ_ONCE(hs->mode.flags);
-	ticks = (u64)htotal * vtotal * HZ;
+	ticks = (u64)htotal * vtotal * frequency;
 	if (flags & DRM_MODE_FLAG_INTERLACE)
 		clock_hz *= 2;
 	if (flags & DRM_MODE_FLAG_DBLSCAN)
 		ticks *= 2;
-	return max_t(unsigned long, div64_u64(ticks + clock_hz / 2, clock_hz), 1UL);
+	return max_t(u64, div64_u64(ticks + clock_hz / 2, clock_hz), 1);
+}
+
+static unsigned long kms_vblank_delay_jiffies(const struct nv_rs_kms_head_state *hs)
+{
+	return kms_vblank_ticks(hs, HZ) ?: msecs_to_jiffies(16);
+}
+
+/* gpu_id == 0 is the standalone platform device. Never substitute this
+ * clock for a real GPU, even if its connectors temporarily disappear. */
+static void kms_virtual_arm_locked(struct nv_rs_kms_head_state *hs, u64 deadline)
+{
+	hs->virtual_deadline_ns = deadline;
+	hrtimer_start(&hs->virtual_timer, ns_to_ktime(deadline), HRTIMER_MODE_ABS);
+}
+
+static void kms_start_vblank_locked(struct nv_rs_kms_head_state *hs)
+{
+	if (hs->dev->gpu_id)
+		queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work,
+				   kms_vblank_delay_jiffies(hs));
+	else if (!hs->virtual_deadline_ns)
+		kms_virtual_arm_locked(hs, ktime_get_ns() + hs->virtual_period_ns);
+}
+
+/* A modeset may publish its timings after DRM has already enabled vblank.
+ * Ordinary flips at the same rate must leave the current deadline alone. */
+static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs)
+{
+	unsigned long flags;
+	u64 period;
+
+	if (hs->dev->gpu_id)
+		return;
+	period = kms_vblank_ticks(hs, NSEC_PER_SEC) ?: 16 * NSEC_PER_MSEC;
+	spin_lock_irqsave(&hs->vblank_work_lock, flags);
+	if (hs->virtual_period_ns != period) {
+		hs->virtual_period_ns = period;
+		if (hs->virtual_deadline_ns)
+			kms_virtual_arm_locked(hs, ktime_get_ns() + period);
+	}
+	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
+}
+
+/* A stale work item after disable or a mode change cannot signal an
+ * early frame. Skip missed periods without firing a burst of callbacks
+ * or accumulating the time spent waiting for the worker and KMS lock. */
+static bool kms_virtual_tick(struct nv_rs_kms_head_state *hs)
+{
+	unsigned long flags;
+	u64 now, late;
+	bool due;
+
+	if (hs->dev->gpu_id)
+		return true;
+	spin_lock_irqsave(&hs->vblank_work_lock, flags);
+	now = ktime_get_ns();
+	due = hs->virtual_deadline_ns && now >= hs->virtual_deadline_ns;
+	if (due) {
+		if (atomic_read(&hs->vblank_enabled)) {
+			div64_u64_rem(now - hs->virtual_deadline_ns,
+				      hs->virtual_period_ns, &late);
+			kms_virtual_arm_locked(hs, now + hs->virtual_period_ns - late);
+		} else {
+			/* A one-shot NOTIFY_VBLANK is the only consumer. */
+			hs->virtual_deadline_ns = 0;
+		}
+	}
+	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
+	return due;
+}
+
+static enum hrtimer_restart kms_virtual_timer_fn(struct hrtimer *timer)
+{
+	struct nv_rs_kms_head_state *hs =
+		container_of(timer, struct nv_rs_kms_head_state, virtual_timer);
+
+	/* Delivery of DRM events and NVKMS waiters requires process context. */
+	queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work, 0);
+	return HRTIMER_NORESTART;
+}
+
+static void kms_virtual_timer_init(struct nv_rs_kms_head_state *hs)
+{
+	if (hs->dev->gpu_id)
+		return;
+	hs->virtual_period_ns = 16 * NSEC_PER_MSEC;
+#ifdef NV_RS_HAVE_HRTIMER_SETUP
+	hrtimer_setup(&hs->virtual_timer, kms_virtual_timer_fn,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
+#else
+	hrtimer_init(&hs->virtual_timer, CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
+	hs->virtual_timer.function = kms_virtual_timer_fn;
+#endif
+}
+
+static void kms_virtual_timer_fini(struct nv_rs_kms_head_state *hs)
+{
+	unsigned long flags;
+
+	if (hs->dev->gpu_id)
+		return;
+	/* Invalidate the work item's right to rearm before synchronously
+	 * draining the timer, then the caller drains the work itself. */
+	spin_lock_irqsave(&hs->vblank_work_lock, flags);
+	hs->virtual_deadline_ns = 0;
+	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
+	hrtimer_cancel(&hs->virtual_timer);
 }
 
 static void nv_rs_modeset_signal_unicast_file(struct file *ev_filp);
@@ -1183,6 +1297,11 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	 * synchronize with already-detached waiters without cancelling other clients. */
 	mutex_lock(&hs->vblank_deliver_lock);
 	mutex_lock(&nv_rs_kms_lock);
+	if (!kms_virtual_tick(hs)) {
+		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&hs->vblank_deliver_lock);
+		return;
+	}
 	cur_hw_seq = (u64)atomic64_read(&hs->hw_vblank_seq);
 	list_for_each_entry_safe(w, tmp, &hs->vblank_waiters, link) {
 		/* On physical heads, deliver only waiters armed BEFORE the IRQ that
@@ -1220,7 +1339,8 @@ static void kms_vblank_work_fn(struct work_struct *work)
 		up_read(&nv_rs_drm_cbs_rwsem);
 	}
 
-	if ((atomic_read(&hs->vblank_enabled) || need_virtual_rearm) && nv_rs_kms_wq) {
+	if (dev->gpu_id && nv_rs_kms_wq &&
+	    (atomic_read(&hs->vblank_enabled) || need_virtual_rearm)) {
 		unsigned long delay = kms_vblank_delay_jiffies(hs);
 
 		/* Consume hw_vblank_seen on each work pass: while real HW vblank IRQs keep
@@ -2355,6 +2475,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		dev->heads[i].vblank_irq_slot = -1;
 		INIT_LIST_HEAD(&dev->heads[i].vblank_waiters);
 		INIT_DELAYED_WORK(&dev->heads[i].vblank_work, kms_vblank_work_fn);
+		kms_virtual_timer_init(&dev->heads[i]);
 	}
 
 	if (gpu_id != 0) {
@@ -2690,6 +2811,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		atomic_set(&dev->heads[i].vblank_enabled, 0);
+		kms_virtual_timer_fini(&dev->heads[i]);
 		if (dev->heads[i].vblank_irq_slot >= 0) {
 			nv_rs_modeset_unregister_irq_callback(
 				(u32)dev->heads[i].vblank_irq_slot);
@@ -7343,6 +7465,7 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 		hs->dpy_id = commit->dpy_id;
 		if (commit->enable) {
 			hs->mode = commit->mode;
+			kms_virtual_set_period(hs);
 			hs->flip_seq++;
 		}
 		mutex_unlock(&nv_rs_kms_lock);
@@ -7365,8 +7488,7 @@ static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	atomic_set(&hs->hw_vblank_seen, 0);
 	if (atomic_xchg(&hs->vblank_enabled, 1) == 0 && nv_rs_kms_wq)
-		queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work,
-				   kms_vblank_delay_jiffies(hs));
+		kms_start_vblank_locked(hs);
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 	return 0;
 }
@@ -7384,8 +7506,13 @@ static void kms_disable_vblank(struct nv_rs_kms_device *dev, u32 head)
 	 * disable_vblank from its softirq vblank-disable timer with IRQs disabled. */
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	atomic_set(&hs->vblank_enabled, 0);
-	if (atomic_read(&hs->vblank_waiters_count) == 0)
+	if (atomic_read(&hs->vblank_waiters_count) == 0) {
+		if (!dev->gpu_id) {
+			hs->virtual_deadline_ns = 0;
+			hrtimer_try_to_cancel(&hs->virtual_timer);
+		}
 		cancel_delayed_work(&hs->vblank_work);
+	}
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 }
 
@@ -10410,8 +10537,7 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 			    nv_rs_kms_wq)
 				queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work, 0);
 		} else if (nv_rs_kms_wq) {
-			queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work,
-					   kms_vblank_delay_jiffies(hs));
+			kms_start_vblank_locked(hs);
 		}
 		spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 	}
