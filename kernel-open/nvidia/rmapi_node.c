@@ -3686,6 +3686,7 @@ u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id, const struct nv_rs_extent *extents,
 void nv_rs_rmapi_os_revoke_bar1_cookie(u32 gpu_id, u64 bar1_cookie);
 void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id, u64 static_end);
 void nv_rs_rmapi_bar1_static_ready(u32 gpu_id, u64 static_end);
+void nv_rs_rmapi_bar1_static_clear(u32 gpu_id);
 void nv_rs_modeset_register_bar1_revoke(void (*fn)(u32 gpu_id));
 static void nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost);
 static void nv_rs_rmapi_revoke_gpu_dyn_bar1(int minor, unsigned int generation, u32 gpu_id);
@@ -11924,6 +11925,28 @@ void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id, u64 static_end)
 void nv_rs_rmapi_bar1_static_ready(u32 gpu_id, u64 static_end)
 {
     nv_rs_rmapi_bar1_publish_state(gpu_id, false, static_end);
+}
+
+void nv_rs_rmapi_bar1_static_clear(u32 gpu_id)
+{
+    unsigned long flags;
+    int i;
+
+    mutex_lock(&nv_rs_dyn_bar1_revoke_lock);
+    mutex_lock(&nv_rs_dyn_bar1_lock);
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+
+        if (node->live && node->gpu_id == gpu_id && !node->dyn_bar1_pm_lost) {
+            node->dyn_bar1_runtime_live = false;
+            node->dyn_bar1_configured = false;
+            node->dyn_bar1_static_end = 0;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    mutex_unlock(&nv_rs_dyn_bar1_lock);
+    mutex_unlock(&nv_rs_dyn_bar1_revoke_lock);
 }
 
 static void nv_rs_dyn_bar1_free(struct kref *kref)

@@ -1200,6 +1200,10 @@ impl Ga10xMem {
     /// On non-ReBAR MMU v2 GPUs (`fw::plan_gsp_dynamic_bar1`), keeps `[0, static_end)` permanently 1:1
     /// (covering GSP-RM reserved low VRAM, `pt_wc`, and a static client prefix) and activates `dyn_bar1`
     /// over `[static_end, vram - 4 KiB)` to map arbitrary physical VRAM addresses across the full VRAM heap.
+    /// When BAR1 stops below the client heap (`client_base >= vram`) the static prefix holds only the
+    /// minimum 2 MiB and there is no static client page: the root switch is then verified by the dynamic
+    /// BAR1 round-trip check (`bar1_dyn_check`) inside `activate_dynamic_bar1`, and a failed activation
+    /// fails this open instead of continuing without a client mapping.
     /// The extent is published (`bar1_mapped`) only once the invalidate and the check succeeded; on any failure
     /// the tables go back (and dynamic BAR1 falls back cleanly to static 1:1 if its probe fails).
     #[inline(never)]
@@ -1249,6 +1253,13 @@ impl Ga10xMem {
             self.v3,
         );
         let static_end = dyn_plan.map_or(vram, |p| p.static_end);
+        // `bar1_check(static_end)` needs a client page inside the static prefix. A BAR1 that stops
+        // below the client heap (`client_base >= vram`) has none: the plan is accepted for exactly
+        // that geometry and its root switch is verified by `bar1_dyn_check` in
+        // `activate_dynamic_bar1` instead.
+        let static_verify =
+            fw::bar1_plan_has_static_client_probe(vram, static_end, self.client_base, self.client_last);
+        let dyn_verified = dyn_plan.is_some() && !static_verify;
         // the directories between the root and PD0, a page each: PD1, PD2 and, in version 3, PD3.
         // Place them at the top of the internal pool so `int_floor + 0` stays free for aligned GR globals.
         let uppers: u64 = if self.v3 { 3 } else { 2 };
@@ -1309,7 +1320,13 @@ impl Ga10xMem {
             unsafe { crate::rmapi_node::mark_bar1_static_ready(gpu_id, static_end) };
         }
         let r = kind.replace_bar1_root(self, root, old, entry, self.info.fb_length, || {
-            self.bar1_check(static_end)
+            if static_verify {
+                self.bar1_check(static_end)
+            } else if dyn_verified {
+                Ok(())
+            } else {
+                Err(EINVAL)
+            }
         });
         if let Err((e, rollback)) = r {
             // without the invalidate the GPU may still walk these tables: then they stay allocated
@@ -1318,6 +1335,13 @@ impl Ga10xMem {
                 self.free(pd1, uppers << 12);
                 if let Some(pt) = small {
                     self.free(pt, 0x1000);
+                }
+                if dyn_plan.is_some() {
+                    // `old` is back in the root and BAR1 was invalidated: withdraw the static
+                    // ceiling published before the root switch so a failed open leaves no
+                    // stale limit behind. If the rollback failed the ceiling stays (fail closed).
+                    // SAFETY: Caller (`ga10x::open`) does not hold `nv_rs_rmapi_node_lock`.
+                    unsafe { crate::rmapi_node::clear_bar1_static_state(gpu_id) };
                 }
             }
             crate::ga10x_gsp::error(
@@ -1350,11 +1374,54 @@ impl Ga10xMem {
         }
         if let Some(plan) = dyn_plan {
             if let Err(e) = self.activate_dynamic_bar1(dyn_bar1, root, pd1, vram, plan) {
-                if !dyn_bar1.teardown_if_restored(self) {
+                let dyn_torn = dyn_bar1.teardown_if_restored(self);
+                if !dyn_torn {
                     // Owned PDE0 / PT pages may still be linked from PD1/PDE0 until
                     // `restore_hw_tables` succeeds; mark dynamic BAR1 inactive while keeping
                     // page ownership tracked so GPU teardown can retry unlinking and reclaim.
                     dyn_bar1.deactivate_retaining_pt_pages();
+                }
+                if !static_verify {
+                    // No static client page exists to carry the boot round-trip probe: fail the
+                    // open closed instead of continuing with an unverified client mapping. The
+                    // root switch was deferred to this activation, so put the saved `old` root
+                    // back before returning; free our tables and withdraw the early static BAR1
+                    // ceiling only once that restore + BAR1 invalidate succeeded. If either fails,
+                    // the tables stay allocated and the ceiling stays published (fail closed),
+                    // since the GPU may still walk the replacement root.
+                    if kind
+                        .restore_bar1_root(self, root, old, self.info.fb_length)
+                        .is_ok()
+                    {
+                        if dyn_torn {
+                            self.free(pd0, (n_pd0 as u64) << 12);
+                            self.free(pd1, uppers << 12);
+                            if let Some(pt) = small {
+                                self.free(pt, 0x1000);
+                            }
+                        }
+                        // SAFETY: Caller (`ga10x::open`) does not hold `nv_rs_rmapi_node_lock`;
+                        // the previous static 1:1 root is active and BAR1 was invalidated.
+                        unsafe { crate::rmapi_node::clear_bar1_static_state(gpu_id) };
+                        crate::ga10x_gsp::error(
+                            self.regs.0,
+                            b"BAR1 dynamic init failed below the client heap; restored previous root (err, dyn_torn)\0",
+                            e as u64,
+                            dyn_torn as u64,
+                            0,
+                            0,
+                        );
+                    } else {
+                        crate::ga10x_gsp::error(
+                            self.regs.0,
+                            b"BAR1 dynamic init failed below the client heap; root restore failed, keeping tables and static limit (err, static_mapped)\0",
+                            e as u64,
+                            self.bar1_mapped,
+                            0,
+                            0,
+                        );
+                    }
+                    return Err(EINVAL);
                 }
                 let mut writes_ok = true;
                 let mut fb = static_end;
