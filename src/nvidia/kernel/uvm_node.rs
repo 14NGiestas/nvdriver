@@ -1419,7 +1419,10 @@ impl SysmemPageTree {
             return false;
         };
         if page.vid() {
-            let written = offset <= 0x1000 - 8
+            // A version 1 table is larger than a page: bound by its own allocation.
+            let written = (offset as usize)
+                .checked_add(8)
+                .is_some_and(|end| end <= page.bytes)
                 && self.vid.is_some_and(|area| {
                     area.generation == page.vid_gen
                         && (!rmapi_lock_held() || vid_generation(self.gpu_id) == Some(page.vid_gen))
@@ -1429,6 +1432,12 @@ impl SysmemPageTree {
                 pt_write_failed(self.gpu_id, page.phys, offset);
             }
             return written;
+        }
+        if page.bytes > 0x1000 {
+            // Version 1 table: one coherent DMA block larger than a page, so the
+            // plain bounded store is used (no per-page DMA sync is needed).
+            unsafe { nv_rs_uvm_write64_in(page.cpu, page.bytes, offset, val) };
+            return true;
         }
         unsafe {
             nv_rs_uvm_write64_for_dev(self.dev, page.cpu, page.phys, page.coherent, offset, val)
@@ -1779,10 +1788,7 @@ impl SysmemPageTree {
         if !mmu_v2::set_dir_child(self.children_mut(0), pde_idx, child) {
             return None;
         }
-        let slice = self.pages.as_slice();
-        let child_phys = slice[child].phys;
-        let root_cpu = slice[0].cpu;
-        let root_bytes = self.table_bytes(0);
+        let child_phys = self.pages.as_slice()[child].phys;
         let pde = mmu_v1::encode_pde_multi(mmu_v1::PdeMultiParams {
             aperture_big: mmu_v1::PdeAperture::Invalid,
             size: mmu_v1::PdeSize::Full,
@@ -1792,7 +1798,9 @@ impl SysmemPageTree {
             vol_small: true,
             addr_small: child_phys,
         });
-        unsafe { nv_rs_uvm_write64_in(root_cpu, root_bytes, u32::from(pde_idx) * 8, pde) };
+        if !self.write64(0, u32::from(pde_idx) * 8, pde) {
+            return None;
+        }
         Some(child)
     }
 
@@ -1806,9 +1814,7 @@ impl SysmemPageTree {
         let Some(pt) = self.find_or_alloc_v1_small_pt(walk.pde_index as u16) else {
             return false;
         };
-        let page = &self.pages.as_slice()[pt];
-        unsafe { nv_rs_uvm_write64_in(page.cpu, page.bytes, walk.small_pte_index * 8, pte) };
-        true
+        self.write64(pt, walk.small_pte_index * 8, pte)
     }
 
     fn map_page_4k_kind(
@@ -1883,10 +1889,7 @@ impl SysmemPageTree {
         if self.v1_big_shift != 0 {
             if let Ok(walk) = mmu_v1::walk_va(va, self.v1_big_shift) {
                 if let Some(pt) = self.find_child(0, walk.pde_index as u16) {
-                    let page = &self.pages.as_slice()[pt];
-                    unsafe {
-                        nv_rs_uvm_write64_in(page.cpu, page.bytes, walk.small_pte_index * 8, 0)
-                    };
+                    self.write64(pt, walk.small_pte_index * 8, 0);
                 }
             }
             return true;
@@ -2854,6 +2857,39 @@ fn map_external_sysmem_runs_into(
         stage: c"host-pte",
         mapped_bytes,
     };
+    if tree.v1_big_shift != 0 {
+        // A version 1 tree has no 2 MiB/64 KiB entries to promote or split into:
+        // every page is one 4 KiB PTE in the big page's small table.
+        let mut cur = 0u64;
+        while cur < length {
+            let va = base + cur;
+            let remain_pages = (length - cur) / PAGE_4K;
+            let page_in_pt = (va & (PAGE_2M - 1)) / PAGE_4K;
+            let n = (512 - page_in_pt).min(remain_pages) as usize;
+            let page = start_page + cur / PAGE_4K;
+            if let Err(st) = fetch_window_dmas(page, &mut dma_buf[..n], &mut fetch_dma_batch) {
+                return Err(ExternalHostMapFailure {
+                    status: st,
+                    stage: c"host-dma",
+                    mapped_bytes: cur,
+                });
+            }
+            for (k, &dma) in dma_buf[..n].iter().enumerate() {
+                let pte = v1_pte(
+                    dma,
+                    mmu_v1::PteAperture::SysMemCoh,
+                    prot,
+                    !cached,
+                    kind,
+                );
+                if !tree.write_pte_4k_v1(va + (k as u64) * PAGE_4K, pte) {
+                    return Err(no_mem(cur + (k as u64) * PAGE_4K));
+                }
+            }
+            cur += (n as u64) * PAGE_4K;
+        }
+        return Ok(());
+    }
     let mut cur = 0u64;
     while cur < length {
         let va = base + cur;
@@ -3377,6 +3413,24 @@ fn map_vram_4k_run(
     if count == 0 || !tree.active {
         return 0;
     }
+    if tree.v1_big_shift != 0 {
+        // Version 1: one 4 KiB PTE per page in the big page's small table.
+        let aperture = if is_peer_vram {
+            mmu_v1::PteAperture::Peer
+        } else {
+            mmu_v1::PteAperture::VideoMemory
+        };
+        let mut done = 0usize;
+        while done < count {
+            let p = phys + (done as u64) * PAGE_4K;
+            let pte = v1_pte(p, aperture, prot, !cached, kind);
+            if !tree.write_pte_4k_v1(va + (done as u64) * PAGE_4K, pte) {
+                return done;
+            }
+            done += 1;
+        }
+        return done;
+    }
     let start_ip = usize::from(tree.indices(va).4);
     let count = count.min(512 - start_ip);
     let mut buf = mem::MaybeUninit::<[u64; 64]>::uninit();
@@ -3846,7 +3900,9 @@ impl Backend for KernelUvmBackend {
     ) -> Result<NvStatus, Unavailable> {
         let backing = match external_object_bounds(memory, length, offset) {
             Ok(info) => info,
-            Err(st) => return Ok(st),
+            Err(st) => {
+                return Ok(st);
+            }
         };
         let is_video = backing.is_video;
         let mem_gpu_id = backing.gpu;
@@ -4334,10 +4390,37 @@ impl Backend for KernelUvmBackend {
         );
         let pages = resource.size / PAGE_4K;
         for i in 0..pages {
-            if !tree.write_pte_4k(
-                va + i * PAGE_4K,
-                mmu_v2::channel_resource_pte(resource.id, descriptor + i * PAGE_4K, video),
-            ) {
+            let written = if tree.v1_big_shift != 0 {
+                // Version 1 equivalent of `channel_resource_pte`: privileged,
+                // cached, pitch; read-only for the per-GPU access-counter ids.
+                let read_only = matches!(resource.id, 10 | 11);
+                let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+                    valid: true,
+                    privilege: true,
+                    read_only,
+                    encrypted: false,
+                    phys_addr: descriptor + i * PAGE_4K,
+                    peer_id: 0,
+                    volatile: false,
+                    aperture: if video {
+                        mmu_v1::PteAperture::VideoMemory
+                    } else {
+                        mmu_v1::PteAperture::SysMemCoh
+                    },
+                    lock: false,
+                    kind: mmu_v2::PTE_KIND_PITCH as u8,
+                    comptagline: 0,
+                    read_disable: false,
+                    write_disable: read_only,
+                });
+                tree.write_pte_4k_v1(va + i * PAGE_4K, pte)
+            } else {
+                tree.write_pte_4k(
+                    va + i * PAGE_4K,
+                    mmu_v2::channel_resource_pte(resource.id, descriptor + i * PAGE_4K, video),
+                )
+            };
+            if !written {
                 if i > 0 {
                     for j in 0..i {
                         tree.unmap_page_4k(va + j * PAGE_4K);
