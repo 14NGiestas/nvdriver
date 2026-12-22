@@ -2419,13 +2419,19 @@ fn gsp_vf_voltage_control(cmd: u32) -> bool {
 /// controls, and the clock-lock controls. The pre-GSP answers are GV100-only defaults
 /// (300 W; `INVALID_STATE`; a local NOT_SUPPORTED for `0x2080_e0af`; a local OK for the
 /// 12-byte `0x2080_206f`) and must not replace GSP-RM's status or copyback.
+/// Also `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (`0x2080_2a02`): its flags (`0x30349`) carry
+/// `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL`, so stock serializes it to GSP-RM on a firmware client
+/// (`rmresControlSerialization_Prologue_IMPL`, `resource.c:220`) and returns GSP-RM's status as
+/// is: `NOT_SUPPORTED` for a copy engine GSP-RM does not expose (COPY4..7 on AD102). The pre-GSP
+/// answer is the GV100 table in `ctrl_ext3`, which would report Volta PCE masks for them.
 #[inline]
 fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
     ((0x2080_a610..=0x2080_a61f).contains(&cmd) && cmd != 0x2080_a613)
         || (class == 0x2080
             && (gsp_clock_offset_control(cmd)
                 || gsp_clock_lock_control(cmd)
-                || gsp_vf_voltage_control(cmd)))
+                || gsp_vf_voltage_control(cmd)
+                || cmd == nv_rs_core::rmapi::ctrl_ext3::CMD_CE_2A02))
 }
 
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
@@ -20095,6 +20101,16 @@ mod tests {
         assert!(gsp_not_supported_is_final(0x2080, 0x2080_a610));
         assert!(gsp_not_supported_is_final(0x2080, 0x2080_a61f));
         assert!(!gsp_not_supported_is_final(0x2080, 0x2080_a613));
+    }
+
+    #[test]
+    fn gsp_not_supported_for_a_ce_pce_mask_is_final() {
+        // stock returns GSP-RM's NOT_SUPPORTED for an unexposed copy engine; no GV100 table answer
+        assert!(gsp_not_supported_is_final(0x2080, 0x2080_2a02));
+        assert!(!gsp_not_supported_is_final(0x0080, 0x2080_2a02));
+        // the neighbouring CE controls keep their fallback
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_2a03));
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_2a0a));
     }
 
     #[test]
