@@ -4281,27 +4281,38 @@ fn perf_get_info_a034_keeps_the_padding_bytes() {
 }
 
 /// `0x20802605` (`_nv058697rm`): `NOT_SUPPORTED`, with the parameters untouched, once stock built
-/// its VOLT 3.x groups (OBJVOLT `+0x152`); otherwise the 20-byte legacy block, still zero here.
+/// its VOLT 3.x groups (OBJVOLT `+0x152`); otherwise the 20-byte legacy block, zero when unread.
 #[test]
 fn volt_get_rail_info_2605_follows_the_volt3x_groups() {
     use super::ctrl_ext::volt_get_rail_info_2605;
 
+    let block: [u8; 20] = core::array::from_fn(|i| i as u8 + 1);
     let mut params = [0xaau8; 20];
     assert_eq!(
-        volt_get_rail_info_2605(&mut params, Some(true)),
+        volt_get_rail_info_2605(&mut params, Some(false), Some(&block)),
+        status::OK
+    );
+    assert_eq!(params, block);
+
+    let mut params = [0xaau8; 20];
+    assert_eq!(
+        volt_get_rail_info_2605(&mut params, Some(true), Some(&block)),
         status::NOT_SUPPORTED
     );
     assert_eq!(params, [0xaau8; 20]);
     for built in [Some(false), None] {
         let mut params = [0xaau8; 20];
-        assert_eq!(volt_get_rail_info_2605(&mut params, built), status::OK);
+        assert_eq!(
+            volt_get_rail_info_2605(&mut params, built, None),
+            status::OK
+        );
         assert_eq!(params, [0u8; 20]);
     }
     // The size check comes first, whatever the VOLT 3.x state.
     for built in [Some(true), Some(false), None] {
         let mut short = [0xaau8; 19];
         assert_eq!(
-            volt_get_rail_info_2605(&mut short, built),
+            volt_get_rail_info_2605(&mut short, built, Some(&block)),
             status::INVALID_PARAM_STRUCT
         );
         assert_eq!(short, [0xaau8; 19]);

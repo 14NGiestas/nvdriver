@@ -2808,6 +2808,10 @@ pub struct GpuFacts {
     /// VBIOS ([`crate::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built`]); `None` when not
     /// read or not modelled. Decides the `0x20802605` reply.
     pub vbios_volt3x_built: Option<bool>,
+    /// The `0x20802605` reply of the legacy volt load
+    /// ([`crate::rmapi::nvml_ctrl::read_prom_volt_legacy_block`]), read only when
+    /// `vbios_volt3x_built` is `Some(false)`.
+    pub volt_legacy_block: Option<[u8; 20]>,
     /// Whether the VBIOS Fan Cooler Table (`BIT 'P'` slot `0x58`) constructs at least one
     /// active Fan Cooler (`type == 1 || type == 2`); `Some(false)` suppresses PWM polling on
     /// passive/headless cards so `0x2080852e`/`0x2080852f` report no cooler (`Fan Speed : N/A`).
@@ -3141,6 +3145,7 @@ impl GpuFacts {
             },
             vbios_volt_pwm: None,
             vbios_volt3x_built: None,
+            volt_legacy_block: None,
             vbios_fan_cooler_built: None,
             live_fan_pwm_fxp16: None,
             live_ecc_dram_sbe: 0,
@@ -14779,9 +14784,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 )
             }
             // `_nv058697rm` (`0x20802605`, 20 bytes): `0x56` once stock built its VOLT 3.x groups.
-            ctrl_ext::CMD_VOLT_GET_RAIL_INFO_2605 => {
-                ctrl_ext::volt_get_rail_info_2605(params, gpu.vbios_volt3x_built)
-            }
+            ctrl_ext::CMD_VOLT_GET_RAIL_INFO_2605 => ctrl_ext::volt_get_rail_info_2605(
+                params,
+                gpu.vbios_volt3x_built,
+                gpu.volt_legacy_block.as_ref(),
+            ),
             // `_nv058610rm` (`0x2080a709`, 8 bytes): GPU+0x6b40 as the HAL sets it at PreInit.
             ctrl_ext::CMD_LPWR_GET_FEATURE_A709 => {
                 let [architecture, implementation, _] = gpu.arch();
