@@ -141,3 +141,37 @@ a new entry starts at SD-26.
   needs DSC is rejected and the caps line says `live`, the DSC or FEC read may have failed.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_refresh_sink_caps_gsp`).
 - **Status:** open.
+
+## Display
+
+### SD-51: no SW_SET_MCLK_SWITCH around the UPDATE when a window gains or loses its surface
+- **Stock:** on Turing (C57D core, C57E window) `EvoFlipTransitionWARC5` (580.178.04 `nvkms-evo3.c:4874`, 620.85.02
+  `:4644-4667`) marks each window that goes from no surface to a surface or back. `UpdateWindowC3` (580.178.04
+  `nvkms-evo3.c:2950-2968`, 620.85.02 `:2895-2913`) then sends the software method `NVC57E_SW_SET_MCLK_SWITCH`
+  (0x02b4, `clc57esw.h`) with FALSE before that window's UPDATE and with TRUE after it. The comment there says that this
+  tells RM to apply a workaround for hardware bug 2193096. The Volta, Ampere and later versions of the hook are empty.
+- **nvdriver:** sends the UPDATE alone in both directions: the window-off of a head that loses its primary framebuffer,
+  and the first flip after it or after a modeset.
+- **Why:** not implemented yet. The method is handled by RM, not by the display engine, and nobody has checked here
+  what RM does with it.
+- **Stock's likely reason:** the source names only the bug number. Guess, from the method's name: a memory clock switch
+  while a window starts or stops fetching can underflow the display or hang the switch.
+- **Suspect it when:** a Turing GPU shows a flash, an underflow or a stuck memory clock change at the moment a screen
+  gets its first framebuffer or loses it, and not during ordinary flips.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_commit_head`, at the window UPDATE).
+- **Status:** open.
+
+### SD-53: a window-off is confirmed from the armed window state, and a stuck window is not forced idle
+- **Stock:** before it frees a surface, `nvEvoClearSurfaceUsage` (620.85.02 `nvkms-flip.c:1187-1215`) syncs the core
+  channel and every window channel with `nvRMSyncEvoChannel`, up to 2 s each. To idle layers, `nvIdleLayerChannels`
+  (`nvkms-flip.c:1078-1180`) asks RM for up to 0.5 s whether methods are pending and then forces the channel idle.
+- **nvdriver:** after the window-off of a head that loses its primary framebuffer, the commit waits until the channel has
+  read its methods (at least 40 ms) and until the armed surface in the window's user area is zero (at least 100 ms).
+  On a timeout it returns `-ETIMEDOUT`; nvidia-drm warns, and DRM still frees the framebuffer.
+- **Why:** the armed state answers the question directly, without an RPC, and the methods being read does not mean that
+  they took effect.
+- **Stock's likely reason:** guess: one path for all channels, and a surface must never be freed while it is in use.
+- **Suspect it when:** `flip commit failed (-110)` appears when a program exits or removes its framebuffer, or the screen
+  shows foreign memory after it.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nvdisp_win_wait_off`, `kms_commit_head`).
+- **Status:** open.
