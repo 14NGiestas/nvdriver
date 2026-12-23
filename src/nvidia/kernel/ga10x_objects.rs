@@ -104,6 +104,10 @@ struct Tsg {
     ctx_map_len: [u64; 3],
     /// The 64 subcontext ids in use.
     subctx: u64,
+    /// `hObjectError` the client gave the TSG (`NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` +0,
+    /// `KernelChannelGroupApi::hErrorContext`); 0 for none and for an implicit TSG. A channel allocated in the TSG
+    /// without one of its own takes it ([`Objects::tsg_error_context`]).
+    h_error: u32,
 }
 
 fn promotion_may_own_backing(reply: Result<u32, (i32, bool)>) -> bool {
@@ -398,6 +402,14 @@ impl Objects {
         self.active_tsgs()
             .iter()
             .position(|t| !t.implicit && t.handle != 0 && t.client == client && t.handle == handle)
+    }
+
+    /// The error context a channel allocated under `client`'s `parent` inherits when it names none: the TSG's
+    /// `hObjectError` when `parent` is one of the client's TSGs, else 0. Stock `kchannelConstruct_IMPL`
+    /// (kernel_channel.c:511-517 of 580.178.04) takes `pKernelChannelGroupApi->hErrorContext` for a NULL
+    /// `hObjectError`.
+    pub(crate) fn tsg_error_context(&mut self, client: u32, parent: u32) -> u32 {
+        self.tsg(client, parent).map_or(0, |t| self.tsg[t].h_error)
     }
 
     fn chan_tsg(&mut self, c: usize) -> Option<usize> {
@@ -1562,6 +1574,7 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     t.ctx_promoted = false;
     t.ctx_map_root = 0;
     t.subctx = 0;
+    t.h_error = 0;
     for k in 0..3 {
         t.ctx[k] = core::hint::black_box(0);
         t.ctx_size[k] = core::hint::black_box(0);
@@ -1643,6 +1656,9 @@ pub(crate) fn tsg_alloc(
     // NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS: hObjectError (+0) and hObjectEccError (+4)
     // name kernel-side memory handles that are not mirrored into GSP-RM; clear them before
     // forwarding to GSP-RM so GSP-RM does not reject the TSG with OBJECT_NOT_FOUND (0x57).
+    // The TSG keeps hObjectError for its channels (`kchangrpapiConstruct_IMPL`,
+    // kernel_channel_group_api.c:290 of 580.178.04).
+    let h_error = fw::rd32(params, 0).unwrap_or(0);
     if params.len() >= 8 {
         let _ = fw::wr32(params, 0, 0);
         let _ = fw::wr32(params, 4, 0);
@@ -1688,6 +1704,7 @@ pub(crate) fn tsg_alloc(
         t.ctx_promoted = false;
         t.ctx = [0; 3];
         t.subctx = 0;
+        t.h_error = h_error;
     }
     g.objs.note_tsg_used(slot);
     let mut p = [0u8; 0x58];
@@ -2483,6 +2500,7 @@ pub(crate) fn gr_object_alloc(
         lt.ctx_map_va = [0; 3];
         lt.ctx_map_len = [0; 3];
         lt.subctx = 0;
+        lt.h_error = 0;
         g.objs.note_tsg_used(ts);
         g.objs.chan[c].tsg = implicit_tsg;
         g.objs.chan[c].internal_tsg_slot = (ts + 1) as u16;
@@ -5241,6 +5259,27 @@ mod tests {
             0,
             "client internalFlags must be cleared per kernel_channel_group_api.c:125"
         );
+    }
+
+    /// The error context a channel inherits is its TSG's `hObjectError`; another client's TSG, a parent that is no
+    /// TSG and an implicit TSG give none.
+    #[test]
+    fn a_tsg_error_context_is_inherited_by_its_channels() {
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                let (client, tsg, device) = (0xc1d0_0063u32, 0xa06c_0063u32, 0xde00_0063u32);
+                g.objs.tsg[0].client = client;
+                g.objs.tsg[0].handle = tsg;
+                g.objs.tsg[0].h_error = 0xe000_0063;
+                g.objs.note_tsg_used(0);
+                assert_eq!(g.objs.tsg_error_context(client, tsg), 0xe000_0063);
+                assert_eq!(g.objs.tsg_error_context(client, device), 0);
+                assert_eq!(g.objs.tsg_error_context(client + 1, tsg), 0);
+                g.objs.tsg[0].implicit = true;
+                assert_eq!(g.objs.tsg_error_context(client, tsg), 0);
+            });
+        });
     }
 
     #[test]

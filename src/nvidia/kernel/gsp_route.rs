@@ -7778,7 +7778,12 @@ fn channel(
         mut err_ctxdma,
         mut err_ctxdma_id,
     ) = (0u64, 0u64, 0u64, 0u64, false, 0u32, 0u32, 0u64);
-    let raw_err = rd(p, 0);
+    // no hObjectError of its own: a channel in a TSG takes the TSG's (`kchannelConstruct_IMPL`,
+    // kernel_channel.c:511-517 of 580.178.04), resolved and backed as if the channel had named it
+    let raw_err = match rd(p, 0) {
+        0 => g.objs.tsg_error_context(client, parent),
+        h => h,
+    };
     if raw_err != 0 {
         // hObjectError may be a Memory handle directly OR a ContextDma (0x2) wrapping a Memory handle + offset.
         let (resolved_err, ctx_off) = node.classes.resolve_memory_with_offset(client, raw_err);
