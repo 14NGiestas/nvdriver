@@ -385,6 +385,28 @@ a new entry starts at SD-26.
 - **Code**: `gsp_route::fail_channels`, `ga10x_objects::write_notifier_slot`, `Ga10xGpu::quarantine_skipped_teardown`.
 - **Status**: Open.
 
+### SD-83: runtime D3 is opt-in and works only while no client has the GPU open
+
+- **Stock**: `NVreg_DynamicPowerManagement` defaults to 3: the GPU powers down after a period of inactivity on Ampere or
+  later notebooks (mode 2, fine-grained), and never elsewhere. Mode 1 (coarse-grained) powers it down while it is not
+  initialized (580.178.04 `nv-reg.h:617-638`, `:969`). In mode 2 clients stay open: their video memory is kept in
+  self-refresh or saved to system memory (`nv-reg.h:640-654`).
+- **nvdriver**: `rtd3_enable=1` (default 0) allows runtime PM at probe, with an autosuspend delay of `rtd3_delay_ms`
+  (default 500). Every open of a device node, kernel open and exported dma-buf keeps the GPU in D0, so it suspends only
+  without a client, as stock's mode 1, and `power` reports `Enabled (coarse-grained)` as stock does for that mode
+  (`dynamic-power.c:2779-2786`). The suspend stops the runtime worker and, as stock, leaves the choice of D3cold or
+  D3hot to the PCI core. A GV100 that was opened stays in D0: its parked runtime worker holds the operation lock that
+  the suspend needs. `NVreg_DynamicPowerManagement` has no effect.
+- **Why**: a runtime suspend forgets that the client heap is zeroed, so each resume zeroes all of it again (~95 GiB on
+  GB202). That is too much to do by default, and mode 2 needs a video memory save or self-refresh that is not wired.
+- **Stock's likely reason**: guess: an idle notebook GPU costs battery life, and applications such as a compositor keep
+  the GPU open for the whole session.
+- **Suspect it when**: a GPU stays in D0 at idle (`rtd3_enable` is 0, a program still has it open, or it is a GV100), or
+  the first open after an idle time is slow with `rtd3_enable=1`.
+- **Code**: `rtd3_enable` and `nv_rs_probe` in `kernel-open/nvidia/pci_driver.c` (comment `stock divergence SD-83`),
+  `nv_rs_pci_pm_hold_acquire` in `pci_adapter.c`.
+- **Status**: Open.
+
 ## DisplayPort link training
 
 ### SD-19: SET_MANUAL_DISPLAYPORT is not sent when a DP connector is probed
