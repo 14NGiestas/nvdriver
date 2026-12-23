@@ -5,6 +5,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/log2.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/mm.h>
@@ -151,6 +152,7 @@ void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                     bool coherent, u32 first_offset, u32 count);
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
+int nv_rs_uvm_alloc_insert_pages(void *vma_ptr, u64 addr, void **cpu_out, u32 count);
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void nv_rs_uvm_cond_resched(void);
@@ -734,12 +736,8 @@ void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                     first_offset, NULL, count);
 }
 
-int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
+static void nv_rs_uvm_preset_dirty(struct vm_area_struct *vma)
 {
-    struct vm_area_struct *vma = vma_ptr;
-    struct page *page;
-    if (!vma || !cpu_ptr)
-        return -EINVAL;
 #ifdef CONFIG_X86
     /* Pre-set hardware _PAGE_DIRTY on writable anonymous UVM CPU PTEs (safe: _PAGE_RW is set
      * so x86 pfn_pte shadow-stack checks pass, and alloc_page() has mapping == NULL) to avoid
@@ -753,8 +751,78 @@ int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
                        __pgprot(pgprot_val(cur_prot) | _PAGE_DIRTY));
     }
 #endif
+}
+
+int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
+{
+    struct vm_area_struct *vma = vma_ptr;
+    struct page *page;
+    if (!vma || !cpu_ptr)
+        return -EINVAL;
+    nv_rs_uvm_preset_dirty(vma);
     page = virt_to_page(cpu_ptr);
     return vm_insert_page(vma, (unsigned long)addr, page);
+}
+
+/* Most pages one nv_rs_uvm_alloc_insert_pages call takes (the Rust caller's chunk). */
+#define NV_RS_UVM_INSERT_BATCH 64u
+
+/* Up to this size a mapping is filled from single pages: they come from the per-CPU lists, while splitting
+ * blocks and merging them again costs more than it saves (measured on a TU102 at 2 and 4 MiB; blocks win at 16). */
+#define NV_RS_UVM_SINGLE_PAGES_MAX (8ul << 20)
+
+/* `count` zeroed order-0 pages into cpu_out (all NULL on entry), inserted at `addr`. A mapping over
+ * NV_RS_UVM_SINGLE_PAGES_MAX takes high-order blocks. They are split, so each page is freed on its own by
+ * nv_rs_uvm_free_pt_page(); a block that is not free at once is not waited for (no reclaim or compaction),
+ * a smaller one is taken. On error the pages already in cpu_out stay the caller's. */
+int nv_rs_uvm_alloc_insert_pages(void *vma_ptr, u64 addr, void **cpu_out, u32 count)
+{
+    struct vm_area_struct *vma = vma_ptr;
+    struct page *pages[NV_RS_UVM_INSERT_BATCH];
+    bool blocks;
+    u32 done = 0, i;
+
+    if (!vma || !cpu_out || !count || count > NV_RS_UVM_INSERT_BATCH)
+        return -EINVAL;
+    blocks = vma->vm_end - vma->vm_start > NV_RS_UVM_SINGLE_PAGES_MAX;
+    while (done < count) {
+        unsigned int order = blocks ? ilog2(count - done) : 0;
+        struct page *head = NULL;
+
+        for (; order > 0; order--) {
+            head = alloc_pages(((GFP_KERNEL_ACCOUNT | __GFP_ZERO) & ~__GFP_DIRECT_RECLAIM) | __GFP_NOWARN,
+                               order);
+            if (head) {
+                split_page(head, order);
+                break;
+            }
+        }
+        if (!head)
+            head = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+        if (!head)
+            return -ENOMEM;
+        for (i = 0; i < (1u << order); i++, done++) {
+            pages[done] = head + i;
+            cpu_out[done] = page_address(head + i);
+        }
+    }
+    nv_rs_uvm_preset_dirty(vma);
+#ifdef NV_RS_HAVE_VM_INSERT_PAGES
+    {
+        unsigned long remaining = count;
+        int rc = vm_insert_pages(vma, (unsigned long)addr, pages, &remaining);
+
+        return rc ? rc : remaining ? -EAGAIN : 0;
+    }
+#else
+    for (i = 0; i < count; i++) {
+        int rc = vm_insert_page(vma, (unsigned long)addr + i * PAGE_SIZE, pages[i]);
+
+        if (rc)
+            return rc;
+    }
+    return 0;
+#endif
 }
 
 struct nv_rs_uvm_handle {
