@@ -350,6 +350,8 @@ fn nonstall_action_fits(gpu: u32, client: u32, source: u32, ev_idx: u32) -> bool
 
 /// `NV2080_NOTIFIERS_RC_ERROR` (`cl2080_notification.h`).
 const NV2080_NOTIFIERS_RC_ERROR: u32 = 37;
+/// `NV2080_NOTIFIERS_GPU_UNAVAILABLE` (`cl2080_notification.h`).
+const NV2080_NOTIFIERS_GPU_UNAVAILABLE: u32 = 191;
 /// `NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_*`.
 const NOTIFY_ACTION_DISABLE: u32 = 0;
 const NOTIFY_ACTION_SINGLE: u32 = 1;
@@ -1699,20 +1701,44 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
         None => unsafe { crate::rmapi_node::on_gsp_gpu_teardown(gpu) },
     }
 }
-/// Before a teardown that frees the programs' channels: each gets an error, or the program would wait for ever, or
-/// take what it reads for the result of work that was cut off. `ROBUST_CHANNEL_PREEMPTIVE_REMOVAL`, the code
-/// GSP-RM 580.178.04 writes itself for a channel it removes with work on it. The display module's channels are left
-/// out, as stock's `bSkipKernelChannels`: it hears of the suspend on its own. Without `classes` (the RM API node is
-/// gone) only the listeners are not woken; the errors are written all the same.
-pub(crate) fn fail_user_channels<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+/// Why [`fail_channels`] ends the channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelsEnd {
+    /// A teardown frees them next. `ROBUST_CHANNEL_PREEMPTIVE_REMOVAL`, the code GSP-RM 580.178.04 writes itself for a
+    /// channel it removes with work on it. The display module's channels are left out, as stock's
+    /// `bSkipKernelChannels`: it hears of the suspend on its own.
+    Teardown,
+    /// The GPU does not answer any more (`osHandleGpuLost`): `NV2080_NOTIFIERS_GPU_UNAVAILABLE` to the subdevices,
+    /// then `ROBUST_CHANNEL_GPU_HAS_FALLEN_OFF_THE_BUS` to every channel, the display module's too. No access to the
+    /// GPU: a notifier in video memory counts as not told, and callbacks of kernel clients are dropped with the GPU's
+    /// event state (stock divergence SD-56).
+    Lost,
+}
+
+/// Each channel gets an error, or its program would wait for ever, or take what it reads for the result of work that
+/// was cut off. Without `classes` (the RM API node is gone) only the listeners are not woken; the errors are written
+/// all the same.
+pub(crate) fn fail_channels<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     g: &mut Ga10xGpu,
     classes: Option<&nv_rs_core::rmapi::gpu::GpuClasses<N, A>>,
+    why: ChannelsEnd,
 ) {
     let gpu = g.gpu_id;
+    let lost = why == ChannelsEnd::Lost;
+    let xid = if lost {
+        nv_rs_core::gpu::rc_recovery::xid::GPU_FALLEN_OFF_BUS
+    } else {
+        nv_rs_core::gpu::gsp_xid::XID_PREEMPTIVE_REMOVAL
+    };
+    if lost && let Some(c) = classes {
+        notify_subdevices(g, gpu, c, NV2080_NOTIFIERS_GPU_UNAVAILABLE, (xid, 0));
+    }
     let (told, failed, unwoken) = objs::rc_all_channels(
         g,
-        nv_rs_core::gpu::gsp_xid::XID_PREEMPTIVE_REMOVAL,
-        |client| find_root(gpu, client).is_some_and(|r| r.owner == KERNEL_MODESET_OWNER),
+        xid,
+        |client| {
+            !lost && find_root(gpu, client).is_some_and(|r| r.owner == KERNEL_MODESET_OWNER)
+        },
         |g, client, ctxdma, id| {
             classes.map_or(0, |c| notify_error_notifier_listeners(g, gpu, c, client, ctxdma, id))
         },
@@ -1723,9 +1749,9 @@ pub(crate) fn fail_user_channels<const N: usize, A: nv_rs_core::rmapi::slab::RmA
     if told != 0 {
         crate::ga10x_gsp::note(
             g.pci,
-            b"teardown: user channels ended with an error (count)\0",
+            b"channels ended with an error (count, code)\0",
             u64::from(told),
-            0,
+            u64::from(xid),
             0,
             0,
         );
@@ -1733,10 +1759,10 @@ pub(crate) fn fail_user_channels<const N: usize, A: nv_rs_core::rmapi::slab::RmA
     if failed != 0 || unwoken != 0 {
         crate::ga10x_gsp::error(
             g.pci,
-            b"teardown: programs may miss the loss of their channels (without an error in the notifier, not woken)\0",
+            b"channels ended, programs may miss it (without an error in the notifier, not woken, code)\0",
             u64::from(failed),
             u64::from(unwoken),
-            0,
+            u64::from(xid),
             0,
         );
     }
@@ -15065,6 +15091,91 @@ mod tests {
         drop_client(other_gpu, client);
     }
 
+    /// A lost GPU: every channel with a notifier in system memory gets "fallen off the bus", the display module's too,
+    /// and the GPU is not touched: the kernel-unit adapter aborts on a register access through a real handle.
+    #[test]
+    fn channels_of_a_lost_gpu_are_told_without_touching_it() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut core::ffi::c_void;
+            fn fixture_pci_remove(pci: *mut core::ffi::c_void);
+            fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+            fn fixture_kernel_write_log(on: bool);
+            fn fixture_kernel_write_take(i: u32, at: *mut u64, bytes: *mut u8) -> u32;
+        }
+        use nv_rs_core::rmapi::event::{Request, Source, CLASS_OS_EVENT};
+        let (gpu, user, display) = (0xd1d1, 0xc1d1_0001u32, 0xc1d1_0002u32);
+        let (sub, file) = (0xceef_00d1u32, 0xbbbb_00d1u64);
+        let mut node = Node::new();
+        // the program listens for the loss of its GPU on its subdevice
+        insert_test_entry(&mut node.classes, user, gpu, sub, nv_rs_core::rmapi::gpu::Kind::Subdevice);
+        let mut esc = [0u8; 16];
+        (wr(&mut esc, 0, user), wr(&mut esc, 4, 0x0080_0001), wr(&mut esc, 8, 20));
+        node.classes.events.alloc_os_event(file, &mut esc).unwrap();
+        let mut p = [0u8; 24];
+        for (at, v) in [(0, user), (4, sub), (8, CLASS_OS_EVENT), (12, NV2080_NOTIFIERS_GPU_UNAVAILABLE), (16, 20)] {
+            wr(&mut p, at, v);
+        }
+        let mut req = Request {
+            client: user,
+            handle: 0x6001_00d1,
+            class: CLASS_OS_EVENT,
+            kernel: false,
+            kernel_cb_ex: None,
+            params: &mut p,
+        };
+        assert_eq!(node.classes.events.construct(&mut req, &|_| Some((Source::Subdevice, gpu))).0, 0);
+        assert_eq!(record_subdevice_action(gpu, user, sub, NV2080_NOTIFIERS_GPU_UNAVAILABLE, 2), 0);
+        let _ = take_posted_event_data();
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    gpu,
+                    owner: KERNEL_MODESET_OWNER,
+                    client: display,
+                    object: display,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                let g = ga10x::get(gpu).unwrap();
+                g.runlist_valid[1] = true;
+                // SAFETY: the fixture's handle is owned here until the close below; the write log is a switch of the
+                // single-threaded test adapter.
+                let pci = unsafe { fixture_pci_create() };
+                g.mem.regs = crate::ga10x_gsp::Regs(pci);
+                unsafe {
+                    fixture_pci_remove(pci);
+                    fixture_kernel_write_log(true);
+                }
+                objs::test_seed_notifiers(g, &[(user, 0x51), (display, 0x52), (user, 0)]);
+                fail_channels(g, Some(&node.classes), ChannelsEnd::Lost);
+                let mut got = std::vec::Vec::new();
+                let (mut at, mut bytes) = (0u64, [0u8; 16]);
+                // SAFETY: `at` and `bytes` have the sizes the adapter fills.
+                while got.len() < unsafe {
+                    fixture_kernel_write_take(got.len() as u32, &mut at, bytes.as_mut_ptr())
+                } as usize
+                {
+                    got.push((at >> 32, at as u32, [0, 4, 8].map(|i| rd(&bytes, i))));
+                }
+                // stock's time of a GPU that is gone and the code first, then the engine (info16) and the status on their own
+                let of = |token| [(token, 0, [u32::MAX, u32::MAX, 79]), (token, 12, [0xffff_0001, 0, 0])];
+                assert_eq!(got, [of(0x51), of(0x52)].concat());
+                assert_eq!(
+                    take_posted_event_data(),
+                    [(file, 0x6001_00d1, NV2080_NOTIFIERS_GPU_UNAVAILABLE, 79, 0)]
+                );
+                clear_nonstall_actions(|a| a.gpu == gpu);
+                g.mem.regs = crate::ga10x_gsp::Regs(core::ptr::null_mut());
+                drop_client(gpu, display);
+                // SAFETY: nothing holds the handle any more.
+                unsafe {
+                    fixture_kernel_write_log(false);
+                    assert_eq!(fixture_pci_close(pci), 0);
+                }
+            });
+        });
+    }
+
     #[test]
     fn teardown_frees_every_client_of_its_gpu_until_an_rpc_error() {
         unsafe extern "C" {
@@ -19089,12 +19200,23 @@ mod tests {
         gpu: u32,
         handle: u32,
     ) -> u64 {
+        insert_test_entry(classes, client, gpu, handle, nv_rs_core::rmapi::gpu::Kind::ContextDma);
+        classes.context_dma_object_id(client, handle).unwrap()
+    }
+
+    fn insert_test_entry<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+        classes: &mut nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+        client: u32,
+        gpu: u32,
+        handle: u32,
+        kind: nv_rs_core::rmapi::gpu::Kind,
+    ) {
         classes
             .insert_entry(nv_rs_core::rmapi::gpu::Entry {
                 client,
                 handle,
                 parent: client,
-                kind: nv_rs_core::rmapi::gpu::Kind::ContextDma,
+                kind,
                 gpu_id: gpu,
                 instance: 0,
                 cache_instance: None,
@@ -19114,7 +19236,6 @@ mod tests {
                 resource_locks: [0; 3],
             })
             .unwrap();
-        classes.context_dma_object_id(client, handle).unwrap()
     }
 
     #[test]

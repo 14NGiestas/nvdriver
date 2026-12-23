@@ -280,10 +280,35 @@ a new entry starts at SD-26.
 - **nvdriver**: a full teardown. Every program's channel gets `ROBUST_CHANNEL_PREEMPTIVE_REMOVAL` (45) in its error
   notifier and its listeners are woken, then GSP-RM's clients are freed, then GSP-RM is unloaded with `bInPMTransition`
   0. After the resume GSP-RM boots anew: OpenGL reports a guilty reset, CUDA returns an error, programs must start over.
+  A busy notifier (an overlapping DMA unmap) is waited for at most 100 ms over all channels (`RC_ALL_BUSY_MS`); then
+  the channel's listeners are woken without an error code. In normal operation the wait has no limit (SD-32).
 - **Why**: nothing saves GSP-RM's state or the video memory yet.
 - **Stock's likely reason**: users expect their programs to survive a sleep.
 - **Suspect it when**: a program loses its GPU context or stops with Xid 45 in its notifiers after a system sleep.
-- **Code**: `gsp_route::fail_user_channels`, `gsp_route::free_firmware_clients`, called by `Ga10xGpu::teardown`.
+- **Code**: `gsp_route::fail_channels`, `gsp_route::free_firmware_clients`, called by `Ga10xGpu::teardown`.
+- **Status**: Open.
+
+### SD-56: programs are told of a lost GPU only on the quarantine paths, and not all of them
+
+- **Stock**: `osHandleGpuLost` (580.178.04 `osinit.c`) runs wherever a register read finds the GPU gone. It logs
+  Xid 79, posts `GPU_UNAVAILABLE` to the subdevices, writes `ROBUST_CHANNEL_GPU_HAS_FALLEN_OFF_THE_BUS` to every
+  channel and wakes its listeners, whether the write worked or not. Callbacks of kernel clients run at once.
+- **nvdriver**: the same notifications (`ChannelsEnd::Lost`), with these differences:
+  - only where a lost GPU is quarantined: it was lost during a suspend, was found removed or revoked when the runtime
+    ends, or had a PCIe error while its diagnostic node was open. An ordinary frozen PCIe error goes through the normal
+    teardown: code 45, with access to the GPU;
+  - no Xid 79 line;
+  - a notifier in video memory is not written; the channel's listeners are woken all the same;
+  - the driver's own copy channels (`uvm_kchan`, `ga10x_scrub`) get no code: nothing reads their notifiers, and a
+    quarantined GPU takes no more work;
+  - callbacks of kernel clients are queued, and normally dropped with the GPU's event state before they run;
+  - a busy notifier is waited for as in SD-48: at most 100 ms over all channels, then the listeners are woken without
+    an error code.
+- **Why**: the quarantine is the one place that knows of the loss and may not touch the GPU; callbacks cannot run under
+  the RM API node lock, which it holds.
+- **Stock's likely reason**: every program should hear of the loss as soon as anything notices it.
+- **Suspect it when**: a program hangs, or reports Xid 45, after its GPU fell off the bus.
+- **Code**: `gsp_route::fail_channels`, `ga10x_objects::write_notifier_slot`, `Ga10xGpu::quarantine_skipped_teardown`.
 - **Status**: Open.
 
 ## DisplayPort link training
