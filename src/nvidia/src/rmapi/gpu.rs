@@ -5621,6 +5621,12 @@ pub enum Kind {
     Event,
 }
 
+/// A memory object's identity (`memory::Table::object_id`) as `Entry::ctxdma_memory_id` keeps it:
+/// the low 32 bits, never 0 for an object (0 means "no memory object").
+pub(crate) fn memory_id32(id: Option<u64>) -> u32 {
+    id.map_or(0, |id| (id as u32).max(1))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub client: u32,
@@ -5656,6 +5662,12 @@ pub struct Entry {
     pub ctxdma_flags: u32,
     pub ctxdma_offset: u64,
     pub ctxdma_limit: u64,
+    /// For a `ContextDma`: the identity (`memory::Table::object_id`, low 32 bits) of the memory
+    /// object `instance` named when the context DMA was constructed, or 0 when it named no memory
+    /// object. The alias resolves to that object only, never to a later object that reuses the
+    /// handle. 32 bits keep `Entry` within the stack budget; a false match would need two objects
+    /// under the same client and handle exactly 2^32 memory allocations apart.
+    pub ctxdma_memory_id: u32,
     /// True for BAR0 register-window objects that also implement `INotifier` (e.g. NvDisplay
     /// Core/Window/WindowImm/CursorImm channels `0xc*7d`/`0xc*7e`/`0xc*7b`/`0xc*7a`), allowing
     /// `NV01_EVENT_KERNEL_CALLBACK_EX` (`0x7e`) flip/awaken callbacks to bind to them.
@@ -7695,6 +7707,49 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .then(|| (entry.instance, self.entry_ids.get(slot)))
     }
 
+    /// The memory handle a `Kind::ContextDma` is bound to: its `instance`, while that still names
+    /// the memory object it named at construction (`ctxdma_memory_id`); `None` for anything else.
+    pub fn context_dma_memory(&self, client: u32, handle: u32) -> Option<u32> {
+        let entry = self.find(client, handle)?;
+        (entry.kind == Kind::ContextDma
+            && entry.instance != 0
+            && entry.ctxdma_memory_id != 0
+            && memory_id32(self.memory.object_id(client, entry.instance)) == entry.ctxdma_memory_id)
+            .then_some(entry.instance)
+    }
+
+    /// A copied (`dup`, import) `Kind::ContextDma` entry of `client`: binds it to the memory object
+    /// its `instance` names in `client`, or to none. The source's binding is to a memory object of
+    /// the source client, which a resolution in `client` never reaches, and a cross-client binding
+    /// would outlive that object (only the owning client's dependency walk frees the channels that
+    /// use it). Stock's copy keeps the source's Memory; here a copy resolves only to memory its own
+    /// client has under that handle, and freeing that memory takes the copy with it (stock divergence
+    /// SD-66, docs/STOCK_DIVERGENCES.md).
+    ///
+    /// A copy of an unbound context DMA (`ctxdma_memory_id == 0`) stays unbound. While the copy's
+    /// client has no memory object under the handle (an import batch inserts it later), the copy
+    /// keeps the source's identity, which no object of this client carries: it resolves to nothing
+    /// until a later call (the batch's) finds the memory.
+    pub fn rebind_copied_context_dma(&mut self, client: u32, handle: u32) {
+        let Some((instance, source_id)) = self
+            .find(client, handle)
+            .filter(|entry| entry.kind == Kind::ContextDma)
+            .map(|entry| (entry.instance, entry.ctxdma_memory_id))
+        else {
+            return;
+        };
+        if instance == 0 || source_id == 0 {
+            return;
+        }
+        let id = memory_id32(self.memory.object_id(client, instance));
+        if id == 0 {
+            return;
+        }
+        if let Some(entry) = self.find_mut(client, handle) {
+            entry.ctxdma_memory_id = id;
+        }
+    }
+
     /// Returns the monotonic instance identity of a live `Kind::ContextDma` entry.
     pub fn context_dma_object_id(&self, client: u32, handle: u32) -> Option<u64> {
         let slot = self.entry_slot(client, handle)?;
@@ -7952,6 +8007,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
     }
@@ -9369,19 +9425,42 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
         })
     }
     fn memory(&self, client: u32, handle: u32) -> Option<MemoryInfo> {
-        let resolved = match self
+        let (resolved, window) = match self
             .entries
             .iter()
             .flatten()
             .find(|entry| entry.client == client && entry.handle == handle)
         {
-            Some(entry) if entry.kind == Kind::ContextDma && entry.instance != 0 => entry.instance,
-            _ => handle,
+            // A context DMA resolves only to the memory object it was bound to at construction: not
+            // to one that names no memory, nor to a later object that reuses the handle.
+            Some(entry)
+                if entry.kind == Kind::ContextDma
+                    && entry.instance != 0
+                    && (entry.ctxdma_memory_id == 0
+                        || memory_id32(self.memory.object_id(client, entry.instance))
+                            != entry.ctxdma_memory_id) =>
+            {
+                return None;
+            }
+            Some(entry) if entry.kind == Kind::ContextDma && entry.instance != 0 => {
+                // `resolve_memory_with_offset`'s offset and the inclusive limit the context DMA
+                // was allocated with: `ctxdmaConstruct` covers `limit + 1` bytes, also for a
+                // limit of 0 (both allocation paths always pass the full parameter block).
+                let (offset, limit) = if entry.ctxdma_offset != 0 || entry.ctxdma_limit != 0 {
+                    (entry.ctxdma_offset, entry.ctxdma_limit)
+                } else {
+                    (entry.dma_offset, entry.dma_limit)
+                };
+                (entry.instance, Some((offset, limit.saturating_add(1))))
+            }
+            _ => (handle, None),
         };
         self.memory.find(client, resolved).map(|object| MemoryInfo {
             handle: resolved,
             size: object.size,
             backing: object.backing,
+            gpu: object.gpu,
+            window: window.unwrap_or((0, object.size)),
         })
     }
     fn exists(&self, client: u32, handle: u32) -> bool {
@@ -9546,6 +9625,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
     }
@@ -9588,6 +9668,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
     }
@@ -11229,6 +11310,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
     }
@@ -11437,6 +11519,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         });
         if st != status::OK && semsurf_id != 0 {
@@ -11625,9 +11708,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             0x2 => {
                 let st = self.child(object, Kind::ContextDma);
                 if st == status::OK && params.len() >= 12 {
+                    // The memory object it is bound to (`ctxdmaConstruct` takes `hMemory` as a Memory
+                    // only): 0 when the handle names none.
+                    let memory_id =
+                        memory_id32(self.classes.memory.object_id(object.client, get(params, 8)));
                     if let Some(entry) = self.classes.find_mut(object.client, object.handle) {
                         entry.ctxdma_flags = get(params, 4);
                         entry.instance = get(params, 8);
+                        entry.ctxdma_memory_id = memory_id;
                         if params.len() >= 24 {
                             let off = quad(params, 16);
                             entry.dma_offset = off;
@@ -12557,6 +12645,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         }
         let client = object.client;
         let handle = object.handle;
+        // A context DMA depends on the memory it names (`ctxdmaConstruct`: `refAddDependant`):
+        // the very memory object it was bound to (`ctxdma_memory_id`), so a context DMA naming
+        // another one, or a later object reusing the handle, forms no edge.
+        let memory_id = if handle != 0 {
+            memory_id32(self.classes.memory.object_id(client, handle))
+        } else {
+            0
+        };
+        if memory_id != 0
+            && self.classes.entries().any(|entry| {
+                entry.kind == Kind::ContextDma
+                    && entry.client == client
+                    && entry.instance == handle
+                    && entry.ctxdma_memory_id == memory_id
+            })
+        {
+            return true;
+        }
         if !self.classes.channels.channels.is_empty()
             && self.classes.channels.channels.iter().flatten().any(|ch| {
                 ch.client == client
@@ -12604,6 +12710,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 return true;
             }
+        }
+        // A context DMA depends on its memory (context_dma.c `ctxdmaConstruct`), so freeing the
+        // memory frees the context DMA and, through it, a channel naming it as notifier. Only the
+        // memory object it was bound to at construction (`ctxdma_memory_id`): a context DMA naming
+        // another context DMA forms no dependency chain (so the walk stays bounded), and a later
+        // object that reuses the handle isn't its memory.
+        if self
+            .classes
+            .find(client, candidate.handle)
+            .is_some_and(|entry| {
+                entry.kind == Kind::ContextDma
+                    && entry.instance == object.handle
+                    && entry.ctxdma_memory_id != 0
+                    && memory_id32(self.classes.memory.object_id(client, object.handle))
+                        == entry.ctxdma_memory_id
+            })
+        {
+            return true;
         }
         let channels = &self.classes.channels;
         // Channel depends on its error notifier and on its context share.
@@ -15019,6 +15143,7 @@ mod waiter_tests {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         };
         let mk_child = |client: u32, handle: u32, parent: u32, kind: Kind| Entry {
@@ -15041,6 +15166,7 @@ mod waiter_tests {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         };
 
@@ -15329,6 +15455,7 @@ mod waiter_tests {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         };
         let sid1 = classes.alloc_space_id();
@@ -15530,6 +15657,7 @@ mod lowest_indexed_slot_tests {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         };
         let mut entries: Slab<Entry> = Slab::new();
@@ -15722,6 +15850,7 @@ mod lowest_indexed_slot_tests {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         };
         assert!(classes.insert_entry(dev_entry).is_ok());
