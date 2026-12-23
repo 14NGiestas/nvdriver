@@ -96,6 +96,31 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/mmu/vram.rs` (`GV100_INTERNAL_RESERVE_MB_BASE`, `GV100_INTERNAL_RESERVE_MB_DEFAULT`, `default_gv100_internal_reserve_mb`, `gv100_vram_window_with_reserve`, comment `stock divergence SD-31`).
 - **Status**: Open.
 
+## GSP
+
+### SD-55: DMA buffers never start at an address that looks like a failed register read
+
+- **Stock:** 580.178.04 and 620.85.02 write the address of the LibOS arguments to the GSP falcon's `MAILBOX0/1`
+  (`kgspProgramLibosBootArgsAddr_TU102`, `kernel_gsp_tu102.c:363` in 580, `:239` in 620) and that of the WPR metadata
+  to SEC2's (`kgspExecuteBooterLoad_TU102`) without looking at the value. nouveau does the same.
+- **nvdriver:** `nv_rs_dma_allocate` refuses a coherent buffer whose address has the low 32 bits
+  `0xbad00000`-`0xbadfffff`, holds it, allocates again and then frees the refused ones. The window is
+  `FLCN_BAR0_PRIV_PRI_ERROR_CODE`/`_MASK` (`flcnretval.h`), which contains `FLCN_CSB_PRIV_PRI_ERROR_CODE`
+  (`0xbadfXXXX`). It gives up with `-ENOMEM` when memory runs out or after as many buffers as fit in 1 MiB, plus one;
+  with the 32-bit coherent mask of a PCI GPU the second case cannot happen. This covers every buffer of that adapter,
+  not only the ones whose address goes into a register. Only the start address is checked. Streaming mappings and the
+  buffers of `gsp_dma_adapter.c` are not covered; their addresses reach the firmware through memory.
+- **Why:** one boot of an RTX 2080 (TU104, 580.178.04 firmware) had the LibOS arguments at `0xbadfd000`. Booter Load
+  ended with mailbox `0x15`, Booter Unload too, and the card needed a reboot. In the other 122 recorded boots
+  Booter Load succeeded, none had such an address. The likely cause is that Booter reads `MAILBOX0` and takes the
+  value for a failed read. Not proven: the Booter images are encrypted, the meaning of `0x15` is not known, and the
+  address was not forced on hardware.
+- **Stock's likely reason:** Guess: nobody noticed. Few boots get such an address.
+- **Suspect it when:** a boot fails with `-ENOMEM` and dmesg shows `no DMA buffer of ... outside 0xbadXXXXX`. On a
+  stock driver: Booter fails once with `0x15` and the next boot after a reboot works.
+- **Code:** `kernel-open/nvidia/dma_adapter.c` (`dma_alloc_outside_pri_error`).
+- **Status:** open.
+
 ## DisplayPort link training
 
 ### SD-19: SET_MANUAL_DISPLAYPORT is not sent when a DP connector is probed
