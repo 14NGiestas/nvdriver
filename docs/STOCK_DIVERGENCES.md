@@ -209,6 +209,23 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia/dma_adapter.c` (`dma_alloc_outside_pri_error`).
 - **Status:** open.
 
+### SD-40: giving GSP-RM up after three unanswered requests does less than stock
+
+- **Stock**: `_kgspRpcRecvPoll` (580.178.04 `kernel_gsp.c`; `kgspRecvPoll_IMPL` in 615.71.09 and 620.85.02). The third
+  RPC timeout marks the GPU for reset, sets `bFatalError`, so that every later RPC fails at once with
+  `NV_ERR_RESET_REQUIRED`, and halts the GSP core for a register dump (`kflcnCoreDumpDestructive`). Every logged
+  timeout (580.178.04), or the last one (615.71.09+), posts `NV2080_NOTIFIERS_GPU_UNAVAILABLE`. 615.71.09+ reads the
+  limit from `RmGspRpcTimeoutGpuResetThreshold` and can switch the reaction off with `RmGspStallDetection`
+  (on by default).
+- **nvdriver**: the same count, mark and refusal, but no core dump, no `GPU_UNAVAILABLE` event and neither registry
+  key. The mark is written only on chips with `gpuWritePBusScratch_TU102` (not GB10x and later). The count starts
+  again when GSP-RM is booted again; stock keeps it as long as the `OBJRPC` lives.
+- **Why**: this is the part that ends the 10 s wait of each later request under the RM API lock.
+- **Stock's likely reason**: (guess) the dump and the event serve bug reports and monitoring tools.
+- **Suspect it when**: a monitoring tool does not learn that GSP-RM died, or either registry key has no effect.
+- **Code**: `Ga10xGsp::rpc_timed_out` in `src/nvidia/kernel/ga10x_gsp.rs`.
+- **Status**: Open.
+
 ## PCIe
 
 ### SD-63 — a failed PEX lane-counter read returns its error instead of OK
