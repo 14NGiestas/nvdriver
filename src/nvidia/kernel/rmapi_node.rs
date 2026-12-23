@@ -1558,9 +1558,24 @@ pub(crate) struct ExternalMemory {
     pub gpu: u32,
     pub address: u64,
     pub size: u64,
-    pub pte_kind: u8,
+    /// As the allocation recorded it; [`Self::pte_kind_on`] is the kind for a mapping.
+    pte_kind: u8,
     pub device_read_only: bool,
     pub gpu_cacheable: bool,
+}
+
+impl ExternalMemory {
+    /// The PTE kind of the memory when `gpu` maps it (`memdescGetPteKindForGpu`). The bridge returns it as it is;
+    /// integrated UVM's leaf writers then turn Volta's 0xfe into 6 from Turing on ([`crate::gsp_route::ga10x_kind`]).
+    pub fn pte_kind_on(&self, gpu: u32) -> u8 {
+        #[cfg(not(nv_rs_edu_guest))]
+        return crate::gsp_route::uvm_memory_kind(self.gpu, gpu, self.pte_kind);
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+            self.pte_kind
+        }
+    }
 }
 
 /// Cross-node lookup of a `0x3e` sysmem, `0x40` video, or `0x71` OS-descriptor memory object
@@ -1574,13 +1589,15 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<ExternalM
             Backing::System {
                 pages,
                 gpu_cacheable,
+                pte_kind,
                 ..
-            } => (false, pages, 0, false, gpu_cacheable),
+            } => (false, pages, pte_kind, false, gpu_cacheable),
             Backing::UserPages {
                 pages,
                 writable,
                 gpu_cacheable,
                 ..
+                // no kind recorded, also for a block linear or depth layout (stock divergence SD-52)
             } => (false, pages, 0, !writable, gpu_cacheable),
             Backing::Video {
                 offset, pte_kind, ..
@@ -6194,6 +6211,113 @@ impl Drop for TestRmapiNode {
             drop(std::boxed::Box::from_raw(self.node));
         }
     }
+}
+
+/// Checks a UVM path that maps memory on GPU `target`: `kind_on(client, handle)` maps the object there and returns the
+/// PTE kind it wrote, `None` for an empty entry. `target` is in turn a GB20x, a TU104 and a GPU before Turing; the
+/// memory is its own, a TU104's or that of a Volta with GPU id 0. What the path makes of the Volta's kinds:
+/// `block_linear` of 0xfe on the TU104, `depth` of 0x11 (S8Z24) on the GB20x.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+pub(crate) fn check_uvm_kinds(
+    target: u32,
+    block_linear: u8,
+    depth: Option<u8>,
+    mut kind_on: impl FnMut(u32, u32) -> Option<u8>,
+) {
+    use nv_rs_core::{
+        gpu::chip_arch::BootId,
+        rmapi::{
+            memory::{Backing, Object},
+            server::{Alloc, NoObjects},
+            status,
+        },
+    };
+    const VOLTA: u32 = 0;
+    const TURING: u32 = 0x200;
+    const DEVICE: u32 = 0x2000;
+    const PAGES: u64 = 0x9000_0000;
+    let pinned = Backing::UserPages { lock: PAGES, pages: PAGES, writable: true, gpu_cacheable: false };
+    let system = |pte_kind| Backing::System {
+        pages: PAGES,
+        contiguous: true,
+        cache: 0,
+        gpu_cacheable: false,
+        kernel_mapped: false,
+        shared: false,
+        pte_kind,
+    };
+    let video = |pte_kind| Backing::Video {
+        offset: 0x1_0000,
+        bytes: 0x1000,
+        page: 0x1000,
+        pte_kind,
+        scatter_id: 0,
+    };
+
+    let test_node = test_rmapi_node();
+    let caller = Caller { owner: 1, pid: std::process::id(), admin: true, gpu_access: u32::MAX, pinned: false };
+    let mut root = Alloc { root: 0, parent: 0, new: 0, class: 0x41, flags: 0 };
+    {
+        // SAFETY: `test_node` owns the node, and nothing else refers to it before `kind_on` runs.
+        let server = unsafe { &mut (*test_node.node).server };
+        assert_eq!(server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects), status::OK);
+        server.import_resource(&caller, root.new, root.new, &mut { DEVICE }, 0x80, 0xe0ac20, false).unwrap();
+    }
+    let client = root.new;
+    let mut handle = 0x3000;
+    let mut check = |cases: &[(u32, Backing, Option<u8>)]| {
+        for &(gpu, backing, expected) in cases {
+            handle += 1;
+            {
+                // SAFETY: as above; the reference ends before `kind_on` looks the object up.
+                let node = unsafe { &mut *test_node.node };
+                assert_eq!(
+                    node.register_external_user_pages(client, DEVICE, handle, gpu, PAGES, 0x1000),
+                    status::OK
+                );
+                let object = node.classes.memory.remove(client, handle).unwrap();
+                node.classes.memory.insert(Object { backing, ..object }).unwrap();
+            }
+            assert_eq!(kind_on(client, handle), expected, "{backing:x?} of GPU {gpu:#x}");
+        }
+    };
+    // GB20x: its own depth kinds become the generic ones, a TU104's stay
+    let gb20x = [
+        (VOLTA, system(0), Some(6)),
+        (VOLTA, pinned, Some(6)),
+        (VOLTA, system(0x11), depth),
+        (TURING, system(6), Some(6)),
+        (TURING, system(1), Some(1)),
+        (target, system(1), Some(6)),
+        (target, video(1), Some(6)),
+        (target, video(0x0b), Some(9)),
+    ];
+    let tu104 = [
+        (VOLTA, system(0), Some(6)),
+        (VOLTA, system(0x11), Some(0x11)),
+        (VOLTA, system(0xfe), Some(block_linear)),
+        (target, video(1), Some(1)),
+    ];
+    let before_turing = [
+        (TURING, system(6), Some(0)),
+        (TURING, pinned, Some(0)),
+        (TURING, system(1), Some(1)),
+        (target, system(0xfe), Some(0xfe)),
+        (target, video(0xfe), Some(0xfe)),
+    ];
+    crate::gsp_bringup::with_test_session(TURING, || {
+        for (boot0, cases) in [(0x1b20_00a1, &gb20x[..]), (0x1640_00a1, &tu104[..])] {
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                gsp.boot_id = BootId::from_pmc_boot(boot0, boot0);
+                crate::ga10x::with_test_control_gpu(target, gsp, || {
+                    let gpu = crate::ga10x::get(target).unwrap();
+                    gpu.mem.v3 = gpu.gmk_only_kinds();
+                    check(cases);
+                });
+            });
+        }
+        check(&before_turing);
+    });
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -11284,6 +11408,90 @@ mod dmabuf_hybrid_bar1_tests {
         }
         fn unmap_dyn(&mut self, cookie: u64) {
             self.hw.unmap(&self.io, cookie);
+        }
+    }
+
+    /// The PTE kind UVM maps an object with: the one its allocation recorded, the default kind in the terms of the
+    /// mapping GPU.
+    #[test]
+    fn uvm_maps_system_memory_with_its_pte_kind() {
+        use nv_rs_core::{
+            gpu::chip_arch::BootId,
+            rmapi::memory::{Backing, Object},
+        };
+        const CLIENT: u32 = 0xc1d0_0001;
+        // GPU 1 is run by GSP-RM, GPU 2 is a Volta
+        const GSP: u32 = 1;
+        const VOLTA: u32 = 2;
+        const USER_PAGES: u32 = 0x100;
+        let node = test_rmapi_node();
+        for gpu in [GSP, VOLTA] {
+            // handle: the GPU and the recorded kind; pinned user memory records none
+            for kind in [0, 1, 6, 0x11, 0xfe, USER_PAGES] {
+                let backing = if kind == USER_PAGES {
+                    Backing::UserPages {
+                        lock: 1,
+                        pages: 1,
+                        writable: true,
+                        gpu_cacheable: false,
+                    }
+                } else {
+                    Backing::System {
+                        pages: 1,
+                        contiguous: true,
+                        cache: 0,
+                        gpu_cacheable: false,
+                        kernel_mapped: false,
+                        shared: false,
+                        pte_kind: kind as u8,
+                    }
+                };
+                unsafe { &mut *node.node }
+                    .classes
+                    .memory
+                    .insert(Object {
+                        client: CLIENT,
+                        handle: gpu << 16 | kind,
+                        gpu,
+                        size: 0x1000,
+                        backing,
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                    })
+                    .unwrap();
+            }
+        }
+        let on = |target: u32, owner: u32, kind: u32| {
+            unsafe { lookup_memory(CLIENT, owner << 16 | kind) }
+                .unwrap()
+                .pte_kind_on(target)
+        };
+        // GB20x has no depth kinds (memmgrChooseKindZ_GB202)
+        for (boot0, z16) in [(0x1640_00a1, 1), (0x1b20_00a1, 6)] {
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                gsp.boot_id = BootId::from_pmc_boot(boot0, boot0);
+                crate::ga10x::with_test_control_gpu(GSP, gsp, || {
+                    // target 0: the mapping GPU is not known, the owner's kind
+                    for target in [GSP, 0] {
+                        assert_eq!(
+                            [0, 1, 6, 0xfe, USER_PAGES].map(|k| on(target, GSP, k)),
+                            [6, z16, 6, 6, 6],
+                            "{boot0:#x} on {target}"
+                        );
+                    }
+                    for target in [VOLTA, 0] {
+                        assert_eq!(
+                            [0, 0x11, 0xfe, USER_PAGES].map(|k| on(target, VOLTA, k)),
+                            [0, 0x11, 0xfe, 0]
+                        );
+                    }
+                    // mapped on the other GPU: only the default kind changes
+                    assert_eq!([0, 0x11, USER_PAGES].map(|k| on(GSP, VOLTA, k)), [6, 0x11, 6]);
+                    assert_eq!([0, 6, USER_PAGES].map(|k| on(VOLTA, GSP, k)), [0, 0, 0]);
+                    assert_eq!(on(VOLTA, GSP, 1), if z16 == 1 { 1 } else { 0 });
+                });
+            });
         }
     }
 

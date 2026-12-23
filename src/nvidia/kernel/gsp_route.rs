@@ -5381,6 +5381,33 @@ fn gpu_pte_kind(g: &Ga10xGpu, kind: u8) -> u8 {
     }
 }
 
+/// The PTE kind for mapping on `target` a memory object of `owner` whose allocation recorded `kind`: what
+/// `memdescSetPteKind` for the owner and then `memdescGetPteKindForGpu` for the mapping GPU make of it. Only the default
+/// kind is translated between GPUs (`RM_DEFAULT_PTE_KIND`): PITCH before Turing (580.178.04 `_nv043961rm`,
+/// `_nv043922rm`), GENERIC_MEMORY from Turing on (`memmgrGetHwPteKindFromSwPteKind_TU102`). As in stock every other kind
+/// passes unchanged, also one the mapping GPU does not have (a depth kind of a Turing on a GB20x), which faults on
+/// access. For a kind above 0xf (most depth kinds from before Turing) integrated UVM writes an empty entry on MMU
+/// version 3: the map call returns OK and access faults as unmapped (stock divergence SD-52).
+/// `target` 0: the mapping GPU is not known, the owner's kind.
+pub(crate) fn uvm_memory_kind(owner: u32, target: u32, kind: u8) -> u8 {
+    // Not `ga10x_gpu`: with an active GSP-RM session it is true for GPU id 0 whatever GPU that is.
+    let gsp = |gpu| ga10x::is_ga10x(gpu) || crate::gsp_bringup::has_session_for(gpu);
+    let default_kind = |gpu| if gsp(gpu) { 0x06 } else { 0x00 };
+    // What stock's allocation would have recorded on the owner.
+    let own = if gsp(owner) {
+        let own = nv_rs_core::rmapi::memory::resolve_mapping_pte_kind(true, 0, 0, false, kind, 0)
+            .unwrap_or(kind);
+        ga10x::get(owner).map_or(own, |g| gpu_pte_kind(g, own))
+    } else {
+        kind
+    };
+    if target != 0 && own == default_kind(owner) {
+        default_kind(target)
+    } else {
+        own
+    }
+}
+
 /// Publishes the prepared mapping only after FB flush and TLB invalidation. On failure,
 /// reports the touched prefix and whether its rollback was confirmed.
 #[inline(never)]
@@ -12686,7 +12713,8 @@ pub(crate) fn ga10x_unmap_default_root(
 /// A leaf PTE for a GA10x GPU: the Volta kinds UVM uses mapped to Ampere's (GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06,
 /// SMSKED_MESSAGE 0xca -> 0x0f; NVIDIA's Ampere `dev_mmu.h`), and from Hopper on (`v3`, [`mmu_v3`]) in MMU format
 /// version 3. It reads no GPU state: the UVM page tree, also under `.mmap` without the RM API lock, passes what it
-/// learned of the GPU ([`ga10x_gpu`]) when it was made.
+/// learned of the GPU ([`ga10x_gpu`]) when it was made. Stock leaves the 0xfe of a Volta's memory object as it is
+/// (stock divergence SD-52).
 pub(crate) fn ga10x_kind(pte: u64, v3: bool) -> u64 {
     if pte & 1 == 0 {
         return pte;
