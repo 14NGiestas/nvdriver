@@ -481,3 +481,67 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuClasses::rebind_copied_context_dma`), `src/nvidia/src/rmapi/node.rs`
   (`dup_object`, `import_slot`, the import batch).
 - **Status:** open.
+
+## Failed teardown
+
+### SD-49: memory kept after an unconfirmed GSP-RM stop, freed only by a requested reset
+- **Stock:** `kgspUnloadRm_IMPL` returns the failure of `kgspTeardown_HAL`, but `kgspDestruct_IMPL` frees the boot
+  arguments, logs, RPC queues and boot image whatever it was (580.178.04 `kernel_gsp.c:4319-4430`). It keeps nothing
+  and has no switch.
+- **nvdriver:** a teardown that cannot prove the stop keeps the DMA contexts, GSP images and GSP queues, each with a
+  reference to the device and to the module (`nv_rs_retain`). Root can write the PCI address of the GPU to
+  `/sys/bus/pci/drivers/nvidia_rs/release_retained`. The GPU must have no driver and no virtual functions, and must
+  support FLR. The driver turns bus mastering off, resets the function by FLR (never by a bus reset), and waits up to
+  4 s for the GSP falcon to halt and the GPU's own boot to complete, the two checks stock makes after an FLR
+  (`gpuWaitForGfwBootComplete_TU102`, 580.178.04 `kern_gpu_tu102.c:437`, 620.85.02 `:462-498`). It frees the kept
+  memory only if the function then answers with bus mastering off and no transaction pending, and BAR0 shows no sign
+  of GSP-RM: WPR2 is clear (`0x1fa828` bits 31:4, `kgspIsWpr2Up_TU102`) and the GSP RISC-V core is not active
+  (`kflcnIsRiscvActive_HAL`). The config checks alone prove nothing, they held before the reset too. Both states are
+  logged before and after. Display buffers parked for the GPU are freed when the module unloads.
+- **What the check proves:** if WPR2 was set before the reset (`before the FLR: WPR2 hi`), a clear WPR2 proves the
+  reset. If it was already clear, the check is only a consistency check: it could pass although the FLR did nothing.
+  The core bit covers only RISC-V mode, and copy engines, host, SEC2 and PMU are not looked at. As a second sign the
+  driver sets bit 0 of `NV_PBUS_SW_SCRATCH(30)` (`0x1478`) before the FLR and logs whether the FLR cleared it (`reset
+  witness: cleared`, `survived`, `could not be set`). It decides nothing: nobody has verified that an FLR clears that
+  register. The bit is stock's `GPU_RESET_REQUIRED` (`gpuSetResetScratchBit_GP100`). Stock never clears it (no caller
+  of `gpuUnmarkDeviceForReset`) and reports the recovery action "GPU reset" while it is set
+  (`_gpuRefreshRecoveryActionInLock`, 580.178.04 `gpu.c:7007`, 620.85.02 `gpu.c:7555`), so a mark that survives is
+  taken back, unless it was set before. Stock keeps the bit for out-of-band monitoring too (`kern_gpu_gp100.c`,
+  comment above `gpuSetResetScratchBit_GP100`), so a management controller can see it for the length of the reset. A
+  mark that was already set before the switch was used (firmware timeouts, forced shutdown) is left alone: if the FLR
+  does not clear it, it stays after a successful reset, and stock then keeps asking for a reset that has already
+  happened.
+- **Skipped before and after the FLR:** stock prepares a reset (620.85.02, 580.178.04 has the same steps). On Turing
+  it shuts NVLink down and unlinks peer-to-peer (`kbifPrepareForFullChipReset_GM107`, `kernel_bif_gm107.c:1291`), then
+  clears the engines in `NV_PMC_ENABLE`, among them graphics, copy, host, PMU, display and SEC2
+  (`kernel_bif_tu102.c:670-697`, `:734-755`; also `kbifDoFullChipReset_GP10X`, `kernel_bif_gp10X.c:73-81`). For Ampere
+  and Ada it says that an FLR needs no preparation besides NVLink unless peer-to-peer is in use
+  (`kernel_bif_ga100.c:438-446`). After the FLR it clears the outstanding downstream read counter on Ampere and Ada
+  (`kernel_bif_ga100.c:670`; a stub on Turing); no open code reads that counter. If the FLR fails it falls back to a
+  secondary bus reset (`kernel_bif_tu102.c:759-763`). Of all this the switch only does what stock does on Turing right
+  before the trigger: bus mastering off, wait for pending transactions (`kernel_bif_tu102.c:562-584`; Linux
+  `pcie_flr()` waits too).
+- **Why skipped:** the engine masks would be written under firmware that may still run and owns those engines, nobody
+  has tried that, and after a failed FLR the engines would stay off. NVLink and peer-to-peer need driver state that is
+  gone after the unbind. The bus reset also hits the companion functions, and AGENTS.md section 2 forbids it. One bare
+  FLR on an RTX 2080 with WPR2 stuck was followed by a normal boot (2026-12-16).
+- **Limits:** only Turing, Ampere and Ada have a known rule for "no sign of GSP-RM"; other GPUs are refused before the
+  reset, and so are a GPU whose BAR0 reads all ones and a GPU in D3hot without `No_Soft_Reset`. The companion
+  functions (audio, USB, USB-C) are not checked: unbind them first (docs/INSTALL.md). A teardown worker can give up
+  more memory after a release; that needs another write and another FLR. The GPU stays refused until the module is
+  reloaded. Memory kept while the module already unloads is lost until the next reboot. Not freed: client and UVM
+  pages given up with `nv_rs_rmapi_os_abandon_pages` (they do not pin the module), a DMA context whose PCI lease could
+  not be released because its transactions never drained (`PCIe DMA quiesce failed, keeping PCI lease`), and memory
+  kept for a device that was since removed from the bus and found again.
+- **Why:** firmware that still runs may write to freed memory. Without the switch the pinned module needs a reboot. A
+  reset at unbind or unload would be automatic, but some machines must never have a GPU reset (AGENTS.md section 2).
+- **Stock's likely reason:** guess: the falcons were reset just before, so a failed unload is taken as stopped.
+- **Suspect it when:** `rmmod nvidia_rs` says the module is in use after `GSP-RM not confirmed stopped`, or a GPU was
+  reset without another cause (dmesg: `after the FLR: WPR2 hi`, `FLR done, N retained sets freed`). Stock or
+  `nvidia-smi` reports that the GPU needs a reset after a release (dmesg: `the reset mark may still be set`, or `reset
+  witness: survived` with bit 0 set in the first value). After a release the next load fails in the GPU's own boot,
+  FWSEC or Booter, an engine does not start, or an NVLink peer reports errors: the skipped preparation above.
+- **Code:** `kernel-open/nvidia/dma_adapter.c` (`nv_rs_retain`, `nv_rs_free_retained`),
+  `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_flr_unbound`), `kernel-open/nvidia/pci_driver.c`
+  (`release_retained_store`, comment `stock divergence SD-49`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`gsp_after_reset`).
+- **Status:** open.

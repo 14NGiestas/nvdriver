@@ -617,6 +617,44 @@ impl Radix3 {
     }
 }
 
+// ---- after a function-level reset of an unbound GPU (`release_retained`) ----
+
+fn family_of(boot0: u32, boot42: u32) -> GspFirmwareChipFamily {
+    GspFirmwareChipFamily::from_boot_id(&BootId::from_pmc_boot(boot0, boot42))
+}
+
+/// The five BAR0 registers `nv_rs_gsp_after_reset` judges, to be read in this order. False: no rule for this GPU.
+/// # Safety
+/// `out` points to five writable words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gsp_after_reset_regs(
+    boot0: u32,
+    boot42: u32,
+    out: *mut [u32; 5],
+) -> bool {
+    let Some(regs) = fw::gsp_after_reset_regs(family_of(boot0, boot42)) else {
+        return false;
+    };
+    unsafe { *out = regs };
+    true
+}
+
+/// 0: no sign of GSP-RM. `-EAGAIN`: the GPU still boots or the GSP falcon has not halted. `-EIO`: WPR2 or the core state say it may still run.
+/// # Safety
+/// `values` points to five readable words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gsp_after_reset(
+    boot0: u32,
+    boot42: u32,
+    values: *const [u32; 5],
+) -> i32 {
+    match fw::gsp_after_reset(family_of(boot0, boot42), unsafe { *values }) {
+        fw::GspAfterReset::Stopped => 0,
+        fw::GspAfterReset::Booting => -11,
+        fw::GspAfterReset::NotStopped => -5,
+    }
+}
+
 // ---- DMA buffers ----
 
 /// One coherent system-memory buffer of a [`LinuxDma`] context; `live` false = none (valid all-zero).
@@ -4191,14 +4229,10 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// `kflcnIsRiscvActive_HAL`: `NV_PRISCV_RISCV_CORE_SWITCH_RISCV_STATUS.ACTIVE_STAT` on Turing, `RISCV_CPUCTL` bit 7
-    /// on GA10x.
+    /// `kflcnIsRiscvActive_HAL`.
     fn riscv_active(&self) -> bool {
-        if self.tu_falcons() {
-            self.frd(GSP, RV + 0x240) & 1 != 0
-        } else {
-            self.frd(GSP, RV + 0x388) & 0x80 != 0
-        }
+        let (reg, active) = fw::riscv_active_stat(self.fw_family);
+        self.frd(GSP, RV + reg) & active != 0
     }
 
     // ---- boot ----
