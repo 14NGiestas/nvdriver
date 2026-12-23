@@ -144,6 +144,11 @@ fn post_os_file_data(
 /// Whether the GPU's Xid lines may print now: stock writes the notifier before the Xid is reported, so the lines wait
 /// while the head record is busy, for a bounded time counted from the first busy pass whichever records are busy in
 /// turn ([`crate::ga10x_gsp::RcXidHold::busy`]); a pass that writes every record ends the wait.
+///
+/// stock divergence SD-32 (docs/STOCK_DIVERGENCES.md): a busy head also holds the later records of the GPU, those
+/// of other channels and clients included, and their channel, client and subdevice notifications wait with it.
+/// Stock has no busy state (it writes and notifies when the record arrives); letting later records pass would
+/// reorder the subdevice notifications and hand a SINGLE action to a later fault, so the queue keeps one order.
 #[must_use]
 fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     g: &mut Ga10xGpu,
