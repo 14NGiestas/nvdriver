@@ -4487,6 +4487,31 @@ pub fn read_prom_vbios_volt3x_built(mut rd32: impl FnMut(u64) -> u32) -> Option<
     policies.policies_built(&mut rd32)
 }
 
+/// Adapts fallible input to the shared PROM parsers and discards any parse that used a stand-in.
+#[derive(Default)]
+struct PromReadStatus {
+    failed: bool,
+}
+
+impl PromReadStatus {
+    fn reader(&mut self, mut read: impl FnMut(u64) -> Option<u32>) -> impl FnMut(u64) -> u32 {
+        move |addr| {
+            read(addr).unwrap_or_else(|| {
+                self.failed = true;
+                0
+            })
+        }
+    }
+
+    fn finish<T>(self, result: Option<T>) -> Option<T> {
+        if self.failed {
+            None
+        } else {
+            result
+        }
+    }
+}
+
 /// The 20 bytes that `0x20802605` (`_nv058697rm`) copies from OBJVOLT when stock 580.178.04 took
 /// the legacy volt load (`_nv060929rm`), i.e. when [`read_prom_vbios_volt3x_built`] is
 /// `Some(false)`:
@@ -4515,24 +4540,12 @@ pub fn read_prom_vbios_volt3x_built(mut rd32: impl FnMut(u64) -> u32) -> Option<
 /// `+0x14a` clear, from GPU `+0x90e`/`+0x4de2`).
 #[inline(never)]
 pub fn read_prom_volt_legacy_block(
-    mut prom: impl FnMut(u64) -> Option<u32>,
+    prom: impl FnMut(u64) -> Option<u32>,
     fuse: impl FnMut(u64) -> Option<u32>,
 ) -> Option<[u8; 20]> {
-    let mut read_failed = false;
-    let block = decode_volt_legacy_block(
-        |address| {
-            prom(address).unwrap_or_else(|| {
-                read_failed = true;
-                0
-            })
-        },
-        fuse,
-    );
-    if read_failed {
-        None
-    } else {
-        block
-    }
+    let mut status = PromReadStatus::default();
+    let block = decode_volt_legacy_block(status.reader(prom), fuse);
+    status.finish(block)
 }
 
 /// [`read_prom_volt_legacy_block`] over a PROM reader that cannot report a failed read.
@@ -4639,6 +4652,13 @@ fn prom_vfield_fuse(
     value
 }
 
+/// Classifies the cooler table from a fallible PROM reader. A failed read leaves the fact unknown.
+pub fn try_read_prom_vbios_fan_cooler_built(rd32: impl FnMut(u64) -> Option<u32>) -> Option<bool> {
+    let mut status = PromReadStatus::default();
+    let built = read_prom_vbios_fan_cooler_built(status.reader(rd32));
+    status.finish(built)
+}
+
 /// Whether stock 580.178.04 builds its Fan 2.x Fan Cooler `BOARDOBJGRP` (`OBJFAN+0x139`
 /// `bFan2xEnabled`) from this VBIOS (`BIT 'P'` version 2 dword 22 = slot `0x58`).
 ///
@@ -4652,7 +4672,7 @@ fn prom_vfield_fuse(
 /// `Some(true)`: Fan Cooler Table is present with at least one entry of type `1` or `2`.
 /// `Some(false)`: `BIT 'P'` v2 omits slot `0x58` (`size < 0x5c`), slot `0x58` is `0`, or no entry
 /// has type `1` or `2` (passive/headless boards).
-/// `None`: no `BIT 'P'` v2 token in PROM, or an unmodelled/truncated Fan Cooler Table.
+/// `None`: no `BIT 'P'` v2 token, an invalid/truncated table, or an oversized table with a cooler.
 #[inline(never)]
 pub fn read_prom_vbios_fan_cooler_built(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
     const FAN_COOLER_SLOT: u32 = 22 * 4;
@@ -4838,11 +4858,10 @@ impl PerfGroupTable {
     /// (`ACTIVE_PWM`) build a cooler; type 0 (`INVALID`) and other types are skipped.
     fn fan_coolers_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
         const MAX_FAN_SLOTS: u32 = 32;
-        // Stock divergence SD-85: refuse oversized or truncated declarations before using any entry.
+        // Stock divergence SD-85: preflight the declared extent before inspecting entries.
         if self.version & 0xf0 != 0x10
             || self.header_size < 4
             || self.entry_size < 0x16
-            || self.count > MAX_FAN_SLOTS
             || !crate::gpu::rom_bit::table_extent_fits(
                 PROM_BYTES as usize,
                 self.ptr as usize,
@@ -4853,7 +4872,9 @@ impl PerfGroupTable {
         {
             return None;
         }
-        self.any_entry_type(rd32, |t| t == 1 || t == 2)
+        let built = self.any_entry_type(rd32, |t| t == 1 || t == 2)?;
+        // Passive rows consume no slots. Keep confirmed passivity on fully bounded tables.
+        (!built || self.count <= MAX_FAN_SLOTS).then_some(built)
     }
 }
 
@@ -7303,26 +7324,34 @@ mod tests {
 
     #[test]
     fn fan_cooler_built_checks_the_declared_count_and_extent() {
+        let classify = |prom: &[u8]| try_read_prom_vbios_fan_cooler_built(try_prom_reader(prom));
         let seed = fan_cooler_prom(0x9c, 0x300, &[0x10, 4, 0x16, 32]);
         let mut prom = std::vec![0; PROM_BYTES as usize];
         prom[..seed.len()].copy_from_slice(&seed);
-        assert_eq!(
-            read_prom_vbios_fan_cooler_built(prom_reader(&prom)),
-            Some(false)
-        );
+        assert_eq!(classify(&prom), Some(false));
         prom[0x304 + 31 * 0x16] = 2;
-        assert_eq!(
-            read_prom_vbios_fan_cooler_built(prom_reader(&prom)),
-            Some(true)
-        );
+        assert_eq!(classify(&prom), Some(true));
         prom[0x303] = 33;
-        assert_eq!(read_prom_vbios_fan_cooler_built(prom_reader(&prom)), None);
+        assert_eq!(classify(&prom), None);
+
+        prom[0x304 + 31 * 0x16] = 0;
+        assert_eq!(classify(&prom), Some(false));
+
+        // The last row's type word must be readable to confirm passivity.
+        let unreadable = PROM_BASE + 0x304 + 32 * 0x16;
+        let mut read = prom_reader(&prom);
+        assert_eq!(
+            try_read_prom_vbios_fan_cooler_built(
+                move |addr| (addr != unreadable).then(|| read(addr))
+            ),
+            None
+        );
 
         // The final declared entry misses the window by one byte, even though entry 0 is active.
         let near = PROM_BYTES - (4 + 2 * 0x16) + 1;
         prom[0x258..0x25c].copy_from_slice(&near.to_le_bytes());
         prom[near as usize..near as usize + 5].copy_from_slice(&[0x10, 4, 0x16, 2, 2]);
-        assert_eq!(read_prom_vbios_fan_cooler_built(prom_reader(&prom)), None);
+        assert_eq!(classify(&prom), None);
     }
 
     #[test]
