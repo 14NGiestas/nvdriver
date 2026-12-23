@@ -437,7 +437,10 @@ a new entry starts at SD-26.
   (`nvkms-flip.c:1078-1180`) asks RM for up to 0.5 s whether methods are pending and then forces the channel idle.
 - **nvdriver:** after the window-off of a head that loses its primary framebuffer, the commit waits until the channel has
   read its methods (at least 40 ms) and until the armed surface in the window's user area is zero (at least 100 ms).
-  On a timeout it returns `-ETIMEDOUT`; nvidia-drm warns, and DRM still frees the framebuffer.
+  On a timeout it returns `-ETIMEDOUT`; nvidia-drm warns, and DRM still frees the framebuffer. Until the window-off is
+  confirmed or a new surface is sent, every later commit that keeps the head on without a surface waits again, cursor
+  moves included: a head whose window is stuck feels frozen. A head disable does not wait for the window; it detaches it
+  in the core channel.
 - **Why:** the armed state answers the question directly, without an RPC, and the methods being read does not mean that
   they took effect.
 - **Stock's likely reason:** guess: one path for all channels, and a surface must never be freed while it is in use.
