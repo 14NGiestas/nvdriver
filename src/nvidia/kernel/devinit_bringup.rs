@@ -99,6 +99,7 @@ fn release_gv100_devinit_dma(
 }
 const SCRATCH_BYTES: usize = 0x2000;
 const MAX_IMEM_WORDS: u32 = 0x4000;
+const TIMEOUT_POLLS: u64 = 1_000_000;
 const DEFAULT_PRE_COMPUTE_TIMEOUT_NS: u64 = 4_000_000_000;
 const PCI_COMMAND: u32 = 0x8_8004;
 
