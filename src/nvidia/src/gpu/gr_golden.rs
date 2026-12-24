@@ -1477,9 +1477,9 @@ pub fn program_cwd_floorsweep_gm107<I: Io>(io: &mut I, regions: &GoldenRegions<'
         io.write32(PD_GPC_TPC_ID_BASE + (word_idx as u32) * 4, packed);
     }
     for i in 0..8u32 {
-        io.write32(0x40_64d0 + i * 4, 0);
+        io.write32(0x40_64d0 + i * 4, if i == 0 { 1 } else { 0 });
     }
-    io.write32(0x40_6500, 1);
+    io.write32(0x40_6500, 0);
     io.write32(
         CWD_FS,
         (u32::from(regions.tpc_count) << 8) | u32::from(regions.gpc_count),
@@ -2328,8 +2328,9 @@ mod tests {
         assert!(gr.writes.contains(&(0x50_30c0, 0xaa0 * 4)));
         assert!(gr.writes.contains(&(0x50_30e4, 0x1000 * 4)));
 
-        // CWD floorsweep & SM ID table for 1 GPC / 4 TPCs (`_nv033340rm` writes 1 to 0x406500).
-        assert!(gr.writes.contains(&(0x40_6500, 1)));
+        // CWD floorsweep & SM ID table for 1 GPC / 4 TPCs. Stock ends with 0x4064d0=1, 0x406500=0.
+        assert!(gr.writes.contains(&(0x40_64d0, 1)));
+        assert!(gr.writes.contains(&(0x40_6500, 0)));
         assert!(gr.writes.contains(&(CWD_FS, (4 << 8) | 1)));
         assert!(gr.writes.contains(&(PD_GPC_TPC_ID_BASE, 4)));
         assert!(gr.writes.contains(&(CWD_SM_ID_BASE, 0x0302_0100)));
@@ -3064,7 +3065,7 @@ mod tests {
             program_cwd_floorsweep_gm107(&mut gr, &regions),
             NvStatus::OK
         );
-        // 3 TPCs x 3 writes, 4 CWD + 4 PD GPC/TPC words, 8 zeroed words,
+        // 3 TPCs x 3 writes, 4 CWD + 4 PD GPC/TPC words, 8 dist-skip words,
         // 0x406500, CWD_FS, the TPC mask, one CWD SM word and 16 inverse words.
         assert_eq!(gr.writes.len(), 9 + 8 + 8 + 1 + 1 + 1 + 1 + 16);
         let tpc_bases = [
