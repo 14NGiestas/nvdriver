@@ -2807,10 +2807,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 // authority taken above instead of leaving a partially
                 // initialized device able to DMA. Quiescence (master cleared,
                 // pending PCIe transactions drained) is verified, not assumed.
+                // On failure, track the unresolved DMA as retained so the PCI
+                // lease keeps ownership instead of releasing BAR0 while the
+                // device may still be mastering DMA.
                 unsafe extern "C" {
-                    fn nv_rs_pci_quiesce_dma(pci: *mut core::ffi::c_void) -> i32;
+                    fn nv_rs_pci_quiesce_retained_dma(pci: *mut core::ffi::c_void) -> i32;
                 }
-                let quiesce = unsafe { nv_rs_pci_quiesce_dma(pci) };
+                let quiesce = unsafe { nv_rs_pci_quiesce_retained_dma(pci) };
                 let post_error = match probed {
                     Ok(_) => -5,
                     Err(error) => error,
