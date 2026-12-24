@@ -2566,6 +2566,7 @@ pub(crate) unsafe fn on_gsp_channel_preempt_state(
 /// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_channel_preempt_result(
+    gpu: u32,
     client: u32,
     channel_handle: u32,
     gfx_result: Option<
@@ -2579,6 +2580,7 @@ pub(crate) unsafe fn on_gsp_channel_preempt_result(
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.record_channel_preempt_result(
+                gpu,
                 client,
                 channel_handle,
                 gfx_result,
@@ -2594,6 +2596,7 @@ pub(crate) unsafe fn on_gsp_channel_preempt_result(
 /// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_observe_channel_preempt_ioctl(
+    gpu: u32,
     client: u32,
     channel_handle: u32,
     gfx: Option<nv_rs_core::gpu_nice::GfxPreemptMode>,
@@ -2603,6 +2606,7 @@ pub(crate) unsafe fn on_gsp_observe_channel_preempt_ioctl(
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.observe_channel_preempt_ioctl(
+                gpu,
                 client,
                 channel_handle,
                 gfx,

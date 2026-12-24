@@ -4201,6 +4201,7 @@ pub(crate) fn pre(
                 let gfx_res = ((flags & 2) != 0).then_some(ChannelModeWriteResult::Unknown);
                 let compute_res = ((flags & 1) != 0).then_some(ChannelModeWriteResult::Unknown);
                 node.gpu_nice.record_channel_preempt_result(
+                    m.gpu,
                     client,
                     h_channel,
                     gfx_res,
@@ -4214,6 +4215,7 @@ pub(crate) fn pre(
                     flags, gfxp_mode, cilp_mode,
                 );
                 node.gpu_nice.observe_channel_preempt_ioctl(
+                    m.gpu,
                     client,
                     h_channel,
                     obs_gfx,
