@@ -784,6 +784,23 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_refresh_sink_caps_gsp`).
 - **Status:** open.
 
+### SD-44: AUX sequences are serialized per output, not under one global lock
+- **Stock:** NVKMS runs every ioctl, KAPI call and deferred work item, hotplug included, under one `nvkms_lock`
+  (`nvidia-modeset-linux.c:549-553, 1073`, 620.85.02). The RM hotplug callback only schedules that work
+  (`nvkms-rm.c`, `ReceiveHotplugEvent`). No two DisplayPort AUX sequences of any two outputs ever overlap.
+- **nvdriver:** one mutex per output (`dp_aux_lock`) covers a capability refresh, a link training with its DSC and
+  FEC enable, a DSC/FEC teardown and an EDID read. Sequences of different outputs may overlap. The hotplug callback
+  only schedules work, as in stock, on a queue that a system suspend freezes. Plug events that arrive before that work
+  runs are merged into one, which can name several outputs. Not covered: AUX transfers that RM clients issue themselves,
+  and any that GSP-RM does inside the probe's `GET_CONNECT_STATE`.
+- **Why:** training can take over a second. A device-wide lock would let the AUX refresh of one output hold up the
+  modeset, and with it `commit_lock` and the page flips, of another.
+- **Stock's likely reason:** guess: one lock for all of NVKMS is simple, and DPLib was not written to be reentrant.
+- **Suspect it when:** AUX transfers or training fail only while a second DisplayPort output is probed or trained.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`dp_aux_lock`, `kms_dp_aux_mutex`,
+  `kms_hotplug_work_fn`).
+- **Status:** open.
+
 ## Display
 
 ### SD-51: no SW_SET_MCLK_SWITCH around the UPDATE when a window gains or loses its surface
