@@ -609,6 +609,43 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertTrue(res["passed"])
         self.assertEqual([d["check"] for d in res["volatile_check_details"]], ["t"])
 
+    def test_parse_num_unit_converts_to_the_fields_canonical_unit(self) -> None:
+        self.assertEqual(vdiff._parse_num_unit("8188 MiB"), 8188.0)
+        self.assertEqual(vdiff._parse_num_unit("8188"), 8188.0)  # a bare number is already MiB
+        self.assertEqual(vdiff._parse_num_unit("4 GiB"), 4096.0)
+        self.assertEqual(vdiff._parse_num_unit("4 gib"), 4096.0)  # the case of a spelling is not a unit
+        self.assertEqual(vdiff._parse_num_unit("4194304 KiB"), 4096.0)
+        self.assertEqual(vdiff._parse_num_unit("2 TiB"), 2097152.0)
+        self.assertEqual(vdiff._parse_num_unit("12.50 W", "w"), 12.5)
+        self.assertEqual(vdiff._parse_num_unit("1250 mW", "w"), 1.25)
+        self.assertEqual(vdiff._parse_num_unit("1 kW", "w"), 1000.0)
+        self.assertEqual(vdiff._parse_num_unit("12", "w"), 12.0)
+
+    def test_parse_num_unit_refuses_a_unit_the_family_does_not_know(self) -> None:
+        # Refusing is what "N/A" already does: the metric reads as missing telemetry, never as a wrong number.
+        for val in ("12.50 W", "41 C", "1392 MHz", "100%", "1024 MB", "N/A", "", "1e3", "MiB 8188", "1.2.3 GiB"):
+            self.assertIsNone(vdiff._parse_num_unit(val), val)
+        self.assertIsNone(vdiff._parse_num_unit("41 C", "w"))
+        self.assertIsNone(vdiff._parse_num_unit("8188 MiB", "w"))
+        self.assertIsNone(vdiff._parse_num_unit(None))
+        self.assertIsNone(vdiff._parse_num_unit(8188))  # a number is not a "<number>[ unit]" reading
+
+    def test_telemetry_metrics_keep_the_unit_of_the_reading(self) -> None:
+        ok = {"state": "passed", "passed": True}
+        res = _compare(ok, "PASS a\n" + self._smi_tele(reserved="512 MiB", power="12.50 W"),
+                       ok, "PASS a\n" + self._smi_tele(reserved="512 GiB", power="12.50 kW"))
+        self.assertEqual(res["stock"]["metrics"]["reserved_vram_mib"], 512.0)
+        self.assertEqual(res["rust"]["metrics"]["reserved_vram_mib"], 524288.0)
+        self.assertEqual(res["perf_delta"]["reserved_vram_mib_diff"], 523776.0)
+        self.assertEqual(res["stock"]["metrics"]["power_draw_w"], 12.5)
+        self.assertEqual(res["rust"]["metrics"]["power_fields"], {"average_power_draw": 12500.0})
+        self.assertEqual(res["perf_delta"]["power_draw_w_diff"], 12487.5)
+        same = _compare(ok, "PASS a\n" + self._smi_tele(reserved="512 MiB", power="12.50 W"),
+                        ok, "PASS a\n" + self._smi_tele(reserved="524288 KiB", power="12500 mW"))
+        self.assertEqual(same["rust"]["metrics"]["reserved_vram_mib"], 512.0)
+        self.assertEqual(same["perf_delta"]["reserved_vram_mib_diff"], 0.0)
+        self.assertEqual(same["perf_delta"]["power_draw_w_diff"], 0.0)
+
     def test_stock_uvm_missing_or_unknown_is_never_a_plain_pass(self) -> None:
         ok = {"state": "passed", "passed": True}
         log = "PASS a\n" + self._smi_tele()

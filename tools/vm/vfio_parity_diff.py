@@ -223,27 +223,43 @@ def _as_dict(v: Any) -> dict[str, Any]:
     return v if isinstance(v, dict) else {}
 
 
-def _parse_num_unit(val: Any) -> float | None:
+# The unit belongs to the value: keeping the digits alone made "512 MiB" and "512 GiB" one reading, and let
+# a watts or celsius figure land in a field whose name promises MiB. A bare number is already in that unit
+# (nvidia-smi has printed `8188` for `8188 MiB`), another accepted spelling of the same quantity is
+# converted onto it, and any other unit yields None - the same "missing telemetry" answer "N/A" gets, never
+# a guessed scale.
+_UNIT_FAMILIES: dict[str, dict[str, float]] = {
+    "mib": {"kib": 1 / 1024, "mib": 1.0, "gib": 1024.0, "tib": 1024.0 ** 2},
+    "w": {"mw": 0.001, "w": 1.0, "kw": 1000.0},
+}
+
+
+def _parse_num_unit(val: Any, family: str = "mib") -> float | None:
+    """The number of a "<number>[ unit]" reading, in `family`'s canonical unit; None when the value does not
+    parse or carries a unit the family does not know."""
     if not isinstance(val, str):
         return None
-    m = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*(?:MiB|GiB|W|C|MHz|%)?\s*$", val)
-    return float(m.group(1)) if m else None
+    m = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*([A-Za-z]*)\s*$", val)
+    if not m:
+        return None
+    scale = 1.0 if not m.group(2) else _UNIT_FAMILIES[family].get(m.group(2).lower())
+    return round(float(m.group(1)) * scale, 6) if scale is not None else None
 
 
 POWER_KEYS = ("power_draw", "average_power_draw", "instant_power_draw")
 
 def _power_fields(pwr: dict[str, Any]) -> dict[str, float]:
-    """Every numeric power reading by its field name (a delta is taken from one field both arms report)."""
-    return {k: v for k in POWER_KEYS if (v := _parse_num_unit(pwr.get(k))) is not None}
+    """Every power reading in watts by its field name (a delta is taken from one field both arms report)."""
+    return {k: v for k in POWER_KEYS if (v := _parse_num_unit(pwr.get(k), "w")) is not None}
 
 def _power_diff(a: dict[str, float], b: dict[str, float]) -> float | None:
     """Delta of the first field both arms report; None when they share none (never average minus instantaneous)."""
     return next((round(b[k] - a[k], 2) for k in POWER_KEYS if k in a and k in b), None)
 
 def _power_w(pwr: dict[str, Any]) -> float | None:
-    """First numeric power reading; a key that says N/A falls through to the next (older drivers print only `power_draw`)."""
+    """First power reading in watts; a key that says N/A falls through to the next (older drivers print only `power_draw`)."""
     for key in POWER_KEYS:
-        v = _parse_num_unit(pwr.get(key))
+        v = _parse_num_unit(pwr.get(key), "w")
         if v is not None:
             return v
     return None
