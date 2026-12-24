@@ -566,25 +566,57 @@ pub fn program_global_ctx_buffers_gm107<I: Io>(
     let mut alpha_off = total_tpcs.saturating_mul(ATTRIB_MAX);
     let mut ppc_global = 0u32;
     for (gpc, &tpc_cnt_u8) in regions.gpc_tpc_counts.iter().enumerate().take(gpc_count) {
-        let tpc_cnt = u32::from(tpc_cnt_u8);
-        if tpc_cnt == 0 {
+        if tpc_cnt_u8 == 0 {
             continue;
         }
         let gpc_base = GPC_UNICAST_BASE + (gpc as u32) * GPC_STRIDE;
-        let ppc_base = gpc_base + PPC_IN_GPC_BASE;
-        let beta_size = ATTRIB_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
-        let alpha_size = ALPHA_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
-        io.write32(ppc_base + 0xc0, beta_size);
-        io.write32(ppc_base + 0xf4, beta_off & 0x3f_ffff);
-        io.write32(ppc_base + 0xe4, alpha_size);
-        io.write32(ppc_base + 0xf8, alpha_off & 0x3f_ffff);
-        io.write32(
-            0x41_8ea0 + ppc_global * 4,
-            ((beta_size / 3) << 16) | beta_size,
-        );
-        beta_off = beta_off.saturating_add(ATTRIB_MAX.saturating_mul(tpc_cnt));
-        alpha_off = alpha_off.saturating_add(ALPHA_MAX.saturating_mul(tpc_cnt));
-        ppc_global += 1;
+        // GM107/GM108 have up to 2 PPCs per GPC. Stock iterates per-PPC
+        // (see _nv031684rm) and partitions TPCs by the PPC TPC mask.
+        let mut any_ppc = false;
+        for ppc in 0..2u32 {
+            let mask = io.read32(gpc_base + 0xc30 + ppc * 4);
+            if is_pri_error(mask) {
+                return TIMEOUT;
+            }
+            let tpc_cnt = mask.count_ones();
+            if tpc_cnt == 0 {
+                continue;
+            }
+            any_ppc = true;
+            let ppc_base = gpc_base + PPC_IN_GPC_BASE + ppc * 0x200;
+            let beta_size = ATTRIB_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
+            let alpha_size = ALPHA_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
+            io.write32(ppc_base + 0xc0, beta_size);
+            io.write32(ppc_base + 0xf4, beta_off & 0x3f_ffff);
+            io.write32(ppc_base + 0xe4, alpha_size);
+            io.write32(ppc_base + 0xf8, alpha_off & 0x3f_ffff);
+            io.write32(
+                0x41_8ea0 + ppc_global * 4,
+                ((beta_size / 3) << 16) | beta_size,
+            );
+            beta_off = beta_off.saturating_add(ATTRIB_MAX.saturating_mul(tpc_cnt));
+            alpha_off = alpha_off.saturating_add(ALPHA_MAX.saturating_mul(tpc_cnt));
+            ppc_global += 1;
+        }
+        if !any_ppc {
+            // Fallback when PPC mask registers are not readable (e.g. unit tests):
+            // program a single PPC with the whole GPC's TPC count.
+            let tpc_cnt = u32::from(tpc_cnt_u8);
+            let ppc_base = gpc_base + PPC_IN_GPC_BASE;
+            let beta_size = ATTRIB_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
+            let alpha_size = ALPHA_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
+            io.write32(ppc_base + 0xc0, beta_size);
+            io.write32(ppc_base + 0xf4, beta_off & 0x3f_ffff);
+            io.write32(ppc_base + 0xe4, alpha_size);
+            io.write32(ppc_base + 0xf8, alpha_off & 0x3f_ffff);
+            io.write32(
+                0x41_8ea0 + ppc_global * 4,
+                ((beta_size / 3) << 16) | beta_size,
+            );
+            beta_off = beta_off.saturating_add(ATTRIB_MAX.saturating_mul(tpc_cnt));
+            alpha_off = alpha_off.saturating_add(ALPHA_MAX.saturating_mul(tpc_cnt));
+            ppc_global += 1;
+        }
     }
 
     // `_nv031687rm` (GM107 OBJGR slot `+0xd48`, called by `_nv033275rm`): enable global
@@ -602,6 +634,25 @@ pub fn program_global_ctx_buffers_gm107<I: Io>(
             return TIMEOUT;
         }
         io.write32(reg, v | mask);
+    }
+    // Per-PPC alpha/beta TPC-mask tables (`_nv033621rm`): stock writes 32 entries per PPC
+    // (stride 0x20) at 0x406800 + ppc*0x400 and 0x406c00 + ppc*0x400 with that PPC's TPC
+    // partition mask (GPC0 masks at 0x500c30+ppc*4; GM107/GM108 have 2 PPCs per GPC).
+    // Evidence: h4rm0n1c stock GM107 trace (750 Ti, 1 GPC / 5 TPCs / 2 PPCs: 0x15, 0x0a).
+    for ppc in 0..2u32 {
+        let mask = io.read32(0x50_0c30 + ppc * 4);
+        if is_pri_error(mask) {
+            return TIMEOUT;
+        }
+        if mask == 0 {
+            continue;
+        }
+        // Stock writes 0x100 dwords per table (step 4), covering 0x406800..0x406bfc
+        // and 0x406c00..0x406ffc (see _nv033621rm write loop).
+        for i in 0..0x100u32 {
+            io.write32(0x40_6800 + ppc * 0x400 + i * 4, mask);
+            io.write32(0x40_6c00 + ppc * 0x400 + i * 4, mask);
+        }
     }
     NvStatus::OK
 }
