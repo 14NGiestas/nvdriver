@@ -313,6 +313,25 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_bar1_get_locked`, `nv_rs_dmabuf_mmap`).
 - **Status:** open.
 
+### SD-45: a doubtful PCIe path to a dma-buf importer is a warning, not a refusal
+- **Stock:** 580.178.04 refuses a PCI importer on three chipsets (Grace TH500, Ampere Altra and AmpereOne,
+  `osinit.c:1857-1871`), unless it shares an upstream bridge with the GPU; it skips the check for passed-through GPUs
+  and on coherent platforms, and `NVreg_GrdmaPciTopoCheckOverride` overrides it (`nv-dmabuf.c:1042`,
+  `nv-pci.c:2156-2195`). From 615 on RM's chipset table decides instead (620.85.02 `osinit.c:2051-2056`,
+  `chipset_pcie.c` `pciePeerAccessCaps`), and a chipset it does not list is refused.
+- **nvdriver:** warns when `pci_p2pdma_distance()` finds no supported path, and allows the importer. `1` allows without
+  the warning, `2` refuses all, with `-EOPNOTSUPP` like the neighbouring checks where stock returns `-ENOTSUPP`. That
+  includes coherent platforms, where stock allows the importer before it reads the override (`nv-pci.c:2161-2168`).
+- **Why:** the kernel's list leaves out platforms that work and that stock allows, most Intel desktops among them, so
+  refusing would break them. The warning names the likely cause where data does get lost. nvdriver does not identify
+  the chipset the way RM does.
+- **Stock's likely reason:** `osinit.c` says it: these chipsets are incapable of PCIe peer-to-peer.
+- **Suspect it when:** an importer on such an ARM server attaches here, is refused on stock, and its data is wrong.
+  dmesg: `dma-buf: the kernel does not list the PCIe path`. The line is missing on a kernel without
+  `CONFIG_PCI_P2PDMA` and for an importer that is not a PCI device.
+- **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_topology_allowed`).
+- **Status:** open.
+
 ## UVM
 
 ### SD-90: a managed VMA split that Linux rolls back is undone in the range tables

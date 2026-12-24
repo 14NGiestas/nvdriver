@@ -1510,6 +1510,7 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
         .nvlink = nv_rs_nvlink_enabled(),
         .enable_resizable_bar = nv_rs_pci_resizable_bar_enabled(),
         .enable_pcie_relaxed_ordering = nv_rs_pci_relaxed_ordering_mode(),
+        .grdma_pci_topo_check_override = nv_rs_dmabuf_topo_check_override(),
     };
 
     (void)v;
