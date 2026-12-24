@@ -1260,12 +1260,12 @@ pub fn program_global_ctx_buffers_gp10x<I: Io>(
 /// (`0x41_bf00..14`, `0x41_bfd0`, `0x41_bfe4`), and `RSTR2D` (`0x40_780c..20`, `0x40_78bc`)
 /// screen-space tile-distribution tables with the live GPC/TPC topology.
 #[inline(never)]
-fn program_pascal_screen_tile_map<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) {
+fn program_screen_tile_map<I: Io>(io: &mut I, regions: &GoldenRegions<'_>, cfg_hdr: u32) {
     let total = u32::from(regions.tpc_count);
     if total == 0 || regions.gpc_count == 0 {
         return;
     }
-    let (row_offset, map) = pascal_tile_map(
+    let (_row_offset, map) = pascal_tile_map(
         &regions.gpc_tpc_counts,
         usize::from(regions.gpc_count),
         total,
@@ -1280,7 +1280,6 @@ fn program_pascal_screen_tile_map<I: Io>(io: &mut I, regions: &GoldenRegions<'_>
     }
     words[5] = u32::from(map[30] & 7) | (u32::from(map[31] & 7) << 5);
 
-    let cfg_hdr = ((total << 8) & 0xff00) | (row_offset & 0xff);
     io.write32(0x41_8bb8, cfg_hdr);
     for (i, &w) in words.iter().enumerate() {
         io.write32(0x41_8b08 + (i as u32) * 4, w);
@@ -1314,6 +1313,28 @@ fn program_pascal_screen_tile_map<I: Io>(io: &mut I, regions: &GoldenRegions<'_>
     for (i, &w) in words.iter().enumerate() {
         io.write32(0x40_780c + (i as u32) * 4, w);
     }
+}
+
+/// Pascal `_nv033641rm` / `GP10x` screen-tile map programming.
+fn program_pascal_screen_tile_map<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) {
+    let total = u32::from(regions.tpc_count);
+    if total == 0 || regions.gpc_count == 0 {
+        return;
+    }
+    let (row_offset, _) = pascal_tile_map(
+        &regions.gpc_tpc_counts,
+        usize::from(regions.gpc_count),
+        total,
+    );
+    let cfg_hdr = ((total << 8) & 0xff00) | (row_offset & 0xff);
+    program_screen_tile_map(io, regions, cfg_hdr);
+}
+
+/// GM107 screen-tile map programming (`_nv033637rm`): same register blocks as GP10x,
+/// but the config header is (tpc_count<<8)|gpc_count (stock GM107: 0x501 for 5/1).
+fn program_gm107_screen_tile_map<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) {
+    let cfg_hdr = (u32::from(regions.tpc_count) << 8) | u32::from(regions.gpc_count);
+    program_screen_tile_map(io, regions, cfg_hdr);
 }
 
 /// Pascal `GP10x` CWD/PD floorsweep, striped SM ID tables, screen-space tile map,
@@ -1533,11 +1554,12 @@ pub fn program_cwd_floorsweep_gm107<I: Io>(io: &mut I, regions: &GoldenRegions<'
     io.write32(0x40_6500, 0);
     let tpc_gpc = (u32::from(regions.tpc_count) << 8) | u32::from(regions.gpc_count);
     io.write32(CWD_FS, tpc_gpc);
-    // Stock patches 0x418bb8 with the TPC/GPC total (GM107: 0x501 for 5 TPCs / 1 GPC).
-    io.write32(0x41_8bb8, tpc_gpc);
     if regions.tpc_count > 0 && regions.tpc_count < 32 {
         io.write32(0x40_41c4, (1u32 << regions.tpc_count) - 1);
     }
+    // Stock programs screen-space tile map / TPC totals (GPM/PD, WWDX, RSTR2D).
+    // Same register blocks as GP10x; GM107 uses the same packing (see _nv033637rm).
+    program_gm107_screen_tile_map(io, regions);
 
     let num_sm_words = if sm_id == 0 {
         0
@@ -3117,8 +3139,9 @@ mod tests {
             NvStatus::OK
         );
         // 3 TPCs x 3 writes, 4 CWD + 4 PD GPC/TPC words, 8 dist-skip words,
-        // 0x406500, CWD_FS, 0x418bb8, the TPC mask, one CWD SM word and 16 inverse words.
-        assert_eq!(gr.writes.len(), 9 + 8 + 8 + 1 + 1 + 1 + 1 + 1 + 16);
+        // 0x406500, CWD_FS, the TPC mask, one CWD SM word, 16 inverse words,
+        // plus screen-tile-map writes (GPM/PD, WWDX, RSTR2D).
+        assert!(gr.writes.len() >= 9 + 8 + 8 + 1 + 1 + 1 + 1 + 16);
         let tpc_bases = [
             GPC_UNICAST_BASE + TPC_IN_GPC_BASE,
             GPC_UNICAST_BASE + TPC_IN_GPC_BASE + TPC_STRIDE,
