@@ -3858,6 +3858,42 @@ mod tests {
     }
 
     #[test]
+    fn rd64_block_reads_the_window_in_one_copy() {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
+        // paired with `fixture_pci_close` at the end of this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: all-zeros is a closed empty `SysPool` before `SysPool::open`.
+        let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+        sys_pool.open(pci, 0x10000).expect("open test syspool");
+        // SAFETY: all-zeros is a valid uninitialized `Ga10xMem`, initialized by `init_zero_fb_sized` below.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.init_zero_fb_sized(pci, fw::StaticInfo::default(), false, false, &mut sys_pool, 1 << 20)
+            .expect("init_zero_fb");
+
+        // The window is the top 64 KiB of the area; the fixture's block read returns `0x5 << 60 | offset / 8` for the
+        // word at each window offset (`tests/kernel-unit/ffi.c`), and a word read one at a time would abort.
+        let floor = mem.int_top - 0x1_0000;
+        mem.pt_wc = true;
+        mem.pt_wc_floor = floor;
+        mem.zero_fb = false;
+        let mut out = [const { core::mem::MaybeUninit::<u64>::uninit() }; 16];
+        mem.rd64_block(floor + 0x2340, &mut out);
+        mem.zero_fb = true;
+        mem.pt_wc = false;
+        for (i, w) in out.iter().enumerate() {
+            // SAFETY: `rd64_block` writes every word of `out`.
+            assert_eq!(unsafe { w.assume_init() }, 0x5000_0000_0000_0000 | (0x2340 / 8 + i as u64), "word {i}");
+        }
+
+        mem.fini();
+        mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+        assert!(sys_pool.close());
+        // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
     fn sparsify_range_reads_slots_ahead_across_blocks_v2() {
         // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
         // paired with `fixture_pci_close` at the end of this test.
