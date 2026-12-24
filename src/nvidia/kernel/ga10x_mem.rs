@@ -1578,7 +1578,7 @@ impl Ga10xMem {
         }
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
         if dyn_plan.is_some() {
-            // Bound and revoke any pre-activation raw BAR1 dma-bufs extending beyond `static_end`
+            // Bound and revoke any pre-activation dma-bufs extending beyond `static_end`
             // BEFORE switching BAR1 page tables to sparse/dynamic slots (`nv_rs_rmapi_node_lock`
             // is not held here, and dynamic BAR1 admission remains closed until `publish_facts`).
             // SAFETY: Caller (`ga10x::open`) does not hold `nv_rs_rmapi_node_lock`.
