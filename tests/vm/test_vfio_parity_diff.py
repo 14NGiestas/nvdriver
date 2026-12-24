@@ -70,9 +70,9 @@ class _FakePopen:
 
 
 _TREE = {"head": "h" * 40, "diff_sha256": "d" * 64, "tracked_sha256": "t" * 64, "untracked_sha256": "u" * 64}
-_CFG = {"cmd": "w", "romfile": False, "romfile_sha256": None, "tree": _TREE, "kernel_sha256": "k", "ignored_inputs": {"a": "absent", "kernel-open/nvidia_rs.ko": "a" * 64}, "host_userspace": {"/usr/bin/nvidia-smi": "h"},
+_CFG = {"cmd": "w", "kernel_sha256": "c" * 64, "romfile": False, "romfile_sha256": None, "tree": _TREE, "ignored_inputs": {"a": "absent", "kernel-open/nvidia_rs.ko": "a" * 64}, "host_userspace": {"/usr/bin/nvidia-smi": "h"},
         "host_firmware": {"/usr/lib/firmware/nvidia": "absent"}, "guest_devices": ["q35"], "userspace": None, "home_mount": None, "extra_blk": [],
-        "home_mount_stat": None, "extra_blk_stat": []}
+        "home_mount_stat": None, "extra_blk_stat": [], "modparams": "", "acpi_pr3": False, "with_companions": False, "pass_audio": False, "rombar_off": False}
 
 
 def _no_host(cmd: str, td: str) -> str:
@@ -952,7 +952,7 @@ class VfioParityDiffTests(unittest.TestCase):
             self.assertIn("stock_module_version", self._cli(self._co(s2, r2, "--out-dir", str(p / "o"))))
 
     def test_every_recorded_input_must_match_between_the_arms(self) -> None:
-        base = {"cmd": "w", "modparams": "", "romfile": True, "romfile_sha256": "a" * 64, "kernel_sha256": "b" * 64, "userspace": "f" * 64,
+        base = {**_CFG, "cmd": "w", "romfile": True, "romfile_sha256": "a" * 64, "kernel_sha256": "b" * 64, "userspace": "f" * 64,
                 "tree": {**_TREE, "diff_sha256": "c" * 64}, "cpu_effective": "host", "hole64_gb": 64, "pcie_switch": False}
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
@@ -1272,6 +1272,48 @@ class VfioParityDiffTests(unittest.TestCase):
             c = {x: v for x, v in _CFG.items() if x != k}
             rep = {"bdfs": ["0000:01:00.0"], "config": c, "stock": {"uvm_loaded": True}, **ok}
             self.assertFalse(_ca(dict(rep), log, dict(rep), log)["passed"], k)
+
+    def test_config_fields_absent_from_both_arms_are_not_agreement(self) -> None:
+        # the equality loop compares keys at least one arm wrote, and REQUIRED_CONFIG only covers values that must
+        # be non-empty, so an option neither report carries used to read as "the two arms ran the same thing"
+        good = {"bdfs": ["0000:01:00.0"], "config": dict(_CFG), "rust_module": {"sha256": "a" * 64}}
+        self.assertEqual(vdiff.config_problems(good, good), [])
+        for k in ("modparams", "acpi_pr3", "with_companions", "pass_audio", "rombar_off", "home_mount", "extra_blk"):
+            cfg = {x: v for x, v in _CFG.items() if x != k}
+            rep = {**good, "config": cfg}
+            probs = vdiff.config_problems(rep, rep)
+            self.assertIn(f"config.{k}.stock", [p["field"] for p in probs], k)
+            self.assertIn(f"config.{k}.rust", [p["field"] for p in probs], k)
+        # a falsy recorded value is the runner saying "not used", which stays accepted
+        for k, v in (("modparams", ""), ("pass_audio", False), ("home_mount", None), ("extra_blk", [])):
+            cfg = {**_CFG, k: v}
+            self.assertEqual(vdiff.config_problems({**good, "config": cfg}, {**good, "config": cfg}), [], (k, v))
+        # dropping home_mount is not cosmetic: it also hides the --home-mount/--extra-blk refusal
+        cfg = {**_CFG, "home_mount": "/mnt/host"}
+        rep = {**good, "config": {x: v for x, v in cfg.items() if x != "home_mount"}}
+        self.assertTrue(any("home_mount" in p["field"] for p in vdiff.config_problems(rep, rep)))
+
+    def test_kernel_sha256_must_be_a_digest(self) -> None:
+        # every other digest in this function is checked as one ("[0-9a-f]{64}" for romfile_sha256 and for
+        # rust_module.sha256); kernel_sha256 only had to be non-empty, so a report could claim a kernel by name
+        good = {"bdfs": ["0000:01:00.0"], "config": dict(_CFG), "rust_module": {"sha256": "a" * 64}}
+        self.assertEqual(vdiff.config_problems(good, good), [])
+        for bad in ("unknown", "k", "abcd", "a" * 63, "c" * 65, ("c" * 64).upper(), "sha256:" + "c" * 64, 1234, ["c" * 64]):
+            rep = {**good, "config": {**_CFG, "kernel_sha256": bad}}
+            probs = vdiff.config_problems(rep, rep)  # equal in both arms, which is exactly what must not be enough
+            self.assertIn("config.kernel_sha256.stock", [p["field"] for p in probs], repr(bad))
+            self.assertIn("config.kernel_sha256.rust", [p["field"] for p in probs], repr(bad))
+        for good_sha in ("c" * 64, ("0123456789abcdef" * 4)):
+            rep = {**good, "config": {**_CFG, "kernel_sha256": good_sha}}
+            self.assertEqual(vdiff.config_problems(rep, rep), [], good_sha)
+        # what REQUIRED_CONFIG already calls missing or unknown - absent, empty, an empty container, a container
+        # holding a None - stays its problem, reported once per arm and never again as a malformed digest
+        for bad in (None, "", [], {}, [None], {"a": None}):
+            rep = {**good, "config": {**_CFG, "kernel_sha256": bad}}
+            probs = [p for p in vdiff.config_problems(rep, rep) if "kernel_sha256" in p["field"]]
+            self.assertEqual([p["field"] for p in probs], ["config.kernel_sha256.stock", "config.kernel_sha256.rust"], bad)
+            self.assertEqual(len(probs), 2, bad)  # one per arm, not two per arm
+            self.assertTrue(all("unknown" in p["problem"] for p in probs), probs)
 
     def test_arms_that_differ_in_pass_audio_are_not_the_same_experiment(self) -> None:
         log = "PASS a ok\n" + _smi_block("1 MHz")

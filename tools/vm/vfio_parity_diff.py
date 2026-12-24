@@ -489,6 +489,12 @@ def resolve_default_workload_cmd() -> str:
 
 REQUIRED_CONFIG = ("cmd", "kernel_sha256", "ignored_inputs", "host_firmware", "guest_devices")
 
+# The CLI options run_vfio_guest.py records for every arm whatever their value, so an absent name is a report
+# from an older runner rather than an option nobody used: REQUIRED_CONFIG cannot carry them (its empty-is-unknown
+# rule would refuse a legitimate `--modparams ""`), and the equality loop below only sees keys at least one arm
+# wrote, so a name missing from both reports would read as agreement.
+OPTION_CONFIG = ("modparams", "acpi_pr3", "with_companions", "pass_audio", "rombar_off", "home_mount", "extra_blk")
+
 
 def _has_unknown(v: Any) -> bool:
     """True when `v` is None or a dict or list holding a None anywhere below."""
@@ -534,6 +540,11 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
             v = cfg.get(k)
             if v in (None, "", {}, []) or _has_unknown(v):
                 out.append({"field": f"config.{k}.{arm}", "problem": "missing or unknown in the recorded configuration"})
+            elif k == "kernel_sha256" and not (isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)):  # a digest, not a name
+                out.append({"field": f"config.kernel_sha256.{arm}", "problem": "not a sha256 hex digest"})
+        for k in OPTION_CONFIG:  # "neither arm said" is not "the two arms agreed", and a missing home_mount would
+            if k not in cfg:     # also hide an unhashed host input from the --home-mount/--extra-blk refusal below
+                out.append({"field": f"config.{k}.{arm}", "problem": "the report does not record this option"})
         if not isinstance(cfg.get("cmd"), str) and cfg.get("cmd") is not None:  # the runner writes the command as one string
             out.append({"field": f"config.cmd.{arm}", "problem": "not a string (the runner never writes this)"})
         rom, rom_hash = cfg.get("romfile"), cfg.get("romfile_sha256")
