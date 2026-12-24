@@ -10638,8 +10638,8 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
 
     // NVOS32_TYPE_IMAGE (kind=0) in VRAM with COMPR_ANY gets `0x08` (`GENERIC_MEMORY_COMPRESSIBLE`)
-    // on Turing+ (uncompressed `0x06` when COMPR_NONE), while system memory (`LOCATION_PCI`,
-    // attr bit 25) preserves `0x00` (PITCH).
+    // on Turing+ (uncompressed `0x06` when COMPR_NONE). System memory (`LOCATION_PCI`,
+    // attr bit 25) is never compressed and gets `0x06`.
     let mut color_vid = [0u8; 0xb8];
     color_vid[0..4].copy_from_slice(&uclient.to_le_bytes());
     color_vid[4..8].copy_from_slice(&0x101u32.to_le_bytes());
@@ -10687,7 +10687,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     assert_eq!(u32::from_le_bytes(sys_mem[20..24].try_into().unwrap()), 0);
     assert_eq!(
         u32::from_le_bytes(sys_mem[0x3c..0x40].try_into().unwrap()),
-        0x00
+        0x06
     );
 
     // Dynamic `0x57` MAP_MEMORY_DMA VA allocation must never collide on `handle & 0x3ff`
