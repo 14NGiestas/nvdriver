@@ -2099,8 +2099,12 @@ impl LiveGspSession {
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
+            let dma_quiesced = engine_stopped && dma_closed;
+            if !dma_quiesced {
+                NATIVE_DMA_QUARANTINE.record(self.gpu_id);
+            }
             if was_active {
-                unsafe { crate::rmapi_node::on_gsp_gpu_teardown(self.gpu_id) };
+                unsafe { crate::rmapi_node::on_gsp_gpu_teardown(self.gpu_id, dma_quiesced) };
             }
             self.clear_subdevices();
         }
@@ -2131,7 +2135,8 @@ impl LiveGspSession {
         #[cfg(not(nv_rs_edu_guest))]
         {
             if was_active {
-                unsafe { crate::rmapi_node::on_gsp_gpu_teardown(self.gpu_id) };
+                NATIVE_DMA_QUARANTINE.record(self.gpu_id);
+                unsafe { crate::rmapi_node::on_gsp_gpu_teardown(self.gpu_id, false) };
             }
             self.clear_subdevices();
         }
