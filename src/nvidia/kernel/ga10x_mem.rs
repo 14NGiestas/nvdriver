@@ -2052,7 +2052,7 @@ impl Ga10xMem {
     }
 
     /// [`Self::map_pt_wc`] for the top of an area above BAR1, after a word went both ways through the
-    /// slot. Without the window page tables stay in system memory.
+    /// slot. Without the window UVM page tables stay in system memory, and a VA space's tables in the rest of the area.
     #[inline(never)]
     fn map_pt_slot(&mut self, floor: u64, bar1_va: u64) {
         let Some(page) = self.alloc_top(0x1000, 0x1000) else {
@@ -2309,9 +2309,15 @@ impl Ga10xMem {
         Ok(page)
     }
 
+    /// A zeroed table for `root`, recorded in its list. It comes from [`Self::pt_window`] while that has a free page,
+    /// else from the rest of the area: on a card whose BAR1 does not reach the area, a table outside the window is
+    /// read and written through the BAR0 window, which costs several register accesses for each entry.
     #[inline(never)]
     fn alloc_vas_page(&mut self, root: u64) -> Option<u64> {
-        let p = self.alloc(0x1000, 0x1000)?;
+        let p = match self.alloc_pt() {
+            Some(p) => p,
+            None => self.alloc(0x1000, 0x1000)?,
+        };
         self.record_or_free_vas_page(root, p).ok()
     }
 
@@ -3638,6 +3644,15 @@ mod tests {
         for i in 0..5 {
             assert_eq!(fw::rd32(&params, 0x28 + 24 * i + 16), Ok(4));
         }
+
+        // A VA space's tables come from the window while it has a free page, then from the rest of the area.
+        mem.pt_wc = true;
+        mem.pt_wc_floor = top - (2 << 12);
+        assert_eq!(mem.alloc_vas_page(root), Some(top - 0x1000));
+        assert_eq!(mem.alloc_vas_page(root), Some(top - 0x2000));
+        let rest = mem.alloc_vas_page(root).expect("a page below the window");
+        assert!(rest < top - (2 << 12));
+        mem.pt_wc = false;
 
         // Map a 4 KiB coherent sysmem page in the v3 page tree and verify PDE + PTE via probe4k.
         let va = 0x1000_0000u64;
