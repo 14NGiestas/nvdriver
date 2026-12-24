@@ -1531,10 +1531,10 @@ pub fn program_cwd_floorsweep_gm107<I: Io>(io: &mut I, regions: &GoldenRegions<'
         io.write32(0x40_64d0 + i * 4, if i == 0 { 1 } else { 0 });
     }
     io.write32(0x40_6500, 0);
-    io.write32(
-        CWD_FS,
-        (u32::from(regions.tpc_count) << 8) | u32::from(regions.gpc_count),
-    );
+    let tpc_gpc = (u32::from(regions.tpc_count) << 8) | u32::from(regions.gpc_count);
+    io.write32(CWD_FS, tpc_gpc);
+    // Stock patches 0x418bb8 with the TPC/GPC total (GM107: 0x501 for 5 TPCs / 1 GPC).
+    io.write32(0x41_8bb8, tpc_gpc);
     if regions.tpc_count > 0 && regions.tpc_count < 32 {
         io.write32(0x40_41c4, (1u32 << regions.tpc_count) - 1);
     }
@@ -3117,8 +3117,8 @@ mod tests {
             NvStatus::OK
         );
         // 3 TPCs x 3 writes, 4 CWD + 4 PD GPC/TPC words, 8 dist-skip words,
-        // 0x406500, CWD_FS, the TPC mask, one CWD SM word and 16 inverse words.
-        assert_eq!(gr.writes.len(), 9 + 8 + 8 + 1 + 1 + 1 + 1 + 16);
+        // 0x406500, CWD_FS, 0x418bb8, the TPC mask, one CWD SM word and 16 inverse words.
+        assert_eq!(gr.writes.len(), 9 + 8 + 8 + 1 + 1 + 1 + 1 + 1 + 16);
         let tpc_bases = [
             GPC_UNICAST_BASE + TPC_IN_GPC_BASE,
             GPC_UNICAST_BASE + TPC_IN_GPC_BASE + TPC_STRIDE,
