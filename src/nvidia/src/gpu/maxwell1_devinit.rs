@@ -85,22 +85,23 @@ pub fn find_bit_entry(rom: &[u8], id: u8) -> Option<BitEntry> {
 }
 
 /// Parses `BIT 'I'` (`0x49`) table pointers from `rom`.
-pub fn parse_init_tables(rom: &[u8]) -> Option<InitTables> {
-    let bit_i = find_bit_entry(rom, b'I')?;
+pub fn parse_init_tables(rom: &[u8]) -> Result<InitTables, ExecError> {
+    let bit_i = find_bit_entry(rom, b'I').ok_or(ExecError::MissingBitI)?;
     let base = usize::from(bit_i.offset);
     let len = usize::from(bit_i.length);
     if len < 2 {
-        return None;
+        return Err(ExecError::MissingBitI);
     }
-    let script_table = rd16(rom, base)?;
-    let ptr_at = |rel: usize| -> Option<u16> {
+    let script_table = rd16(rom, base).ok_or(ExecError::Truncated(base as u16))?;
+    let ptr_at = |rel: usize| -> Result<u16, ExecError> {
         if len >= rel + 2 {
-            rd16(rom, base + rel)
+            let off = base + rel;
+            rd16(rom, off).ok_or(ExecError::Truncated(off as u16))
         } else {
-            Some(0)
+            Ok(0)
         }
     };
-    Some(InitTables {
+    Ok(InitTables {
         offset: bit_i.offset,
         length: bit_i.length,
         script_table,
@@ -131,7 +132,8 @@ pub fn ramcfg_index(rom: &[u8], strap: u8) -> Result<u8, ExecError> {
     let off = usize::from(bit_m.offset);
     let mut xlat = 0u16;
     if bit_m.version == 1 && bit_m.length >= 5 {
-        xlat = rd16(rom, off + 3).unwrap_or(0);
+        let xlat_off = off + 3;
+        xlat = rd16(rom, xlat_off).ok_or(ExecError::Truncated(xlat_off as u16))?;
     } else if bit_m.version == 2 && bit_m.length >= 3 {
         if bit_m.length >= 7 {
             // A nonzero pointer declares a strap table: an unreadable pointer or
@@ -167,7 +169,8 @@ pub fn ramcfg_index(rom: &[u8], strap: u8) -> Result<u8, ExecError> {
                 }
             }
         }
-        xlat = rd16(rom, off + 1).unwrap_or(0);
+        let xlat_off = off + 1;
+        xlat = rd16(rom, xlat_off).ok_or(ExecError::Truncated(xlat_off as u16))?;
     }
     if xlat != 0 {
         let idx_off = usize::from(xlat) + usize::from(strap);
@@ -177,17 +180,18 @@ pub fn ramcfg_index(rom: &[u8], strap: u8) -> Result<u8, ExecError> {
     }
 }
 
-pub fn ramcfg_count(rom: &[u8]) -> u8 {
+pub fn ramcfg_count(rom: &[u8]) -> Result<u8, ExecError> {
     let Some(bit_m) = find_bit_entry(rom, b'M') else {
-        return 0;
+        return Ok(0);
     };
     let off = usize::from(bit_m.offset);
     if bit_m.version == 1 && bit_m.length >= 5 {
-        rd8(rom, off + 2).unwrap_or(0)
+        let count_off = off + 2;
+        rd8(rom, count_off).ok_or(ExecError::Truncated(count_off as u16))
     } else if bit_m.version == 2 && bit_m.length >= 3 {
-        rd8(rom, off).unwrap_or(0)
+        rd8(rom, off).ok_or(ExecError::Truncated(off as u16))
     } else {
-        0
+        Ok(0)
     }
 }
 
@@ -635,7 +639,7 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     let incr = rd8(self.rom, off + 5).ok_or(ExecError::Truncated(off as u16))?;
                     let num = rd8(self.rom, off + 6).ok_or(ExecError::Truncated(off as u16))?;
                     off += 7;
-                    let count = ramcfg_count(self.rom);
+                    let count = ramcfg_count(self.rom)?;
                     let index = if self.is_exec() {
                         let idx = self.ram_restrict()?;
                         if idx >= count {
@@ -772,7 +776,7 @@ impl<'a, I: Io> ExecCtx<'a, I> {
 
 /// Executes all `BIT 'I'` init scripts (plus `extra_script`) in `rom`.
 pub fn exec_post(rom: &[u8], io: &mut impl Io) -> Result<usize, ExecError> {
-    let tables = parse_init_tables(rom).ok_or(ExecError::MissingBitI)?;
+    let tables = parse_init_tables(rom)?;
     let mut ctx = ExecCtx {
         rom,
         tables,
@@ -957,7 +961,7 @@ mod tests {
         rom[0x87] = 0x50;
         rom[0x88] = 0x02;
 
-        assert_eq!(ramcfg_count(&rom), 8);
+        assert_eq!(ramcfg_count(&rom).unwrap(), 8);
         assert_eq!(ramcfg_index(&rom, 5), Ok(2));
         assert_eq!(ramcfg_index(&rom, 3), Ok(1));
         assert_eq!(
