@@ -37,7 +37,9 @@ unsafe extern "C" {
 const CHIDS: usize = 2048;
 const MAX_CHAN: usize = CHIDS;
 // gpu_nice can track every channel and channel group of one GPU, so none of them is left without a policy.
-// A CUDA context takes 16 channels in 3 groups, so 256 groups are enough for 85 contexts.
+// A CUDA context takes 16 channels in 3 groups, and more while it starts: 512 groups are enough for the 128 contexts
+// that the channel IDs allow. NVIDIA's limit is GSP-RM's group IDs; past ours, the alloc fails as there
+// (`NV_ERR_NO_FREE_FIFOS`, `kfifoChidMgrAllocChannelGroupHwID_IMPL`).
 const MAX_TSG: usize = nv_rs_core::gpu_nice::MAX_TRACKED_TSGS;
 const _: () = assert!(MAX_CHAN <= nv_rs_core::gpu_nice::MAX_TRACKED_CHANNELS);
 // every channel of the GPU fits in UVM's fault-handler instance table (`uvm_r620`), so a registration is never refused
@@ -75,19 +77,42 @@ const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
 const ST_INVALID_CHANNEL: u32 = nv_rs_core::rmapi::status::INVALID_CHANNEL.0;
 const ST_INVALID_STATE: u32 = 0x40;
+const ST_NO_FREE_FIFOS: u32 = nv_rs_core::rmapi::status::NO_FREE_FIFOS.0;
 const ST_NOT_SUPPORTED: u32 = 0x56;
 pub(crate) const ST_OBJECT_NOT_FOUND: u32 = 0x57;
 const ST_OUT_OF_RANGE: u32 = 0x5b;
 
 /// Reserved high-VA region inside the 40-bit GR VA range (`960 GiB .. 1020 GiB`) for
 /// kernel-mapped GR context buffers (global buffers at `KERNEL_CTX_VA_START`, per-TSG buffers
-/// indexed by TSG slot at `KERNEL_CTX_TSG_VA_BASE`). Must stay within 40 bits because GR
+/// indexed by TSG slot from `KERNEL_CTX_TSG_VA_BASE`, [`tsg_ctx_va`]). Must stay within 40 bits because GR
 /// context-buffer registers truncate VAs to 40 bits, and stops below `0xff_0000_0000` so
 /// userspace (`libnvidia-eglcore.so`) can still reserve the top-of-40-bit guard page at
 /// `0x0000_00ff_ffff_0000`.
 pub(crate) const KERNEL_CTX_VA_START: u64 = 0x0000_00f0_0000_0000;
 pub(crate) const KERNEL_CTX_TSG_VA_BASE: u64 = 0x0000_00f1_0000_0000;
 pub(crate) const KERNEL_CTX_VA_END: u64 = 0x0000_00fe_ffff_ffff;
+/// The per-TSG context buffers of one TSG slot: three buffers 32 MiB apart.
+const TSG_CTX_VA_STRIDE: u64 = 0x0600_0000;
+/// TSG slots below this have their buffers between `KERNEL_CTX_TSG_VA_BASE` and the Falcon context VAs, the rest above
+/// those, from [`KERNEL_CTX_TSG_VA_HIGH`].
+const TSG_CTX_VA_LOW_SLOTS: usize = 256;
+const KERNEL_CTX_TSG_VA_HIGH: u64 = 0x0000_00f9_0000_0000;
+const _: () = assert!(KERNEL_CTX_TSG_VA_BASE + TSG_CTX_VA_LOW_SLOTS as u64 * TSG_CTX_VA_STRIDE <= FLCN_CTX_VA_BASE);
+const _: () = assert!(FLCN_CTX_VA_BASE + CHIDS as u64 * FLCN_CTX_VA_STRIDE <= KERNEL_CTX_TSG_VA_HIGH);
+const _: () = assert!(
+    KERNEL_CTX_TSG_VA_HIGH + (MAX_TSG - TSG_CTX_VA_LOW_SLOTS) as u64 * TSG_CTX_VA_STRIDE <= KERNEL_CTX_VA_END + 1
+);
+
+/// The kernel VA of per-TSG context buffer `id` (0, 1 or 2) of TSG slot `slot`. The slots of the first 256 keep the VAs
+/// they always had.
+const fn tsg_ctx_va(slot: usize, id: u16) -> u64 {
+    let base = if slot < TSG_CTX_VA_LOW_SLOTS {
+        KERNEL_CTX_TSG_VA_BASE + slot as u64 * TSG_CTX_VA_STRIDE
+    } else {
+        KERNEL_CTX_TSG_VA_HIGH + (slot - TSG_CTX_VA_LOW_SLOTS) as u64 * TSG_CTX_VA_STRIDE
+    };
+    base + id as u64 * (TSG_CTX_VA_STRIDE / 3)
+}
 
 #[derive(Clone, Copy)]
 struct Tsg {
@@ -1892,7 +1917,9 @@ pub(crate) fn tsg_alloc(
     if g.objs.tsg(client, object).is_some() {
         return Ok(ST_INSERT_DUPLICATE_NAME);
     }
-    let slot = g.objs.free_tsg_slot().ok_or(ENOSPC)?;
+    let Some(slot) = g.objs.free_tsg_slot() else {
+        return Ok(ST_NO_FREE_FIFOS);
+    };
     let size = match g.ce_mthd_buf_size_status()? {
         Ok(sz) => sz,
         Err(st) => {
@@ -2865,7 +2892,9 @@ pub(crate) fn gr_object_alloc(
     let ch_vas = g.objs.chan[c].vas;
     let t = if tsg_handle == 0 {
         let implicit_tsg = 0x5a00_0000u32 | (g.objs.chan[c].chid & 0xfff);
-        let ts = g.objs.free_tsg_slot().ok_or(ENOSPC)?;
+        let Some(ts) = g.objs.free_tsg_slot() else {
+            return Ok(ST_NO_FREE_FIFOS);
+        };
         let lt = &mut g.objs.tsg[ts];
         lt.client = client;
         lt.handle = implicit_tsg;
@@ -2962,10 +2991,7 @@ pub(crate) fn gr_object_alloc(
             const STRIDE: u64 = 0x0200_0000;
             // the attribute CB of a GB205 is 50 MiB, and must be aligned to its size
             const GLOBAL_STRIDE: u64 = 0x1000_0000;
-            const TSG_STRIDE: u64 = 0x0600_0000;
-            // every channel group's buffers stay below the Falcon context VAs
-            const _: () =
-                assert!(KERNEL_CTX_TSG_VA_BASE + MAX_TSG as u64 * TSG_STRIDE <= FLCN_CTX_VA_BASE);
+            const _: () = assert!(TSG_CTX_VA_STRIDE == 3 * STRIDE);
             mapped_root = root;
             let privileged = g.objs.chan[c].privileged;
             for (slot_idx, &id) in IDS.iter().enumerate() {
@@ -2999,7 +3025,7 @@ pub(crate) fn gr_object_alloc(
                 let va = if !mapped {
                     0
                 } else if id < 3 {
-                    KERNEL_CTX_TSG_VA_BASE + (t as u64) * TSG_STRIDE + u64::from(id) * STRIDE
+                    tsg_ctx_va(t, id)
                 } else {
                     KERNEL_CTX_VA_START + (slot_idx as u64) * GLOBAL_STRIDE
                 };
@@ -8093,6 +8119,47 @@ pub(crate) mod tests {
     }
 
     /// Puts a channel group with one mapped page of GR backing into TSG slot 0 and returns the page.
+    #[test]
+    fn tsg_context_vas_keep_the_first_256_slots_and_put_the_rest_above_the_falcon_contexts() {
+        // the first 256 slots: where they always were, below the Falcon context VAs
+        assert_eq!(tsg_ctx_va(0, 0), KERNEL_CTX_TSG_VA_BASE);
+        assert_eq!(tsg_ctx_va(1, 2), KERNEL_CTX_TSG_VA_BASE + 0x0600_0000 + 2 * 0x0200_0000);
+        assert!(tsg_ctx_va(255, 2) + 0x0200_0000 <= FLCN_CTX_VA_BASE);
+        // the rest above the last channel's Falcon context, and below the end of the kernel's VA region
+        assert_eq!(tsg_ctx_va(256, 0), KERNEL_CTX_TSG_VA_HIGH);
+        assert!(FLCN_CTX_VA_BASE + (CHIDS as u64) * FLCN_CTX_VA_STRIDE <= tsg_ctx_va(256, 0));
+        assert_eq!(tsg_ctx_va(MAX_TSG - 1, 2) + 0x0200_0000 - 1, KERNEL_CTX_VA_END);
+        // no two buffers of any two slots overlap
+        let mut last_end = 0;
+        for slot in 0..MAX_TSG {
+            for id in 0..3 {
+                let va = tsg_ctx_va(slot, id);
+                assert!(va >= last_end, "slot {slot} buffer {id}");
+                last_end = va + 0x0200_0000;
+            }
+        }
+    }
+
+    #[test]
+    fn a_tsg_past_the_last_slot_is_refused_as_stock_refuses_one_past_the_last_group_id() {
+        with_ram_backed_test_gpu(0x5a3, 0x800_0000, 128, false, |g| {
+            for slot in 0..MAX_TSG {
+                let t = &mut g.objs.tsg[slot];
+                t.client = 0xc1d0_5003;
+                t.handle = 0x5003_0000 + slot as u32;
+                g.objs.note_tsg_used(slot);
+            }
+            assert_eq!(g.objs.free_tsg_slot(), None);
+            let mut params = [0u8; 32];
+            // `kfifoChidMgrAllocChannelGroupHwID_IMPL`: NV_ERR_NO_FREE_FIFOS, not a broken state
+            assert_eq!(
+                tsg_alloc(g, 0xc1d0_5003, 0x5003_1000, 0x5003_2000, &mut params),
+                Ok(ST_NO_FREE_FIFOS)
+            );
+            assert_eq!(g.objs.tsg(0xc1d0_5003, 0x5003_2000), None);
+        });
+    }
+
     fn seed_tsg_with_gr_backing(g: &mut Ga10xGpu, client: u32, tsg: u32, vas: u32, root: u64) -> u64 {
         let pa = g.mem.alloc(0x1000, 0x1000).expect("alloc gr buf");
         let va = KERNEL_CTX_TSG_VA_BASE;
