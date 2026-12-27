@@ -6291,18 +6291,25 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
 }
 
 /// The `FB_GET_INFO_V2` indices the host answers without GSP-RM; [`patch_fb_info_v2_heap`] writes their values.
-/// `HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12 and `HEAP_FREE` 0x16 always, the BAR1 availability
-/// 0x1d/0x1f where [`bar1_stats`] has it, and `HEAP_RECLAIMABLE` 0x44 under a driver profile: 615.71.09 and later
-/// answer it on the CPU (`kern_mem_sys_ctrl.c:507`), 580.178.04 ends at 0x3b.
+/// `HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12, `VISTA_RESERVED_HEAP_SIZE` 0x15, `HEAP_FREE` 0x16 and
+/// `SUSPEND_RESUME_RSVD_SIZE` 0x29 always, the BAR1 availability 0x1d/0x1f where [`bar1_stats`] has it, and
+/// `HEAP_RECLAIMABLE` 0x44 under a driver profile: 615.71.09 and later answer it on the CPU
+/// (`kern_mem_sys_ctrl.c:507`), 580.178.04 ends at 0x3b.
 fn fb_info_host_indices(g: &Ga10xGpu) -> impl Fn(u32) -> bool + use<> {
     let (bar1, gmc) = (bar1_stats(g).is_some(), g.gmc());
     move |idx| match idx {
-        0x09 | 0x12 | 0x16 => true,
+        0x09 | 0x12 | 0x15 | 0x16 | 0x29 => true,
         0x1d | 0x1f => bar1,
         0x44 => gmc,
         _ => false,
     }
 }
+
+/// `NV2080_CTRL_FB_INFO_INDEX_SUSPEND_RESUME_RSVD_SIZE` (0x29) of a GSP client, in bytes.
+const FB_INFO_SUSPEND_RESUME_RSVD_GSP_CLIENT: u32 = 512 << 20;
+
+/// `NV2080_CTRL_FB_INFO_INDEX_VISTA_RESERVED_HEAP_SIZE` (0x15) of a stock CPU-RM with PMA, in KiB.
+const FB_INFO_PMA_UVM_RESERVE_KIB: u32 = 1 << 10;
 
 /// Overrides client-VRAM indices (`RAM_SIZE` 0x07 and `TOTAL_RAM_SIZE` 0x08 when capped,
 /// `HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12, `HEAP_FREE` 0x16) in a `0x2080_1303`
@@ -6334,6 +6341,15 @@ fn patch_fb_info_v2_heap(
             0x09 => needs_heap = true,
             0x12 | 0x16 => needs_free = true,
             0x1d | 0x1f => needs_bar1 = true,
+            // the stock CPU-RM's answer (`memmgrGetRsvdSizeForSr_GM107`, 580.178.04 and 620.85.02
+            // `mem_mgr_gm107.c`): 512 MiB on a GSP client whatever the FB size. GSP-RM, not a GSP client itself,
+            // answers 256 MiB below 31 GiB of FB.
+            0x29 => wr(params, 8 + i * 8, FB_INFO_SUSPEND_RESUME_RSVD_GSP_CLIENT),
+            // outside a MIG partition (as for the heap indices here) the stock CPU-RM with PMA answers only the UVM
+            // reserve, in KiB (`kern_mem_sys_ctrl.c` VISTA_RESERVED_HEAP_SIZE ->
+            // `memmgrCalcReservedFbSpaceForUVM_GM107`: 1 MiB). GSP-RM, which runs without PMA, answers its own
+            // reserved heap.
+            0x15 => wr(params, 8 + i * 8, FB_INFO_PMA_UVM_RESERVE_KIB),
             0x44 => {
                 // SAFETY: reads two counters
                 let pages = unsafe { nv_rs_rmapi_reclaimable_pool_pages() };
@@ -24007,6 +24023,11 @@ mod tests {
                 let mut alone = list(&[0x44]);
                 assert_eq!(ask(0x2080_1303, &mut alone, &mut []), (Some(0), 0));
                 assert_eq!(rd(&alone, 8), POOL_KIB);
+                // the suspend/resume reserve is the stock CPU-RM's 512 MiB of a GSP client, also without GSP-RM
+                // and so is the reserved heap, the 1 MiB UVM reserve of a stock CPU-RM with PMA
+                let mut sr = list(&[0x29, 0x44, 0x15]);
+                assert_eq!(ask(0x2080_1303, &mut sr, &mut []), (Some(0), 0));
+                assert_eq!([8, 16, 24].map(|at| rd(&sr, at)), [512 << 20, POOL_KIB, 0x400]);
                 let mut cuda = list(&[0x16, 0x44, 0x09, 0x10]);
                 assert_eq!(ask(0x2080_1303, &mut cuda, &mut []), (Some(0), 0));
                 assert_eq!(
