@@ -3806,6 +3806,23 @@ Existing entries keep their original numbers.
   `src/nvidia/kernel/rmapi_engine.rs` (`live_irq_unmask`).
 - **Status:** open.
 
+### SD-3462: unread faults of a stopped channel are dropped when the channel starts again
+
+- **Stock**: `nvidia-uvm` 580.178.04 has no such step. It serves each replayable fault of a registered channel, also if that
+  channel was stopped and started again after the fault.
+- **nvdriver**: on GV100, when a channel starts again after a confirmed stop, its unread packets are taken out of the
+  buffer. One that `nvidia-uvm` would first try to serve (a missing page or page table, or an access that the page does
+  not allow) is dropped with a kernel log note of the count, also if its address was wrong. A fatal
+  one is reported without a channel.
+- **Why**: a packet names only the channel, not its run. Served later, a fatal one would stop the new run for a fault of the
+  old one. The stopped run no longer needs its pages, and the new run faults again on a page that it needs.
+- **Stock's likely reason**: Guess: serving such a fault maps a page and does no harm, so stock does not tell the runs apart.
+- **Suspect it when**: after a restart of a channel, the kernel log has the note `49520006`, or a bad access of the
+  stopped run that was still unread has no Xid 31.
+- **Code**: `src/nvidia/kernel/rmapi_engine.rs` (`end_mmu_faults`),
+  `src/nvidia/src/uvm/replayable_faults.rs` (`end_unread_ring_inst`).
+- **Status**: Open. Host tests only; not run on a card.
+
 ### SD-3312: only one handle of a copied channel group takes shares and channels
 
 - **Stock**: `kchangrpapiCopyConstruct_IMPL` (`_nv039886rm`) makes the copy of a channel group a reference to the same
