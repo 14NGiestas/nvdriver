@@ -1272,6 +1272,9 @@ void fixture_gsp_read_fails_once(u64 offset, int rc)
     gsp_read_fail_offset = offset;
     gsp_read_fail_rc = rc;
 }
+/* The GPU's DMA is revoked right after the next read of this register (`fixture_gsp_read_loses_gpu`). */
+static u64 gsp_read_loss_offset;
+void fixture_gsp_read_loses_gpu(u64 offset) { gsp_read_loss_offset = offset; }
 static bool tlb_inv_stuck;
 static unsigned gsp_reg_count;
 static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
@@ -1511,6 +1514,10 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
     }
     *value = *gsp_reg(offset);
     log_access('r', offset, *value);
+    if (gsp_read_loss_offset && offset == gsp_read_loss_offset) {
+        gsp_read_loss_offset = 0;
+        fixture_suspend_dma_revoke(true);
+    }
     return 0;
 }
 /* The VF invalidate lock (pci_adapter.c): the unit tests run one thread on a fake adapter. */
