@@ -4918,11 +4918,29 @@ impl Ga10xGpu {
         let gr_ctx_bytes = fw::align_up(ctx[0], 0x1000)
             + fw::align_up(ctx[1], 0x1000)
             + fw::align_up(ctx[2], 0x1000);
+        // the stock CPU-RM's reserved heap where it is modeled: the default kernel-side area withholds the same
+        // (stock divergence SD-177). The access map it includes is GSP-RM's answer; without one the area keeps its
+        // own sizing.
+        let usable = info.heap_limit.saturating_add(1).saturating_sub(info.heap_base);
+        let stock_extra = self
+            .boot_id()
+            .profile()
+            .and_then(|p| nv_rs_core::gpu::fb_heap_gmc::stock_extra_context(p.family, p.boot42_impl, usable));
+        let early_access_map = match stock_extra {
+            Some(_) if r580_pma => Some(r580_access_map),
+            Some(_) => self.user_register_access_map(&info).ok(),
+            None => None,
+        };
+        let stock_reserved_heap = match (stock_extra, early_access_map) {
+            (Some(extra), Some(map)) => nv_rs_core::gpu::fb_heap_gmc::reserved_heap(usable, map, extra),
+            _ => 0,
+        };
         let pool = crate::ga10x_mem::PoolFootprint {
             gr_global_bytes,
             gr_global_max_align,
             gr_ctx_bytes,
             has_display: !self.display_fused_off(),
+            stock_reserved_heap,
         };
         self.sys.open(self.pci, self.host_page_size)?;
         let zero_fb = !self.gsp.is_null()
@@ -4948,7 +4966,10 @@ impl Ga10xGpu {
             self.mem.pma_extra_context =
                 nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE;
         } else if has_pma {
-            self.mem.access_map = self.user_register_access_map(&info)?;
+            self.mem.access_map = match early_access_map {
+                Some(map) => map,
+                None => self.user_register_access_map(&info)?,
+            };
             self.mem.pma_extra_context =
                 if arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2) {
                     nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE

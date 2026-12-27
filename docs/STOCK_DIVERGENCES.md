@@ -1055,30 +1055,31 @@ Existing entries keep their original numbers.
   `freePmaMemory` at `0xe07b30`, else `0x20801301` index `0x16` at `0xe07a31`, KiB << 10, plus the usage at
   `0xe07a4f`). On an idle RTX 3090 stock reports a budget of 0x5e46e0000 [O].
 - **nvdriver:** `plan_internal_vram_split` places the kernel pool at the bottom of GSP-RM's heap when the BAR1 and
-  client-space checks allow it, otherwise at the top. `HEAP_FREE` and `freePmaMemory` are the client heap
-  (`[client_base, client_last]`) less what clients hold (`gsp_route::heap_info`). On the measured RTX 3090
-  (580 GSP-RM heap `[0x6040000, 0x5efadffff]`, 256 MiB BAR1, no decoded region table, so `HEAP_SIZE` is the client
-  heap too), bottom placement would leave less than 128 MiB of BAR1 for clients. The pool at the top is
-  126 MiB (0x7e00000 [HW]: 40 GR context
-  sets of 0x1ad000 = 66.9 MiB, `heap / 512` = 47.3 MiB for page tables, GR global buffers (0x8f5000 logged plus the
-  two access maps), 12 KiB BAR1 tables, 128 KiB display and scrubber, 2 MiB rounding) plus 896 KiB above it that the
-  2 MiB-aligned top leaves unused, 0x7ee0000 in all, against stock's 0x30000 + 0x5e40000 (94.4 MiB; the
-  RTX 3090's FB stats report a CPU-RM reserved heap of 0x5e40000 [O], matching the formula with a 512 KiB access
-  map). The client heap is 0x5e1bc0000, and the idle budget was 0x5e176f000 (0x451000 held by clients), 0x2f71000 below stock's. Of that, 0x2070000 is the larger carve, 0x451000 what our clients held, and the
-  remaining 0xab0000 is by how much stock's GSP-RM heap less its own idle PMA use is larger than our GSP-RM heap
-  (stock runs its own 620 GSP-RM; its region table and idle PMA use have not been recorded).
+  client-space checks allow it, otherwise at the top. Its headroom on a GPU whose stock reserved heap is modeled
+  (Ampere and Ada, `fb_heap_gmc::stock_extra_context`, with GSP-RM's user register access map) is that reserved heap
+  (`fb_heap_gmc::reserved_heap` for GSP-RM's heap); elsewhere, and for a desktop with the whole heap behind BAR1, it is
+  sized for a number of GR context sets plus `heap / 512` of page tables. On top of it the pool holds what only it
+  holds: the GR global buffers, BAR1 page tables, display instance memory and a margin. `HEAP_FREE` and
+  `freePmaMemory` are the client heap (`[client_base, client_last]`) less what clients hold (`gsp_route::heap_info`).
+  On the measured RTX 3090 (580 GSP-RM heap `[0x6040000, 0x5efadffff]`, 256 MiB BAR1, no decoded region table, so
+  `HEAP_SIZE` is the client heap too), bottom placement would leave less than 128 MiB of BAR1 for clients, so the pool
+  is at the top: 106 MiB, the modeled reserved heap 0x5e40000 (the stock value [O]) plus 0x9f5000 of GR global
+  buffers and their access maps, 12 KiB of BAR1 tables and 128 KiB of display and scrubber, rounded to 2 MiB. Before,
+  sized for 40 context sets of 0x1ad000 plus `heap / 512`, it was 126 MiB, and the idle Vulkan budget was 0x2f71000
+  below stock's: 0x2070000 of larger carve, 0x451000 held by our clients and 0xab0000 by which stock's 620 GSP-RM heap
+  less its idle PMA use is larger than our 580 GSP-RM heap. The carve is now 0x6a00000 against stock's 0x30000 +
+  0x5e40000. Contexts past what the pool holds take client-heap chunks (SD-102), which then count as used.
 - **Why:** the area holds the kernel side's page tables, instance blocks, USERD and context buffers in one bitmap
   allocator sized before any client exists; the context headroom is a fixed number of sets (SD-102 lends client-heap
   chunks when it is not enough). The memory is really withheld from clients, so reporting stock's larger free value
   would promise allocations the client heap cannot make.
 - **Stock's likely reason:** not applicable (stock sizes one reserved heap by formula and grows nothing from PMA).
-- **Suspect it when:** the Vulkan device-local budget, CUDA's free memory or `HEAP_FREE` of a GA10x GPU is tens of MiB
-  below stock's at idle, or nvidia-smi's "Reserved" is higher than stock's (485 MiB against 431 MiB on the RTX 3090 [O]). The area can
-  shrink to stock's reserved heap by sizing the context headroom as `memmgrGetMaxContextSize` does and leaving the rest
-  to SD-102's chunks, which then count as used as stock's PMA allocations do; that needs a desktop and dEQP run on a
-  256 MiB BAR1 card first.
-- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`plan_internal_vram_split`), `src/nvidia/kernel/gsp_route.rs`
-  (`heap_info`), comments `stock divergence SD-177`.
+- **Suspect it when:** the Vulkan device-local budget, CUDA's free memory or `HEAP_FREE` of a GA10x GPU is more than
+  about 12 MiB plus the GSP-RM heap difference below stock's at idle, nvidia-smi's "Reserved" is higher than stock's
+  by more than that, or a context-heavy workload lends chunks (SD-102) sooner than before.
+- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`plan_internal_vram_split`), `src/nvidia/src/gpu/fb_heap_gmc.rs`
+  (`stock_extra_context`, `reserved_heap`), `src/nvidia/kernel/ga10x.rs` (`stock_reserved_heap`),
+  `src/nvidia/kernel/gsp_route.rs` (`heap_info`), comments `stock divergence SD-177`.
 - **Status:** open.
 
 ## UVM
@@ -2987,7 +2988,8 @@ Existing entries keep their original numbers.
 - **nvdriver:** before a GR, 2D, inline-to-memory or media object, `rmapi_node::spill_top_up` lends the fixed
   kernel-side area 32 MiB, 2 MiB-aligned chunks of the client heap (at most 8, owned by internal client `KERNEL_SPILL`;
   above the BAR1 window when there is a free chunk there, else anywhere in the heap)
-  until two context sets would be placed. After such an object or a free (`spill_after_free`) it gives an empty chunk back
+  until two context sets would be placed. After such an object, a free or a file's close, whose clients are freed
+  (`spill_after_free`), it gives an empty chunk back
   once the area alone would place four; every chunk goes back when the session ends with GSP-RM confirmed stopped
   (`on_ga10x_dma_quiesced`: suspend, a runtime park) or with the GPU.
   `Ga10xMem::alloc_ctx` puts GR and falcon context buffers in a lent chunk first, and in the area only while it keeps

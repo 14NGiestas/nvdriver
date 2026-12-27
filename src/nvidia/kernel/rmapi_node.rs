@@ -14712,59 +14712,67 @@ static mut SPILL_BLOCK: [u8; nv_rs_core::rmapi::memory::PARAMS] =
 /// Lends `gpu_id`'s kernel-side area client-heap video memory until two context sets of `set` would be placed,
 /// and takes back empty chunks once the area alone would place four (stock divergence SD-102). Stock CPU-RM allocates those buffers from the whole FB
 /// heap (PMA), so a full area should not fail an allocation the heap can serve.
+/// Lending and returning a chunk allocate and free client memory, which reaches the GPU again (`ga10x::get`), so no
+/// reference to the GPU is held across them: the caller holds none, and each step here takes its own.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn spill_top_up(
-    node: &mut Node,
-    g: &mut crate::ga10x::Ga10xGpu,
-    gpu_id: u32,
-    set: [u64; 3],
-) {
+pub(crate) fn spill_top_up(node: &mut Node, gpu_id: u32, set: [u64; 3]) {
     // room for two context sets before the object, and a chunk goes back only once the area alone holds four
     let two: [u64; 6] = core::array::from_fn(|i| set[i % 3]);
     let want = two.iter().fold(0u64, |a, &b| a.saturating_add(b));
-    while g.mem.spill_wanted(&two) {
-        let (base, token) = match spill_lend(node, g, gpu_id) {
+    while crate::ga10x::get(gpu_id).is_some_and(|g| g.mem.spill_wanted(&two)) {
+        let (base, token) = match spill_lend(node, gpu_id) {
             Ok(lent) => lent,
             Err(why) => {
-                spill_refused(g, why, want);
+                spill_refused(gpu_id, why, want);
                 break;
             }
         };
-        if !g.mem.spill_add(base, token) {
+        if !crate::ga10x::get(gpu_id).is_some_and(|g| g.mem.spill_add(base, token)) {
             spill_return(node, gpu_id, token);
-            spill_refused(g, 7, want);
+            spill_refused(gpu_id, 7, want);
             break;
         }
     }
-    spill_take_back(node, g, gpu_id, set);
+    spill_take_back(node, gpu_id, set);
 }
 
-/// Gives back `gpu_id`'s empty lent chunks once its area alone would place four context sets of `set`.
+/// Gives back `gpu_id`'s empty lent chunks once its area alone would place four context sets of `set`. The GPU is
+/// borrowed only to pick each chunk, not while [`spill_return`] frees it.
 #[cfg(not(nv_rs_edu_guest))]
-fn spill_take_back(node: &mut Node, g: &mut crate::ga10x::Ga10xGpu, gpu_id: u32, set: [u64; 3]) {
+fn spill_take_back(node: &mut Node, gpu_id: u32, set: [u64; 3]) {
     let four: [u64; 12] = core::array::from_fn(|i| set[i % 3]);
-    while let Some(token) = g.mem.spill_take_empty(&four) {
+    while let Some(token) = crate::ga10x::get(gpu_id).and_then(|g| g.mem.spill_take_empty(&four)) {
         spill_return(node, gpu_id, token);
     }
 }
 
-/// After a confirmed RM_FREE, which may have emptied a lent chunk: [`spill_take_back`] on every GA10x GPU with chunks
-/// lent, so an idle session does not keep them. The caller holds the RM API node's lock.
+/// After a confirmed RM_FREE or a file's close (its clients freed), which may have emptied a lent chunk:
+/// [`spill_take_back`] on every GA10x GPU with chunks lent, so an idle session does not keep them. The GPUs are
+/// listed first and the chunks returned after, outside [`crate::ga10x::each_active`]'s borrow. The caller holds the RM
+/// API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn spill_after_free(node: &mut Node) {
+    let mut lent = [(0u32, [0u64; 3]); crate::ga10x::MAX_GPUS];
+    let mut n = 0;
     crate::ga10x::each_active(|g| {
-        if g.mem.any_lent() {
-            let (gpu_id, set) = (g.gpu_id, g.ctx_sizes());
-            spill_take_back(node, g, gpu_id, set);
+        if g.mem.any_lent() && n < lent.len() {
+            lent[n] = (g.gpu_id, g.ctx_sizes());
+            n += 1;
         }
     });
+    for &(gpu_id, set) in &lent[..n] {
+        spill_take_back(node, gpu_id, set);
+    }
 }
 
 /// Logs why a chunk could not be lent, once per reason in a row: 1 no client heap, 2 grant refused, 3 misaligned or
 /// short grant, 4 no handle, 5 insert failed, 6 no free lent slot, 7 the area refused the base.
 #[cfg(not(nv_rs_edu_guest))]
-fn spill_refused(g: &crate::ga10x::Ga10xGpu, why: u32, want: u64) {
+fn spill_refused(gpu_id: u32, why: u32, want: u64) {
     static LAST: AtomicU32 = AtomicU32::new(0);
+    let Some(g) = crate::ga10x::get(gpu_id) else {
+        return;
+    };
     if LAST.swap(why, Ordering::Relaxed) != why {
         crate::ga10x_gsp::error(
             g.mem.regs.0,
@@ -14781,14 +14789,19 @@ fn spill_refused(g: &crate::ga10x::Ga10xGpu, why: u32, want: u64) {
 /// (BAR1-visible memory stays with the clients that map it), else anywhere in the heap; its base and token.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn spill_lend(node: &mut Node, g: &crate::ga10x::Ga10xGpu, gpu_id: u32) -> Result<(u64, u64), u32> {
+fn spill_lend(node: &mut Node, gpu_id: u32) -> Result<(u64, u64), u32> {
     const CHUNK: u64 = crate::ga10x_mem::SPILL_CHUNK;
     const ALIGN: u64 = 0x20_0000;
-    let (base, last) = (g.mem.client_base, g.mem.client_last);
+    // the GPU is read here and after the grant, not held across it
+    let Some((base, last, bar1_mapped)) =
+        crate::ga10x::get(gpu_id).map(|g| (g.mem.client_base, g.mem.client_last, g.mem.bar1_mapped))
+    else {
+        return Err(1);
+    };
     if base > last {
         return Err(1);
     }
-    let above = g.mem.bar1_mapped.next_multiple_of(ALIGN).max(base);
+    let above = bar1_mapped.next_multiple_of(ALIGN).max(base);
     let region = nv_rs_core::rmapi::memory::VideoRegion {
         base: if above <= last && last - above + 1 >= CHUNK {
             above
@@ -14882,14 +14895,16 @@ fn spill_lend(node: &mut Node, g: &crate::ga10x::Ga10xGpu, gpu_id: u32) -> Resul
         return Err(if handle.is_none() { 4 } else { 5 });
     };
     *slot = (gpu_id, h);
-    crate::ga10x_gsp::note(
-        g.pci,
-        b"kernel-side video memory: lent a client-heap chunk (base, size, area in use)\0",
-        video.offset,
-        video.size,
-        g.mem.int_used,
-        0,
-    );
+    if let Some(g) = crate::ga10x::get(gpu_id) {
+        crate::ga10x_gsp::note(
+            g.pci,
+            b"kernel-side video memory: lent a client-heap chunk (base, size, area in use)\0",
+            video.offset,
+            video.size,
+            g.mem.int_used,
+            0,
+        );
+    }
     Ok((video.offset, u64::from(h)))
 }
 
@@ -17176,6 +17191,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 owner,
             ) as i32;
+            // a process that exits frees its contexts here, not by RM_FREE: a client-heap chunk they emptied goes
+            // back as after a free (`spill_after_free`, stock divergence SD-102), before RUSD shows the memory
+            spill_after_free(&mut *node);
             // the RUSD objects of the closed clients drop out of what GSP-RM polls, and RUSD's memory sections
             // show what their memory gave back
             crate::gsp_route::rusd_reconcile(&mut *node);
