@@ -19464,6 +19464,10 @@ fn resource_lock_control(
 }
 
 #[cfg(test)]
+#[path = "semsurf_poll_tests.rs"]
+mod semsurf_poll_tests;
+
+#[cfg(test)]
 mod waiter_tests {
     use super::*;
 
