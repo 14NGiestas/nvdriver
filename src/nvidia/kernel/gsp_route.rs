@@ -2833,6 +2833,38 @@ fn class_list_v2(g: &mut Ga10xGpu, client: u32, object: u32, v2: &mut [u8]) -> R
     r
 }
 
+#[inline(never)]
+fn project_580_classes(g: &Ga10xGpu, node: &Node, file_owner: u64, owner: u64, top: &[u8]) -> bool {
+    !g.gmc()
+        && !g.class_list_580
+        && owner != KERNEL_MODESET_OWNER
+        && rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED == 0
+        // A file with no record keeps the legacy answer even on a host
+        // advertising R620. Explicit releases other than R580 stay unchanged.
+        && node.explicit_major_for(file_owner, owner).is_none_or(|major| major == 580)
+}
+
+/// R580 on AD102 [O]: both device class-list controls omit GSP and OBJVMMU
+/// classes. Project only those unconditional CPU-RM removals, after storing
+/// the firmware reply in the shared cache (SD-60). No class is synthesized.
+#[inline(never)]
+fn project_ad102_class_list(g: &Ga10xGpu, params: &mut [u8]) {
+    use nv_rs_core::gpu::class_list_gmc::{ad10x_db_580, retain_580_firmware_class, CLASSLIST_MAX};
+    use nv_rs_core::gpu::gsp_split_turing::filter_counted_list;
+    let id = g.boot_id();
+    if id.architecture != 0x190
+        || id.implementation != 2
+        || params.len() != 4 + 4 * CLASSLIST_MAX
+        || rd(params, 0) as usize > CLASSLIST_MAX
+    {
+        return;
+    }
+    if let Some(db) = ad10x_db_580(id.implementation) {
+        let seen = g.engine_topology();
+        filter_counted_list(params, |class| retain_580_firmware_class(db, &seen, class));
+    }
+}
+
 /// GSP-RM's reply to `NV2080_CTRL_CMD_BUS_GET_INFO_V2` / `NV2080_CTRL_CMD_GPU_GET_INFO_V2` completed with the entries
 /// NVIDIA's kernel-side RM answers itself ([`cpu_rm_info`]: link capabilities, DMA flags, dma-buf capability), for
 /// either GSP-RM release. Every path that sends these controls (the controls themselves, their v1 forms and the R620
@@ -3938,7 +3970,8 @@ pub(crate) fn pre_for_file(
             wr(top, 28, ST_INVALID_ARGUMENT);
             return Some(0);
         }
-        return class_list_v1_gsp(g, client, object, top, params, nested);
+        let project = project_580_classes(g, node, file_owner, owner, top);
+        return class_list_v1_gsp(g, top, params, nested, project);
     }
     // Deprecated v1 GET_CAPS pointer controls on Device (0x80): NEVER forward raw user pointers
     // into GSP-RM (which would panic GSP RISC-V); translate through their inline V2 counterparts.
@@ -5032,7 +5065,7 @@ pub(crate) fn pre_for_file(
         return Some(0);
     }
     let Some(cache_key_before) = answer_from_cache(&g.rm_ctrl_cache, m.class, cmd, top, params) else {
-        r620_reply_on_580(node, file_owner, owner, g, m.class, cmd, top, params);
+        finish_reply_on_580(node, file_owner, owner, g, m.class, cmd, top, params);
         return Some(0);
     };
     if try_get_info_cached(g, m.class, cmd, params) {
@@ -5451,17 +5484,16 @@ pub(crate) fn pre_for_file(
         }
     }
     wr(top, 28, 0);
-    r620_reply_on_580(node, file_owner, owner, g, m.class, cmd, top, params);
+    finish_reply_on_580(node, file_owner, owner, g, m.class, cmd, top, params);
     Some(0)
 }
 
-/// A reply of 580 GSP-RM (cached or fresh, cache entries keep the 580 answer) to a control whose
-/// answer 620 GSP-RM computes differently, rewritten for a caller that negotiated R620 or later.
-/// Only `0x9096_0106` (`r620_translate::zbc_table_size_reply_r620`, stock divergence SD-127); a failed control is
-/// left alone. The version is the issuing file's explicit negotiation (`file_owner` first, then a registered
-/// target `owner`), never the driver's advertised one, so an unnegotiated caller keeps the 580 answer.
+/// Apply the issuing file's negotiated view to successful cached or fresh R580
+/// GSP replies. Keep the cache independent of the caller. AD102 class lists use
+/// the R580 CPU exclusions. R620 ZBC table sizes follow SD-127.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn r620_reply_on_580(
+fn finish_reply_on_580(
     node: &Node,
     file_owner: u64,
     owner: u64,
@@ -5471,11 +5503,18 @@ fn r620_reply_on_580(
     top: &[u8],
     params: &mut [u8],
 ) {
+    // Both cached and fresh V2 replies arrive here after the raw cache update.
+    if class == 0x80 && cmd == 0x0080_0292 && rd(top, 28) == 0 {
+        if project_580_classes(g, node, file_owner, owner, top) {
+            project_ad102_class_list(g, params);
+        }
+        return;
+    }
     let r620_caller = || node.userspace_from_r620_for(file_owner, owner);
     rewrite_r620_reply_on_580(r620_caller, g.gmc(), class, cmd, top, params);
 }
 
-/// [`r620_reply_on_580`] with the caller's version asked only for a control it rewrites.
+/// [`finish_reply_on_580`] with the caller's version asked only for a control it rewrites.
 fn rewrite_r620_reply_on_580(
     r620_caller: impl FnOnce() -> bool,
     gmc: bool,
@@ -5877,16 +5916,19 @@ fn bif_get_data_r620_on_580(userspace_major: impl FnOnce() -> Option<u32>, param
 #[inline(never)]
 fn class_list_v1_gsp(
     g: &mut Ga10xGpu,
-    client: u32,
-    object: u32,
     top: &mut [u8],
     params: &mut [u8],
     nested: &mut [u8],
+    project_classes: bool,
 ) -> Option<i32> {
     let v2 = scratch(804);
-    let r = class_list_v2(g, client, object, v2);
+    let object = rd(top, 4);
+    let r = class_list_v2(g, rd(top, 0), object, v2);
     if r != Ok(0) {
         return None;
+    }
+    if project_classes {
+        project_ad102_class_list(g, v2);
     }
     let total = (rd(v2, 0) as usize).min(200);
     let list_ptr = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
@@ -29061,6 +29103,105 @@ mod tests {
                 expected_ga100.bytes[0],
             ]
         );
+    }
+
+    #[test]
+    fn ad102_device_classes_project_live_and_cached_lists_per_caller() {
+        #[cfg(not(nv_rs_edu_guest))]
+        let _version = crate::rmapi_node::version_lock_tests::auto_version_for_test(b"620.85.02");
+        let gpu = 0x580c_a102;
+        let dev = 0x0080_a102;
+        let raw = [0x906f, 0xcbcc, 0xc58b, 0xc9b7, 0xc310, 0x95a1, 0x85b6, 0xbeef, 0x906f];
+        let filtered = [0x906f, 0xc9b7, 0x95a1, 0x85b6, 0xbeef, 0x906f];
+        let mut block = [0xcc; 804];
+        wr(&mut block, 0, raw.len() as u32);
+        for (i, &class) in raw.iter().enumerate() {
+            wr(&mut block, 4 + i * 4, class);
+        }
+        let reply = control_reply(0x0080_0292, 0, &block);
+        let replies = [(fw::function::GSP_RM_CONTROL, &reply[..])];
+        for boot42 in [0x1920_00a1, 0x1620_00a1, 0x1960_00a1] {
+            let mut node = Node::new();
+            crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, boot42);
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let mut malformed = block;
+                    wr(&mut malformed, 0, 201);
+                    let before = malformed;
+                    project_ad102_class_list(ga10x::get(gpu).unwrap(), &mut malformed);
+                    assert_eq!(malformed, before);
+
+                    let (quiet, r580, r595, r620) =
+                        (0xa102_0001, 0xa102_0580, 0xa102_0595, 0xa102_0620);
+                    for (owner, version) in [
+                        (r580, &b"580.178.04"[..]),
+                        (r595, b"595.44.02"),
+                        (r620, b"620.85.02"),
+                    ] {
+                        let mut request = [0u8; 72];
+                        request[8..8 + version.len()].copy_from_slice(version);
+                        assert_eq!(node.check_version_str(owner, &mut request), 0);
+                    }
+                    #[cfg(not(nv_rs_edu_guest))]
+                    {
+                        assert_eq!(node.negotiated_major(quiet), Some(620));
+                        let hinted = 0xa102_0002;
+                        assert_eq!(node.hint_caller_build_version(hinted, 42, b"620.85.02"), 0);
+                        let g = ga10x::get(gpu).unwrap();
+                        let project = |file, target| {
+                            project_580_classes(g, &node, file, target, &[0; 32])
+                        };
+                        assert!(!project(quiet, KERNEL_MODESET_OWNER));
+                        assert!(project(quiet, r580));
+                        assert!(!project(quiet, r620));
+                        assert!(project(r580, hinted));
+                        assert!(!project(hinted, r580));
+                    }
+
+                    // One firmware answer for every caller and both ABIs.
+                    for (client, owner, legacy) in [
+                        (0xc1e0_a102, quiet, true),
+                        (0xc1e6_a102, r620, false),
+                        (0xc1e5_a102, r580, true),
+                        (0xc1e7_a102, r595, false),
+                    ] {
+                        assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                        assert!(add(Mirror {
+                            gpu, owner, client, parent: client, object: dev, class: 0x80, ..EMPTY
+                        }));
+                        let expected = if boot42 == 0x1920_00a1 && legacy {
+                            &filtered[..]
+                        } else {
+                            &raw[..]
+                        };
+                        let mut ask = |cmd, params: &mut [u8], nested: &mut [u8]| {
+                            control_through_pre(&mut node, (client, owner), dev, cmd, params, nested)
+                        };
+                        for _ in 0..2 {
+                            let mut v2 = [0x55; 804];
+                            assert_eq!(ask(0x0080_0292, &mut v2, &mut []), (Some(0), 0));
+                            assert_eq!(rd(&v2, 0) as usize, expected.len());
+                            for (i, &class) in expected.iter().enumerate() {
+                                assert_eq!(rd(&v2, 4 + i * 4), class);
+                            }
+                            assert!(v2[4 + expected.len() * 4..].iter().all(|&b| b == 0));
+                        }
+                        let mut v1 = [0u8; 16];
+                        assert_eq!(ask(0x0080_0201, &mut v1, &mut []), (Some(0), 0));
+                        assert_eq!(rd(&v1, 0) as usize, expected.len());
+                        wr(&mut v1, 8, 0x1000);
+                        let mut nested = [0xa5; 40];
+                        assert_eq!(ask(0x0080_0201, &mut v1, &mut nested), (Some(0), 0));
+                        assert_eq!(rd64(&v1, 8), 0x1000);
+                        for (i, &class) in expected.iter().enumerate() {
+                            assert_eq!(rd(&nested, i * 4), class);
+                        }
+                        assert!(nested[expected.len() * 4..].iter().all(|&b| b == 0xa5));
+                        drop_client(gpu, client);
+                    }
+                })
+            });
+        }
     }
 
     #[test]
