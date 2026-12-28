@@ -2214,7 +2214,8 @@ Existing entries keep their original numbers.
   0. After the resume GSP-RM boots anew: OpenGL reports a guilty reset, CUDA returns an error, programs must start over.
   When such a program exits, UVM gives its memory back without an unmap or an `UNSET_PAGE_DIRECTORY`, which the new
   GSP-RM could not confirm (`SysmemPageTree::lost_and_stopped`); after a stop that was not confirmed it stays held.
-- **Why**: nothing saves GSP-RM's state or the video memory yet.
+- **Why**: only `sleep_save_vram` saves GSP-RM's state and the video memory, off by default and on few GPUs so far
+  (SD-190).
 - **Stock's likely reason**: users expect their programs to survive a sleep.
 - **Suspect it when**: a program loses its GPU context or stops with Xid 45 in its notifiers after a system sleep.
 - **Code**: `gsp_route::fail_channels`, `gsp_route::free_firmware_clients`, called by `Ga10xGpu::teardown`.
@@ -2229,7 +2230,8 @@ Existing entries keep their original numbers.
   The kernel's `power_supply_is_system_supplied()` decides what AC power is: a desktop counts, but before Linux 6.4 not
   one with a wireless mouse or keyboard whose battery the kernel lists.
   Unplugging it during the sleep changes nothing: the GPU then runs on the battery until the system wakes. Hibernation,
-  S3 and a sleep started on battery tear it down as before. The entry gate (SD-39) is closed for this sleep too. At resume GSP-RM must still run, or the GPU is torn down.
+  S3 and a sleep started on battery tear it down as before, unless `sleep_save_vram` saves it (SD-190). The entry gate
+  (SD-39) is closed for this sleep too. At resume GSP-RM must still run, or the GPU is torn down.
   If the GPU does not answer at all then, its DMA cannot be confirmed stopped: it is quarantined, and a later resume does
   not bring it back, even if it answers again. That takes a reboot.
   `s2idle_keep_gpu=2` drops both conditions, for a desktop whose compositor uses the GPU, and refuses S3 (`EBUSY`
@@ -2251,18 +2253,25 @@ Existing entries keep their original numbers.
   `src/nvidia/kernel/gsp_route.rs` (`pause_perf_boosts`, `resume_perf_boosts`).
 - **Status**: Open.
 
-### SD-190: `sleep_save_vram=1` saves all video memory during a suspend, only for a GPU that a CUDA program uses
+### SD-190: `sleep_save_vram` saves a GPU during a suspend only when it is set, with `1` only if a CUDA program uses it
 
 - **Stock**: 580.178.04 always keeps the programs' objects in a suspend. What of their video memory is saved follows
   `NVreg_PreserveVideoMemoryAllocations` (`kernel-open/nvidia/nv-reg.h`); only allocated memory is copied
   (`memmgrSavePowerMgmtState_KERNEL` in `mem_mgr_pwr_mgmt.c`). `nv_preempt_user_channels` in `kernel-open/nvidia/nv.c`
   revokes the programs' mappings and stops their channels at once, without a wait for running kernels.
-- **nvdriver**: by default a sleep ends the programs (SD-48). With `sleep_save_vram=1` (GB20x with the 580 GSP-RM) the
-  programs are paused, all video memory is copied to system memory, allocated or not, and GSP-RM saves itself. If any
-  step fails the GPU is torn down as before. A hibernation does the same, so its image has the saved memory in it: it
-  needs that much more swap space and time. One GPU at a time is saved, the first that
-  gets the memory for it before the programs are frozen.
-  A GPU without a CUDA program is torn down as before, also when a graphics program uses it, and so is every GPU while
+- **nvdriver**: by default a sleep ends the programs (SD-48). With `sleep_save_vram=1` (GB20x with the 580 GSP-RM, AD10x
+  with the 615 one) the programs are paused, their video memory and all of the kernel side's area are copied to system
+  memory, and GSP-RM saves itself. Free memory is left out, as in stock. The driver hands free memory out as zeroed, so
+  it queues the zero of the free heap again after the sleep. The system memory is reserved before the programs are
+  frozen, with room for 256 MiB that they allocate until then. When they allocate more, the sleep is refused with
+  `EBUSY` before any device suspends; the next one has room for it. That holds also when `s2idle_keep_gpu=1` would
+  leave the GPU on, as AC power can go before the GPU's turn. If any step fails the GPU is torn down as before. A
+  hibernation does the same, whatever `s2idle_keep_gpu` says, so its image has the saved memory in it: it needs that
+  much more swap space and time. One GPU at a time is saved, the first that gets the memory for it before the programs
+  are frozen. The GPUs with a CUDA program come first there, so with `2` a desktop's GPU does not take the place of
+  one that computes.
+  With `1`, a GPU without a CUDA program is torn down as before, also when a graphics program uses it; with `2` it is
+  saved whatever uses it. With either, a GPU is torn down while
   video memory is exported to another device as a dma-buf (RM exports; not the PRIME path of the DRM driver). A GPU
   with the replayable fault service (`uvm_r620_faults`) is not saved either: unless `s2idle_keep_gpu` keeps it powered, it
   is torn down. On resume or restore the driver opens the entry gate (SD-39) before user tasks run again.
@@ -2275,14 +2284,19 @@ Existing entries keep their original numbers.
   running kernel is interrupted, not even one that spins until its program's CPU side writes a flag.
   A restore that fails restarts the GPU without its programs. While an open of the diagnostic node holds the GPU
   that is refused, so it is tried again every 5 s and the programs stay blocked until then.
+  A GPU whose context buffers have outgrown the kernel side's area, so that it borrows memory of the client heap
+  (SD-102), is torn down instead of saved.
   A GPU that does not get quiet before the freeze, or is busy again after it, is torn down instead of saved. The page list of GSP-RM's own video memory
   has to fit four RPC records (about 127 MiB); a GPU with more is torn down too.
-- **Stock's likely reason** (a guess): it tracks every allocation, so it can copy less, and it has to serve systems with
-  less free memory than video memory.
-- **Why**: a program with a GPU VA space in UVM is what cannot start over by itself.
+- **Stock's likely reason** (a guess): a sleep must never cost a program its state.
+- **Why**: a program with a GPU VA space in UVM is what cannot start over by itself. A desktop session cannot either,
+  but its save is less tested, so it is a value of its own.
 - **Suspect it when**: a suspend fails or takes long with little free system memory, or a program computes wrong results
   after a sleep. A kernel of about 5 ms that the pause does interrupt never ends, with stock 580.196.07 neither.
 - **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_saved`), `src/nvidia/kernel/ga10x_scrub/sleep_copy.rs`.
+- **Seen on hardware**: AD102 with the 615.71.09 GSP-RM, 2026-12-27, suspend to RAM for 20 s: a CUDA program with
+  8.9 GiB of video memory, and (`2`) an X server with a GL program beside it went on with their data intact. The save
+  takes 0.6 s and the restore 0.9 s. Hibernation was not run there.
 - **Status**: Open.
 
 ### SD-311: Before FSP, GSP-RM that did not suspend is not saved
@@ -2293,8 +2307,8 @@ Existing entries keep their original numbers.
 - **nvdriver:** Booter Unload gets it only when the RPC succeeded (615: the request was sent) and the core reported that
   it is suspended. With 615 a report does not count when GSP-RM is marked fatal or the GPU is gone by the end of the
   same round; stock's `_kgspRpcDrainEvents` takes it before `_kgspRpcSanityCheck` looks. Otherwise the save fails and
-  the normal teardown follows. Only `gsp_sleep_selftest=1` reaches this so far, on Turing with 580 and on GA10x and
-  AD10x with 615.
+  the normal teardown follows. `sleep_save_vram` reaches this on AD10x with 615, and `gsp_sleep_selftest=1` there, on
+  GA10x with 615 and on Turing with 580.
 - **Why:** a state that GSP-RM did not finish must not be booted again.
 - **Stock's likely reason:** guess: it has no other way on once the system goes to sleep.
 - **Suspect it when:** a save fails with `GSP-RM did not save itself` where stock sleeps and resumes.
