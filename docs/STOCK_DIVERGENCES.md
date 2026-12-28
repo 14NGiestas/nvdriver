@@ -1082,6 +1082,10 @@ Existing entries keep their original numbers.
   below stock's: 0x2070000 of larger carve, 0x451000 held by our clients and 0xab0000 by which stock's 620 GSP-RM heap
   less its idle PMA use is larger than our 580 GSP-RM heap. The carve is now 0x6a00000 against stock's 0x30000 +
   0x5e40000. Contexts past what the pool holds take client-heap chunks (SD-102), which then count as used.
+  `FB_STATS_GET` (`0x2080132f`, 615+) reports stock's reservations, computed as the CPU-RM computes them, not the
+  pool's larger size. The pool keeps no owner per buffer, so what it has in use is one block of the last, unknown
+  owner in `cpuFbInfo.fbBlockInfo`, where stock lists its buffers by owner, and `reservedHeapFree` is stock's reserved
+  heap less that use, 0 once the pool holds more.
 - **Why:** the area holds the kernel side's page tables, instance blocks, USERD and context buffers in one bitmap
   allocator sized before any client exists; the context headroom is a fixed number of sets (SD-102 lends client-heap
   chunks when it is not enough). The memory is really withheld from clients, so reporting stock's larger free value
@@ -1089,10 +1093,12 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** not applicable (stock sizes one reserved heap by formula and grows nothing from PMA).
 - **Suspect it when:** the Vulkan device-local budget, CUDA's free memory or `HEAP_FREE` of a GA10x GPU is more than
   about 12 MiB plus the GSP-RM heap difference below stock's at idle, nvidia-smi's "Reserved" is higher than stock's
-  by more than that, or a context-heavy workload lends chunks (SD-102) sooner than before.
+  by more than that, a context-heavy workload lends chunks (SD-102) sooner than before, or a tool reads the CPU-RM's
+  video memory by owner.
 - **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`plan_internal_vram_split`), `src/nvidia/src/gpu/fb_heap_gmc.rs`
-  (`stock_extra_context`, `reserved_heap`), `src/nvidia/kernel/ga10x.rs` (`stock_reserved_heap`),
-  `src/nvidia/kernel/gsp_route.rs` (`heap_info`), comments `stock divergence SD-177`.
+  (`stock_extra_context`, `reserved_heap`, `FbStats`), `src/nvidia/kernel/ga10x.rs` (`stock_reserved_heap`),
+  `src/nvidia/kernel/ga10x_mem.rs` (`fb_stats`), `src/nvidia/kernel/gsp_route.rs` (`heap_info`), comments
+  `stock divergence SD-177`.
 - **Status:** open.
 
 ## UVM
@@ -4818,9 +4824,14 @@ Existing entries keep their original numbers.
   free = total first), then at the end of each escape, close or GPU release that changed video memory, and of each
   allocation and free the kernel side makes for itself outside an escape (a modeset scanout buffer, an HMM root),
   instead of inside each allocation and free. A section already published with the same values is not written again.
-  A GPU without a dynamic window (a ReBAR GPU on 1:1 static BAR1) gets no `bar1MemoryInfo`: stock's static-BAR1
-  formula (VA free plus the static map's size less the PMA memory in use) is not modelled, the section keeps
-  timestamp 0, and 620 userspace tries its read 100,000 times before it falls back to `FB_GET_INFO`.
+  A GPU whose static BAR1 covers all client video memory (ReBAR) answers stock's static-BAR1 formula, the aperture's
+  free VA plus the static map's size less the video memory in use (`gpu::static_bar1_stats`); its `bar1MemoryInfo` is
+  written with `pmaMemoryInfo`. Stock also has mappings outside the static one (the console, buffers of another kind
+  in pages below 2 MiB) and counts them; nvdriver maps everything through the static one. On an RTX 4090 with
+  615.71.09 they came to less than 1.4 MiB in two recordings and to 4.5 to 5.6 MiB in eight others (from
+  `nvidia-smi -q`, which shows whole MiB). A static BAR1 that does not cover the client memory gets no
+  `bar1MemoryInfo`: the section keeps timestamp 0, and 620 userspace tries its read 100,000 times before it falls back
+  to `FB_GET_INFO`.
 - **Why:** 620.85.02's Vulkan budget (`libnvidia-glcore`, the function at `0xac1860`) counts `bar1Size -
   bar1AvailSize` as the BAR1 heap's usage and gives it a budget of the heap size less that usage less a reserve.
   With the prefix counted, usage started at 106 MiB, and after a second device's mappings the budget fell to the
@@ -4830,10 +4841,11 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a program maps more device-local host-visible memory than the window has room for while
   `BAR1_AVAIL_SIZE` or the Vulkan budget still shows space (the values can claim up to `static_end` - 2688 KiB more
   than the window can map; the map then fails with `NV_ERR_NO_MEMORY`, as a full BAR1 does on stock); nvidia-smi's
-  BAR1 use differs from stock on a GA10x GPU; a ReBAR GPU's BAR1 budget queries are slow.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`bar1_stats`), `src/nvidia/src/rmapi/rusd.rs` (`write_section`),
-  `src/nvidia/kernel/gsp_route.rs` (`bar1_stats`, `rusd_write_bar1`, `rusd_write_pma`, `rusd_mem_refresh`),
-  comments `stock divergence SD-161`.
+  BAR1 use differs from stock on a GA10x GPU by more than those mappings.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`bar1_stats`, `static_bar1_stats`),
+  `src/nvidia/src/rmapi/rusd.rs` (`write_section`),
+  `src/nvidia/kernel/gsp_route.rs` (`static_bar1`, `bar1_stats`, `rusd_write_bar1`, `rusd_write_pma`,
+  `rusd_mem_refresh`), comments `stock divergence SD-161`.
 
 ### SD-164: a link of a GV100 whose peer has stopped is reported as down without reading its register
 
