@@ -65,6 +65,7 @@ struct State {
     volt_standard_loaded: RefCell<bool>,
     clk_groups_loaded: RefCell<bool>,
     perf_loaded: RefCell<bool>,
+    clock_notice: RefCell<Option<ClockNotice>>,
     kernel_state: RefCell<u32>,
     events: RefCell<pmu_events::Tally>,
     deferred: RefCell<u32>,
@@ -6417,6 +6418,81 @@ fn power_balance_sends_clk_groups_one_through_five_in_order() {
         assert!(!*io.state.clk_groups_loaded.borrow());
         assert_eq!(stage27_clk(), vec![(2, 0x202, 2)]);
     });
+}
+
+const NOTICE: [u8; 4] = [0x13, 0x0a, 0, 0];
+
+#[test]
+fn startup_notice_shares_disp_and_retries_a_zero_sample() {
+    for (raw, expected, startup_mclk) in [(0x4000u16, 0, 877_000), (0xc000 | 1080, 1_080_000, 877_000), (0xc000 | 1080, 1_080_000, 0)] {
+        runtime_case(693_750, |io| {
+            let PmuVbios(mut rom) = PmuVbios::with_fan();
+            rom[0x40..0x42].copy_from_slice(&[0x80, 0x03]);
+            rom[0x380..0x389].copy_from_slice(&[0x50, 6, 3, 1, 6, 8, 15, 0, 0]);
+            rom[0x3b3..0x3b5].copy_from_slice(&raw.to_le_bytes());
+            let image = PmuVbios(rom);
+            let vb = image.tables().unwrap();
+            let group = gv100_pmu_tables::GROUPS.iter().position(|g| g.class == 0x1c).unwrap();
+            let mut disp = [0xff; 4];
+            let offset = 0x10 + 0x14 + 7 * 12;
+            gv100_pmu_tables::emit(&vb, group, &mut |at, byte| {
+                if (offset..offset + 4).contains(&at) { disp[(at - offset) as usize] = byte; }
+            }).unwrap();
+            assert_eq!(u32::from_le_bytes(disp), expected, "serialized DISP");
+            let (rank, disp_khz) = gv100_pmu_tables::p0_notice_data(&vb).unwrap();
+            io.registers.set_boot_clocks();
+            io.state.clock_notice.replace(Some(ClockNotice { rank, disp_khz, word: 0, changed: false }));
+            io.state.perf_loaded.replace(true);
+            let saved = level_guard::Budget::lasting(clock::NS.get(), 50_000);
+            io.state.budget.replace(Some(saved));
+            io.reply_ns = Some(S / 10);
+            runtime_clock_notice(io, 0, startup_mclk, true);
+            assert_eq!(*io.state.budget.borrow(), Some(saved));
+            assert_eq!(io.posts.len(), usize::from(expected != 0 && startup_mclk != 0));
+            assert!(io.state.clock_notice.borrow().is_some());
+            io.state.budget.replace(None);
+            runtime_clock_notice(io, 0, 877_000, false);
+            assert_eq!(io.posts.len(), usize::from(expected != 0));
+            if let Some(post) = io.posts.last() {
+                assert_eq!(post.command, NOTICE);
+                assert_eq!(nv_rs_core::le::idx::u32(&io.surface, (post.element + REQUEST_OFFSET + offset - 0x10) as usize), expected);
+            }
+        });
+    }
+}
+
+#[test]
+fn fan_goes_first_and_short_tick_defers_without_losing_the_change() {
+    for failure in [Mode::Fw(0x56), Mode::Silent] {
+        with_running_fan(|io| {
+            io.registers.set_boot_clocks();
+            io.state.perf_loaded.replace(true);
+            io.state.clock_notice.replace(Some(ClockNotice { rank: 0, disp_khz: 810_000, word: 0, changed: false }));
+            runtime_clock_notice(io, 0, 877_000, true);
+            assert_eq!(io.posts.last().unwrap().command, NOTICE);
+            let mut run = started(io, 750_000);
+            io.state.status_shape.replace(Some((1, 1)));
+            for (delay, mclk, sends) in [(1_850_000_000, 877_000, false), (0, 0, false), (0, 877_000, true)] {
+                run.tick_aux.live_mclk_khz = mclk;
+                run.tick_aux.tick_pace = Default::default();
+                io.power_reply_ns = Some(1_900_000_000);
+                io.reply_ns = Some(delay);
+                let before = io.posts.len();
+                tick_once(io, &mut run);
+                let posts: Vec<_> = io.posts[before..].iter().map(|p| p.command)
+                    .filter(|p| matches!(*p, FAN_STATUS | NOTICE)).collect();
+                assert_eq!(posts, if sends { &[FAN_STATUS, NOTICE][..] } else { &[FAN_STATUS][..] });
+            }
+            *io.registers.clocks.get_mut(&GPC_REQUEST).unwrap() ^= 1;
+            io.mode = failure;
+            runtime_clock_notice(io, 0, 877_000, false);
+            assert!(io.state.clock_notice.borrow().is_none(), "notice state after {failure:?}");
+            let count = io.posts.len();
+            io.mode = Mode::AutoReply;
+            runtime_clock_notice(io, 0, 877_000, false);
+            assert_eq!(io.posts.len(), count, "notice after {failure:?}");
+        });
+    }
 }
 
 const PERF_LOAD: [u8; 4] = [0x13, 2, 1, 0];
