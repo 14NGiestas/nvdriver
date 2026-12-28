@@ -77,6 +77,7 @@ struct nv_rs_gpu_owner {
 #define NV_RS_RUNTIME_FAST_TICK_MS 50
 static DEFINE_SPINLOCK(registry_lock);
 static DEFINE_SPINLOCK(gp102_events_lock);
+static DEFINE_SPINLOCK(gp100_events_lock);
 static DEFINE_MUTEX(rm_api);
 static DEFINE_MUTEX(gsp_sessions_lock);
 
@@ -236,6 +237,10 @@ static bool gp100_signed_gr;
 module_param(gp100_signed_gr, bool, 0400);
 MODULE_PARM_DESC(gp100_signed_gr, "Opt in to the signed graphics firmware of driver 580.178.04 on a Tesla P100 PCIe 16 GB (10de:15f8). This version only looks for the firmware files and checks them; it does not start FECS and GPCCS yet (default: 0)");
 bool nv_rs_gp100_signed_gr(void) { return gp100_signed_gr; }
+static unsigned int gp100_events = 3;
+module_param(gp100_events, uint, 0444);
+MODULE_PARM_DESC(gp100_events, "Tesla P100 (GP100) runtime interrupts on an MSI vector of its own: bit 0 the engines' non-stall interrupts become the RM events libcuda waits on, bit 1 the PGRAPH stall interrupt is serviced from the IRQ thread (default: 3; 0 = no interrupts, as before)");
+unsigned int nv_rs_gp100_events(void) { return gp100_events; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
@@ -2240,6 +2245,10 @@ unsigned long nv_rs_gp102_events_lock(void)
 { unsigned long flags;spin_lock_irqsave(&gp102_events_lock,flags);return flags; }
 void nv_rs_gp102_events_unlock(unsigned long flags)
 { spin_unlock_irqrestore(&gp102_events_lock,flags); }
+unsigned long nv_rs_gp100_events_lock(void)
+{ unsigned long flags;spin_lock_irqsave(&gp100_events_lock,flags);return flags; }
+void nv_rs_gp100_events_unlock(unsigned long flags)
+{ spin_unlock_irqrestore(&gp100_events_lock,flags); }
 static struct workqueue_struct *cleanup_queue;
 static atomic_t pending_owners = ATOMIC_INIT(0);
 static atomic_t cleanup_retries = ATOMIC_INIT(0);
