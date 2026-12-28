@@ -4673,6 +4673,10 @@ fn alloc_tree(
     token: u64,
     gpu_id: u32,
 ) -> Result<nv_rs_core::uvm::va_space::CreatedGpuVaSpace, NvStatus> {
+    // not before RM's checks of the caller: one that RM refuses learns nothing about the GPU
+    if r620_service_lost(gpu_id) {
+        return Err(LOST_SERVICE_REFUSAL);
+    }
     let client = (token >> 32) as u32;
     let handle = token as u32;
     // SAFETY: a GPU VA space is registered under the RM API node lock, which guards the node read here.
@@ -8909,6 +8913,44 @@ fn r620_hmm_ready() -> bool {
     false
 }
 
+/// Whether the GPU lost its fault service to a broken UVM kernel channel ([`crate::uvm_r620::service_lost`]).
+#[cfg(not(nv_rs_edu_guest))]
+fn r620_service_lost(gpu_id: u32) -> bool {
+    #[cfg(test)]
+    if tests::LOST_GPU.with(core::cell::Cell::get) == Some(gpu_id) {
+        return true;
+    }
+    crate::uvm_r620::service_lost(gpu_id)
+}
+
+#[cfg(nv_rs_edu_guest)]
+fn r620_service_lost(_gpu_id: u32) -> bool {
+    false
+}
+
+/// What a file with a GPU VA space on a GPU that lost its fault service gets for every command except teardown, for a
+/// mapping of the UVM node, and what registering a GPU VA space there gets (stock divergence SD-92): the status of
+/// stock's global fatal error after a channel error (`uvm_channel_get_status`, [OGKM 615] `uvm_channel.c:2059-2083`).
+const LOST_SERVICE_REFUSAL: NvStatus = status::RC_ERROR;
+
+/// Whether the file at `owner` (or `other_owner`, if non-zero) has a GPU VA space on a GPU that lost its fault service
+/// ([`r620_service_lost`]). One the program has unregistered does not count: only its removal is still retried, or its
+/// tree is kept because a channel's stop was not confirmed.
+///
+/// # Safety
+/// The caller holds `nv_rs_uvm_lock`.
+unsafe fn owner_lost_service(owner: usize, other_owner: usize) -> bool {
+    // SAFETY: the caller holds `nv_rs_uvm_lock`, under which alone the trees change.
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    trees.iter().any(|t| {
+        t.active
+            && t.closed_owner == 0
+            && (t.owner == owner || (other_owner != 0 && t.owner == other_owner))
+            && t.hold.takes_new_mappings()
+            && r620_service_lost(t.gpu_id)
+    })
+}
+
 /// Called once by `nv_rs_uvm_node_init` before the device node exists: the `ModuleConfig` bits.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_uvm_set_module_config(bits: u32) {
@@ -9202,6 +9244,12 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
             && owner_has_pending_deferred_flush(file as usize, other_owner)
         {
             env.global_status = OWED_FLUSH_REFUSAL;
+        }
+        // No fault of the GPU is serviced until its next boot, and a program that waits on one learns it from its next
+        // command, as stock's from the global fatal error (stock divergence SD-92). It outlasts an owed flush, which
+        // may still be done, so it is the status when both hold.
+        if !ioctl::is_teardown(command) && owner_lost_service(file as usize, other_owner) {
+            env.global_status = LOST_SERVICE_REFUSAL;
         }
         let target_environment = other.as_deref().map(environment);
         let rc = if !rm_lock_held
@@ -9624,7 +9672,11 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
             shared_rw,
             same_mm,
         };
-        let env = environment(&*file);
+        let mut env = environment(&*file);
+        // as stock's `uvm_mmap` after a fatal error (stock divergence SD-92)
+        if owner_lost_service(file as usize, 0) {
+            env.global_status = LOST_SERVICE_REFUSAL;
+        }
         let rc = match (&mut *file).mmap(&env, &mut backend, &desc) {
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
@@ -12538,6 +12590,8 @@ mod tests {
         static TLB_FLUSH_FAIL_GPU: core::cell::Cell<Option<u32>> = const { core::cell::Cell::new(None) };
         static TLB_FLUSH_FAIL_OWNER: core::cell::Cell<Option<usize>> =
             const { core::cell::Cell::new(None) };
+        /// The GPU that lost its fault service ([`r620_service_lost`]).
+        pub(super) static LOST_GPU: core::cell::Cell<Option<u32>> = const { core::cell::Cell::new(None) };
         /// When set, [`managed_tlb_flushed`] calls `flush_gpu_tlb` instead of the stub.
         pub(super) static REAL_GPU_TLB_FLUSH: core::cell::Cell<bool> =
             const { core::cell::Cell::new(false) };
@@ -13447,6 +13501,84 @@ mod tests {
             assert_eq!(initialize().0, i32::from(!flush_ok));
             release_real_flush_fixture();
         }
+    }
+
+    /// SD-92: a file with a GPU VA space on a GPU that lost its fault service gets `RC_ERROR` for every command except
+    /// teardown and for a mapping, also when a channel's stop was not confirmed. A file without one there goes on, and
+    /// so does one that has unregistered it, whether its tree is being removed or kept. The refusal ends with the loss.
+    #[test]
+    fn a_lost_fault_service_lets_only_teardown_through() {
+        const UNSET: u32 = 0xdead_beef;
+        const TEARDOWN: [u32; 8] = [0x18, 0x1a, 0x1c, 0x1e, 0x22, 0x26, 0x42, 0x45];
+        let _guard = RealFlushGuard;
+        // the GPU and the state of each file's tree, and whether the file is refused
+        let cases = [
+            (3, TreeHold::Normal, true),
+            (3, TreeHold::Unstopped, true),
+            (4, TreeHold::Normal, false),
+            (3, TreeHold::PendingUnset, false),
+            (3, TreeHold::Kept, false),
+        ];
+        let files = cases.map(|(gpu_id, hold, _)| {
+            let file = alloc_uvm_file();
+            assert_eq!(
+                file_ioctl(&file, ioctl::UVM_INITIALIZE, [0; 0x10], 8, ptr::null_mut(), true),
+                (0, 0)
+            );
+            push_tree(file.0 as usize, gpu_id, hold);
+            file
+        });
+        let call = |file: &FreeUvmFile, route: &ioctl::Route| {
+            let mut block = std::vec![0u8; route.size];
+            nv_rs_core::le::idx::put_u32(&mut block, route.status, UNSET);
+            file_ioctl(file, route.command, block, route.status, ptr::null_mut(), true)
+        };
+        let map = |file: &FreeUvmFile| {
+            let mut vma = 0u64;
+            // SAFETY: `file` is an initialized file and the test runs alone; the mapping, whose offset is not its
+            // address, is refused before `vma`, an empty stand-in, is read.
+            unsafe {
+                nv_rs_uvm_file_mmap(
+                    file.0,
+                    ptr::addr_of_mut!(vma).cast(),
+                    0x1000,
+                    0x2000,
+                    0x9000,
+                    true,
+                    true,
+                    ptr::null_mut(),
+                )
+            }
+        };
+        assert_eq!(files.each_ref().map(map), [-22; 5]);
+        LOST_GPU.with(|gpu| gpu.set(Some(3)));
+        for route in &ioctl::ROUTES {
+            for (file, (gpu_id, hold, refused)) in files.iter().zip(cases) {
+                let (rc, answer) = call(file, route);
+                let case = std::format!("{} on GPU {gpu_id}, {hold:?}: {answer:#x}", route.name);
+                assert_eq!(rc, 0, "{case}");
+                assert!(!refused || answer != UNSET, "{case}");
+                assert_eq!(
+                    answer == LOST_SERVICE_REFUSAL.0,
+                    refused && !TEARDOWN.contains(&route.command),
+                    "{case}"
+                );
+            }
+        }
+        assert_eq!(files.each_ref().map(map), [-5, -5, -22, -22, -22]);
+        assert!(matches!(alloc_tree(0x1_0000_0002, 3), Err(LOST_SERVICE_REFUSAL)));
+        // a minor without a GPU stands for GPU 0 here; RM's refusal of the object comes first
+        LOST_GPU.with(|gpu| gpu.set(Some(0)));
+        let rm = RmUserObject {
+            control_fd: 0,
+            client: 1,
+            object: 2,
+            kernel_pin: false,
+        };
+        let created = KernelUvmBackend::default().create_gpu_va_space(31, &rm);
+        assert!(matches!(created, Ok(Err(st)) if st != LOST_SERVICE_REFUSAL));
+        LOST_GPU.with(|gpu| gpu.set(None));
+        assert_eq!(files.each_ref().map(map), [-22; 5]);
     }
 
     /// SD-92: while a file's flush fails in both passes, the second one refuses every command with `TIMEOUT`
@@ -14635,6 +14767,7 @@ mod tests {
         TLB_FLUSH_OK.with(|ok| ok.set(true));
         TLB_FLUSH_FAIL_OWNER.with(|owner| owner.set(None));
         TLB_FLUSH_FAIL_GPU.with(|gpu| gpu.set(None));
+        LOST_GPU.with(|gpu| gpu.set(None));
         arm_managed_flush_worker();
         // SAFETY: the test thread stands in for the holder of both locks.
         let _ = unsafe { nv_rs_uvm_drain_deferred_frees() };

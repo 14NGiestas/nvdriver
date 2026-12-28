@@ -1242,6 +1242,18 @@ Existing entries keep their original numbers.
     command, has its own handler and is not refused: it changes no mapping, and RM checks the caller's right to the
     memory.
   - mmap is not refused: it runs under `mmap_lock`, where a busy RM node lock is normal and leaves an invalidate owed.
+- **nvdriver, a broken UVM kernel channel**: a push that times out ends the channel, and with it the GPU's replayable
+  fault service, until the GPU's next boot (SD-172). It is what a channel error is in stock, so every file with a GPU VA
+  space on that GPU gets `NV_ERR_RC_ERROR` (0x60) from then on for every command except teardown (the list above) and
+  `UVM_DEINITIALIZE`, its mappings of the UVM node fail with `-EIO`, and no GPU VA space is registered on the GPU
+  (`LOST_SERVICE_REFUSAL`). A program whose GPU waits on a fault thus learns it from its next UVM command, whichever
+  call broke the channel, instead of from an accepted request whose pages nobody moves. Only that GPU's users are
+  refused, where stock refuses every process: the other GPUs' channels and fault services go on, and the GPU gets its
+  own back at its next boot, where stock needs the module reloaded. Teardown goes on for that reason: a boot needs the
+  GPU's users gone. A file that has unregistered its GPU VA space there is refused nothing, even while the page tree is
+  kept because a channel's stop was not confirmed. `NV_RS_UVM_EXPORT_DMABUF` is not refused here either: it needs no
+  fault service, and RM checks the caller's right to the memory. Only a GPU that serviced pageable faults counts (`uvm_r620_faults=3`); one without that service, or
+  whose service ended with the GPU, refuses nothing.
 - **Why**: a failed invalidate here is a timeout of one GPU and is retried, so it need not end UVM for every program. As
   it is not final, the program must be able to clean up. The status is the one of an invalidate that timed out and not
   `BUSY_RETRY`, although the same call can succeed later: libcuda repeats `UVM_REGISTER_GPU_VASPACE` and
@@ -1251,7 +1263,8 @@ Existing entries keep their original numbers.
   (comment at `uvm_global_set_fatal_error`).
 - **Suspect it when**: UVM commands of one program keep returning `NV_ERR_TIMEOUT` while others work, or a program runs
   on after a UVM error that would have stopped every program with stock.
-- **Code**: `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_file_ioctl`), `src/nvidia/src/uvm/ioctl.rs` (`is_teardown`).
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_file_ioctl`, `nv_rs_uvm_file_mmap`, `owner_lost_service`),
+  `src/nvidia/kernel/uvm_r620.rs` (`service_lost`), `src/nvidia/src/uvm/ioctl.rs` (`is_teardown`).
 - **Status**: open.
 
 ### SD-84: an external sysmem mapping is looked up as a whole or in batches of up to 32 MiB, not per PTE buffer
@@ -1435,7 +1448,8 @@ Existing entries keep their original numbers.
      (`uvm.c:143-149`, `:758-767`) until the module is reloaded (its reset, `uvm_global_reset_fatal_error`, is
      called only by `uvm_channel_test.c`). nvidia_rs narrows that to the one GPU's pageable fault service, with the
      GPU's next boot as its recovery; stock has no separate channel for prefetch copies either, and none is added
-     here. That boot restores the service, not the data: the copy back of every VA space's device pages on that GPU
+     here. Every VA space on that GPU is told: its UVM calls fail with `NV_ERR_RC_ERROR` from then on (SD-92).
+     That boot restores the service, not the data: the copy back of every VA space's device pages on that GPU
      needs the same channel, so a CPU access to one fails with SIGBUS from the timeout on, the eviction before the
      GPU's teardown cannot move them, and restarting the GPU discards every process's data migrated to it (SD-114).
      Stock loses that data too, on every GPU (lines of the 580.178.04 sources): its own prefetch copies on the same
