@@ -157,8 +157,10 @@ struct Reg {
     pwm0: Cell<u32>,
     pwm1: Cell<u32>,
     pwm_reads: Vec<u32>,
+    pwm_writes: usize,
     fail_read: Option<u32>,
-    half_fault: bool,
+    gpc_read_fault: Option<(u16, u8)>,
+    pwm_writes_at_gpc_fault: usize,
     temp_reads: usize,
     icd_sel: Cell<u32>,
     icd_writes: RefCell<Vec<u32>>,
@@ -176,9 +178,14 @@ struct Reg {
 
 impl RegisterIo for Reg {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        if offset == GPC_REQUEST && self.half_fault && self.gpc_ndiv() == 174 {
-            self.half_fault = false;
-            return Ok(0xbad0_0001);
+        if offset == GPC_REQUEST {
+            if let Some((ndiv, reads)) = self.gpc_read_fault.filter(|&(ndiv, _)| self.gpc_ndiv() == ndiv) {
+                self.gpc_read_fault = (reads > 1).then_some((ndiv, reads - 1));
+                if reads == 1 {
+                    self.pwm_writes_at_gpc_fault = self.pwm_writes;
+                    return Ok(0xbad0_0001);
+                }
+            }
         }
         self.temp_reads += usize::from(offset == gv100_p0_boost::THERM_TEMP_C);
         if self.clocks.contains_key(&offset) || matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
@@ -207,7 +214,9 @@ impl RegisterIo for Reg {
             self.gpc_writes.push(((value >> 4) as u16 & 0x1ff, self.rail_uv()));
         }
         // Only the PMU moves the rail: a direct write to its PWM is lost.
-        if !matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
+        if matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
+            self.pwm_writes += 1;
+        } else {
             assert!(self.clocks.insert(offset, value).is_some(), "unexpected register write {offset:#x}");
         }
         Ok(())
@@ -222,8 +231,10 @@ impl Default for Reg {
             pwm0: Cell::new(0x00a0),
             pwm1: Cell::new(0x0043),
             pwm_reads: Vec::new(),
+            pwm_writes: 0,
             fail_read: None,
-            half_fault: false,
+            gpc_read_fault: None,
+            pwm_writes_at_gpc_fault: 0,
             temp_reads: 0,
             icd_sel: Cell::new(0),
             icd_writes: RefCell::new(Vec::new()),
@@ -4625,13 +4636,87 @@ fn a_partial_thermal_downstep_keeps_the_hot_ceiling_in_the_same_tick() {
         assert_eq!(io.registers.gpc_ndiv(), 190);
         io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 82);
         io.registers.gpc_writes.clear();
-        io.registers.half_fault = true;
+        io.registers.gpc_read_fault = Some((174, 1));
         tick_once(io, &mut run);
-        assert!(!io.registers.half_fault, "{:?}", io.registers.gpc_writes);
+        assert!(io.registers.gpc_read_fault.is_none(), "{:?}", io.registers.gpc_writes);
         assert_eq!(run.p0_state.restore.unwrap().tier, ThermalTier::Hot);
         assert!(io.registers.gpc_ndiv() <= 174, "writes {:?}", io.registers.gpc_writes);
         seconds(io, &mut run, 2);
         assert_eq!(io.registers.gpc_ndiv(), 160);
+    });
+}
+
+/// The ramp itself completed. A failed final confirmation must keep the request pending.
+#[test]
+fn an_unconfirmed_gpc_request_at_start_or_retune_is_retried() {
+    for during_start in [true, false] {
+        runtime_case(693_750, |io| {
+            if during_start {
+                // Let the ramp read its final store. Fail the independent confirmation.
+                io.registers.gpc_read_fault = Some((172, 2));
+            }
+            let mut run = started(io, 750_000);
+            let target = if during_start {
+                172
+            } else {
+                io.copy_out_power = vec![(0, 100_000)];
+                seconds(io, &mut run, 3);
+                assert_eq!(run.tick_aux.applied_gpc_ndiv, 172);
+                // Leave the retry to the once-a-second path, without a same-tick power-cap write.
+                ask(|a| (a.gpc_ndiv, a.power_limit_mw) = (166, 0));
+                io.registers.gpc_read_fault = Some((166, 2));
+                for _ in 0..5 {
+                    tick_once(io, &mut run);
+                    if io.registers.gpc_read_fault.is_none() {
+                        break;
+                    }
+                }
+                166
+            };
+            assert!(io.registers.gpc_read_fault.is_none(), "start={during_start}");
+            assert!(run.p0_state.boost_dirty, "start={during_start}");
+            assert_ne!(run.tick_aux.applied_gpc_ndiv, target);
+            assert_eq!(run.p0_state.restore.unwrap().orig_ndiv, [74; 4]);
+            io.copy_out_power = vec![(0, 100_000)];
+            seconds(io, &mut run, 2);
+            assert_eq!((run.tick_aux.applied_gpc_ndiv, io.registers.gpc_ndiv(), run.p0_state.boost_dirty),
+                       (target, target, false), "start={during_start}");
+        });
+    }
+}
+
+#[test]
+fn thermal_recovery_respects_a_pending_lower_clock_lock() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        io.copy_out_power = vec![(0, 100_000)];
+        ask(|a| a.gpc_ndiv = 190);
+        seconds(io, &mut run, 10);
+        let rail_uv = io.registers.rail_uv();
+        assert_eq!((io.registers.gpc_ndiv(), run.tick_aux.applied_gpc_ndiv, rail_uv), (190, 190, 837_500));
+
+        ask(|a| a.lock = (GpcClockLock { min_ndiv: 0, max_ndiv: 166 }, 1));
+        io.registers.gpc_writes.clear();
+        let (temp_reads, set_count) = (io.registers.temp_reads, io.set_rpcs.len());
+        // The first target read verifies the ramp's last store. Refuse only the next read.
+        io.registers.gpc_read_fault = Some((166, 2));
+        run.tick_aux.tick_pace = Default::default();
+        tick_once(io, &mut run);
+        assert!(io.registers.temp_reads > temp_reads);
+        assert!(io.registers.gpc_read_fault.is_none());
+        assert_eq!(io.registers.gpc_writes, [(174, rail_uv), (166, rail_uv)]);
+        assert_eq!((io.registers.gpc_ndiv(), run.tick_aux.applied_gpc_ndiv), (166, 190));
+        assert!(run.p0_state.boost_dirty);
+        let saved = run.p0_state.restore.unwrap();
+        assert_eq!((saved.cur_gpc_ndiv, saved.max_gpc_ndiv, saved.orig_ndiv), (166, 190, [74; 4]));
+        assert_eq!(run.tick_aux.pending_volt_drop_uv, None);
+        assert_eq!((io.set_rpcs.len(), io.registers.rail_uv()), (set_count, rail_uv));
+        assert_eq!(io.registers.pwm_writes, io.registers.pwm_writes_at_gpc_fault);
+
+        seconds(io, &mut run, 2);
+        assert!(!run.p0_state.boost_dirty);
+        assert_eq!(run.tick_aux.applied_gpc_ndiv, 166);
+        assert_eq!(io.registers.gpc_ndiv(), 166);
     });
 }
 
