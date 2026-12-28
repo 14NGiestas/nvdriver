@@ -2682,6 +2682,20 @@ Existing entries keep their original numbers.
 - **Status:** **Closed** by commit 884f1b0417ce (#3536): every release queues events, and
   `nv_rs_modeset_get_next_event` returns them in the layout of the client's release.
 
+### SD-3438 — bounded NVKMS hotplug notifications
+
+- **Stock:** Each DPY_CHANGED event names one display. The driver queues events on a per-open list
+  (580.178.04 modeset object, `.text+0x1af0` and `.text+0x1050`, and 620.85.02 `SendDpyEventEvo`).
+- **nvdriver:** A file holds 15 pending hotplug masks. Readers take one display ID at a time, lowest bit first.
+  A full queue drops the next mask. An unplug with no known display ID produces one event with ID zero.
+- **Why:** The worker receives a combined plug mask that can be empty on unplug. The fixed ring avoids
+  allocating under the open-file spinlock.
+- **Stock's likely reason:** Identifying each display lets the client refresh only the outputs that changed.
+- **Suspect it when:** a burst of hotplugs loses changes or an unplug requires a full rescan.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nv_rs_modeset_queue_dpy_changed` and
+  `nv_rs_modeset_get_next_event`).
+- **Status:** Open. The queue is bounded and the callback cannot identify every unplug.
+
 ### SD-3536: a mode is valid only with RGB output at 8 or 10 bits
 
 - **Stock:** since 615, `VALIDATE_MODE` and `VALIDATE_MODE_INDEX` take a `dpyOutputColor` (color format and bits per
