@@ -588,6 +588,7 @@ struct Pending {
     sequence: u8,
     bytes: usize,
     done: bool,
+    settled: bool,
     reply_copy: ReplyCopy,
     fixed_surface: Option<FixedSurface>,
     /// True when the original outbound request before copy was a live
@@ -695,6 +696,9 @@ pub struct Transport {
     /// via `mark_falcon_halted` (stock divergence SD-36); never set by non-halt
     /// transport failures such as failed `receive_init` or plain `mark_failed`.
     falcon_halted: bool,
+    pub(super) pass_halt_err: Option<NvStatus>,
+    pass_receive_err: bool,
+    settled_receive_err: Option<NvStatus>,
     falcon_value: u16,
     last_sequence: u8,
     next_number: u16,
@@ -775,6 +779,9 @@ impl Default for Transport {
             ready: false,
             failed: false,
             falcon_halted: false,
+            pass_halt_err: None,
+            pass_receive_err: false,
+            settled_receive_err: None,
             falcon_value: 0,
             last_sequence: 0,
             next_number: 1,
@@ -852,6 +859,12 @@ impl Transport {
     /// failed `receive_init` or plain `mark_failed`).
     pub fn is_falcon_halted(&self) -> bool {
         self.falcon_halted
+    }
+
+    /// Receive error suppressed in `poll_pass` after the active command had
+    /// already settled during the most recent `execute*` call.
+    pub fn settled_receive_error(&self) -> Option<NvStatus> {
+        self.settled_receive_err
     }
 
     /// Marks the transport failed so subsequent `execute*` and acquire calls
@@ -1082,6 +1095,7 @@ impl Transport {
         self.memory = None;
         self.elements = [Elements::default(); 2];
         self.execute_irregular = false;
+        self.settled_receive_err = None;
         self.fan_cooling.rollover_allowed = true;
         self.in_poll = false;
     }
@@ -1163,6 +1177,19 @@ impl Transport {
     ///   advancing `MSGQ_TAIL` without emitting a synthetic event, completing
     ///   an active request, or retiring a cancelled slot.
     pub fn receive<S: Io>(&mut self, io: &mut S, reply: &mut [u8]) -> Result<(), NvStatus> {
+        self.pass_receive_err = false;
+        let mut retire_err = false;
+        let res = self.receive_inner(io, reply, &mut retire_err);
+        self.pass_receive_err = res.is_err() && !retire_err;
+        res
+    }
+
+    fn receive_inner<S: Io>(
+        &mut self,
+        io: &mut S,
+        reply: &mut [u8],
+        retire_err: &mut bool,
+    ) -> Result<(), NvStatus> {
         let mut taken_messages = 0u32;
         loop {
             let head = io.read32(MSGQ_HEAD)?;
@@ -1301,7 +1328,10 @@ impl Transport {
                     // double-release or re-retire the slot. Release late
                     // VOLT and VF ownership only after retirement succeeds.
                     if let Some(slot) = self.take_cancelled(sequence) {
-                        self.retire(io, slot)?;
+                        if let Err(err) = self.retire(io, slot) {
+                            *retire_err = true;
+                            return Err(err);
+                        }
                         self.release_cancelled_after_retire(sequence);
                         continue;
                     }
@@ -1314,6 +1344,7 @@ impl Transport {
             // and retires the sequence.
             self.pending = Some(Pending {
                 done: true,
+                settled: false,
                 reply_copy: ReplyCopy::None,
                 ..pending
             });
@@ -1332,6 +1363,9 @@ impl Transport {
             }
             // The copy failed first, so its status is the one to report.
             copied.map(|_| ()).and(retired)?;
+            if let Some(active) = self.pending.as_mut() {
+                active.settled = true;
+            }
         }
     }
 
@@ -1445,6 +1479,33 @@ impl Transport {
         status
     }
 
+    fn pending_settled(&self) -> bool {
+        self.pending.is_some_and(|pending| pending.settled)
+    }
+
+    /// A settled command can suppress only later ungated MSGQ errors.
+    fn poll_pass<S: Io>(&mut self, io: &mut S, scratch: &mut [u8]) -> Result<(), NvStatus> {
+        self.pass_halt_err = None;
+        self.pass_receive_err = false;
+        let res = self.pass(io, scratch);
+        let settled = self.pending_settled();
+        if let Some(err) = self.pass_halt_err.take() {
+            return Err(res.err().filter(|_| !settled).unwrap_or(err));
+        }
+        res.or_else(|err| {
+            if self.interrupt_entry.is_none()
+                && self.pass_receive_err
+                && settled
+                && !self.is_falcon_halted()
+            {
+                self.settled_receive_err = Some(err);
+                Ok(())
+            } else {
+                Err(err)
+            }
+        })
+    }
+
     fn poll_inner<S: Io>(
         &mut self,
         io: &mut S,
@@ -1455,7 +1516,7 @@ impl Transport {
     ) -> Result<NvStatus, NvStatus> {
         loop {
             if io.interrupt_pass()? {
-                self.pass(io, scratch)?;
+                self.poll_pass(io, scratch)?;
             }
             if done(self) {
                 return Ok(NvStatus::OK);
@@ -1463,7 +1524,7 @@ impl Transport {
             let status = io.timeout_check(timeout, line)?;
             if status == TIMEOUT {
                 if io.interrupt_pass()? {
-                    self.pass(io, scratch)?;
+                    self.poll_pass(io, scratch)?;
                 }
                 return Ok(if done(self) { NvStatus::OK } else { TIMEOUT });
             }
@@ -1550,6 +1611,8 @@ impl Transport {
     /// cancellation ownership to a [`FixedSurface`], so fail-closed callers can
     /// require a full caller-buffer reply copy and clean MSGQ framing (`SD-28`)
     /// and track publication before a timeout or transport error.
+    /// Its status includes receive errors after settlement, which the ordinary
+    /// execute methods suppress to report the completed command.
     pub fn execute_with_scratch_outcome<S: Io>(
         &mut self,
         io: &mut S,
@@ -1558,7 +1621,16 @@ impl Transport {
         scratch_bytes: usize,
         fixed_surface: Option<FixedSurface>,
     ) -> ExecuteOutcome {
-        self.execute_with_scratch_scoped(io, queue, request, scratch_bytes, fixed_surface)
+        let outcome =
+            self.execute_with_scratch_scoped(io, queue, request, scratch_bytes, fixed_surface);
+        self.strict_outcome(outcome)
+    }
+
+    fn strict_outcome(&self, mut outcome: ExecuteOutcome) -> ExecuteOutcome {
+        if let Some(err) = self.settled_receive_error() {
+            outcome.status = Err(err);
+        }
+        outcome
     }
 
     /// Like [`Self::execute_with_scratch`], scoped to a shared fixed
@@ -1609,6 +1681,7 @@ impl Transport {
     ) -> ExecuteOutcome {
         self.execute_irregular = false;
         self.last_execute_published = false;
+        self.settled_receive_err = None;
         let mut reply_copy = ReplyCopy::None;
         let status = if self.failed {
             Err(INVALID_STATE)
@@ -1735,6 +1808,7 @@ impl Transport {
             sequence,
             bytes: request.len(),
             done: false,
+            settled: false,
             reply_copy: ReplyCopy::None,
             fixed_surface,
             live_voltage_set,
@@ -1742,9 +1816,8 @@ impl Transport {
         // The pending record ends with this call on every exit: a provider
         // failure inside the wait must not leave it for a later caller's
         // shorter buffer.
-        let waited = self.poll(io, REPLY_CHECK_LINE, request, &mut timeout, |transport| {
-            transport.pending.is_some_and(|pending| pending.done)
-        });
+        let settled = Self::pending_settled;
+        let waited = self.poll(io, REPLY_CHECK_LINE, request, &mut timeout, settled);
         // `_nv028625rm` (0x5726f2): phase = 3, DMEM kept. `_nv052441rm`
         // (0xa07258) returns 0x65 without a transport-wide failed flag.
         // An `Err` exit with the reply still outstanding is cancelled the
@@ -1975,7 +2048,7 @@ impl Transport {
     fn execute_pmu_fan_load_private<S: Io>(&mut self, io: &mut S, load: bool) -> PmuFanLoadReply {
         let mut rpc = build_pmu_fan_load_rpc(load);
         let outcome = self.execute_with_scratch_gated(io, Queue::Low, &mut rpc, 0, None, true);
-        classify_pmu_fan_load_reply(outcome, self.failed)
+        classify_pmu_fan_load_reply(self.strict_outcome(outcome), self.failed)
     }
 
     /// Commits a verified GV100 fan session identity on this transport
