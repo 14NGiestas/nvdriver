@@ -669,6 +669,9 @@ struct Persist {
     /// The PMU accepted all five startup CLK groups (classes 1..=5) in this session.
     #[cfg(not(nv_rs_edu_guest))]
     clk_groups_loaded: bool,
+    /// The PMU accepted `PERF LOAD` (`0x13/0x02`) and returned a valid class-5 V/F status curve.
+    #[cfg(not(nv_rs_edu_guest))]
+    perf_loaded: bool,
     /// Who owns the fan. `cleanup` clears it once the PMU is confirmed stopped.
     #[cfg(not(nv_rs_edu_guest))]
     fan: Option<FanSession>,
@@ -736,6 +739,7 @@ impl Persist {
                 (&raw mut (*place).therm_loaded).write(false);
                 (&raw mut (*place).volt_groups_loaded).write(None);
                 (&raw mut (*place).clk_groups_loaded).write(false);
+                (&raw mut (*place).perf_loaded).write(false);
                 (&raw mut (*place).fan).write(None);
                 (&raw mut (*place).hbm_ecc).write(core::mem::MaybeUninit::uninit());
             }
@@ -5507,10 +5511,14 @@ fn runtime_startup_pmu_volt_and_pmgr(
     if fan_ok && runtime_result.is_ok() && (unsafe { nv_rs_v100_pmu_power() } || !has_ina3221) {
         power = runtime_pmu_power_upload_groups(io);
     }
-    log_card_rail(io, power.is_some());
-    if power.is_some() {
+    let groups_clean = power.is_some() && *field!(io, replies_clean);
+    log_card_rail(io, groups_clean);
+    // Stock divergence SD-219: the no-raise VOLT, CLK and PERF startup steps are opt-in.
+    // SAFETY: the parameter getter takes no arguments and only reads a module flag.
+    if power.is_some() && unsafe { nv_rs_v100_power_balance() } {
         runtime_pmu_volt_load_for_power(io);
         runtime_pmu_clk_load_groups(io);
+        runtime_pmu_perf_load(io, groups_clean);
     }
     // stock divergence SD-135: the fan close stages its groups from the image again.
     if field!(io, fan).is_none() {
@@ -5941,7 +5949,7 @@ fn log_card_rail(io: &mut PmuIo<'_, '_>, ask: bool) {
     let mut card = CardRail::BLANK;
     let known = field!(io, pmu_vbios).as_ref().and_then(|cap| {
         let vb = cap.tables()?;
-        let answered = ask && *field!(io, replies_clean) && pmu_ask_vfe_vars(io, gpu_id, &vb);
+        let answered = ask && pmu_ask_vfe_vars(io, gpu_id, &vb);
         card.read(&vb, |index| {
             let at = gv100_pmu_tables::vfe_var_status_at(index).filter(|_| answered)?;
             let mut row = [0u8; gv100_pmu_tables::VFE_VAR_STATUS_ROW];
@@ -6763,6 +6771,7 @@ fn cleanup(
         (*persist).status_shape = None;
         (*persist).volt_groups_loaded = None;
         (*persist).clk_groups_loaded = false;
+        (*persist).perf_loaded = false;
         // stock divergence SD-135: a PMU that may still run keeps its fan session.
         if pmu_stopped {
             (*persist).fan = None;
@@ -7145,7 +7154,7 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // the PMU was not asked or gave no answer, and stage 24 uses the VBIOS default.
 // Stage 26 (status, DMEM address of the write positions): the PMU's sample rings.
 // Stage 27 (step, status, detail): GV100 power-balance groundwork (step 1 = startup VOLT
-// groups and VOLT_LOAD sent without a voltage raise; step 2 = CLK groups 1..5 SET).
+// groups and VOLT_LOAD without a raise; step 2 = CLK groups 1..5 SET; step 3 = PERF LOAD and class-5 V/F).
 // Stage 11 (channel, provider): both THERM SETs got a clean acknowledgment, and the
 // THERM_CHANNEL group had the fan policy's ROM row. Stage 12 (FAN_LOAD(0), SET 0x16,
 // SET 0x17): the fan close; 0 = accepted, all ones = not tried, else the status. Not sent, for example: 0x40 (no
@@ -7379,7 +7388,7 @@ fn pmu_send_built(io: &mut PmuIo<'_, '_>, cmd: usize) -> (u32, u32) {
     if !is_group && status == 0 && !clean {
         status = 0x8000_0000;
     }
-    // A group still counts as accepted, as in stock. Only the speed fuse needs more (SD-211).
+    // Stock accepts irregular replies; the fuse query (SD-211) and PERF LOAD (SD-219) require clean SETs.
     let all_clean = field!(io, replies_clean);
     *all_clean = clean && (cmd == 0 || *all_clean);
     (status, cpuctl)
@@ -7446,8 +7455,7 @@ fn pmu_tick_is_short(io: &mut PmuIo<'_, '_>) -> bool {
     field!(io, budget).is_some_and(|budget| budget.spent(needed_ns))
 }
 
-/// The (status, CPUCTL) for the log if no power read may be sent now: a request that timed out, whoever
-/// sent it, may still act in firmware until its late reply, and an answer shows that the PMU runs.
+/// The (status, CPUCTL) for the log when an unretired request blocks power reads (SD-186, SD-219).
 #[cfg(not(nv_rs_edu_guest))]
 fn pmu_power_read_blocked(io: &mut PmuIo<'_, '_>) -> Option<(u32, u32)> {
     let settled = field!(io, transport).try_settle_timeouts(io);
@@ -7460,7 +7468,7 @@ fn pmu_power_read_blocked(io: &mut PmuIo<'_, '_>) -> Option<(u32, u32)> {
 /// One live board-power read (mW) for the monitor tick. None until the PMU took this
 /// session's groups.
 ///
-/// A read is sent only once the PMU has answered every request that timed out (`pmu_power_read_blocked`).
+/// A read waits for unretired requests except the isolated HPQ startup pair (SD-219).
 /// So a PMU that is silent or known to have halted, or a failed transport, gets nothing more. A
 /// halt that nobody has seen yet is seen after one read, or at the next try if none may be sent. A
 /// read that is not sent has failed like any other. One that only the deadline of the tick cut
@@ -7906,6 +7914,7 @@ fn pmu_handle_halted_cpuctl(io: &mut PmuIo<'_, '_>, gpu_id: u32, cpuctl: u32) ->
     *field!(io, status_shape) = None;
     *field!(io, volt_groups_loaded) = Some(false);
     *field!(io, clk_groups_loaded) = false;
+    *field!(io, perf_loaded) = false;
     field!(io, power_pacing).record(crate::clock::LinuxClock.monotonic_ns(), false);
     true
 }
@@ -8050,7 +8059,11 @@ fn pmu_exec_boardobjgrp_rpc(
         let transport = field!(io, transport);
         let outcome = transport.execute_with_scratch_outcome(
             io,
-            pmu_fbq::Queue::Low,
+            if nv_rs_core::gpu::pmu_vfe::is_gv100_vfe_load(rpc) {
+                pmu_fbq::Queue::High
+            } else {
+                pmu_fbq::Queue::Low
+            },
             rpc,
             scratch_bytes,
             fixed_surface,
@@ -8080,7 +8093,7 @@ fn pmu_require_clean_reply(
     pmu_finish_rpc_status(io, gpu_id, Err(pmu_fbq::INVALID_STATE))
 }
 
-/// Executes one low-queue RPC and requires a full, regular `AckOk` reply (SD-28).
+/// Requires a full, regular `AckOk` reply (SD-28). The PERF startup LOAD uses HPQ (SD-219).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_exec_clean_rpc(io: &mut PmuIo<'_, '_>, gpu_id: u32, rpc: &mut [u8]) -> u32 {
@@ -8507,8 +8520,7 @@ fn pmu_fan_cooler_status(
         return Err(pmu_fbq::INVALID_STATE.0);
     }
     let claim = field!(io, space).claim_surface().ok_or(0x84u32)?;
-    // Not while an earlier request has no answer: the PMU may still write an old query's row, and any
-    // open request keeps its queue element, so that queries would fill the queue (SD-187).
+    // A cancelled LPQ request keeps its slot and may still write its output (SD-187, SD-219).
     let settled = field!(io, transport).try_settle_timeouts(io);
     let settle_st = pmu_finish_rpc_status(io, gpu_id, settled);
     if settle_st != 0 {
@@ -9431,9 +9443,7 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_volt_load_for_power(io: &mut PmuIo<'_, '_>) {
-    // stock divergence SD-219: no-raise startup VOLT groups run only behind v100_power_balance.
-    // SAFETY: the parameter getter takes no arguments and only reads a module flag.
-    if !unsafe { nv_rs_v100_power_balance() } || field!(io, volt_groups_loaded).is_some() {
+    if field!(io, volt_groups_loaded).is_some() {
         return;
     }
     // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for this call.
@@ -9453,13 +9463,15 @@ fn runtime_pmu_volt_load_for_power(io: &mut PmuIo<'_, '_>) {
     unsafe { nv_rs_pmu_power_log(gpu_id, 27, 1, st, diag_load_st) };
 }
 
-/// Encodes one GV100 `UNIT_CLK` SET window into heap storage (windows are up to `0x10110` bytes).
+/// Encodes a GV100 `UNIT_CLK` SET window and stages the requested prefix in BAR2.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn pmu_encode_clk_group(
+fn pmu_stage_clk_group(
     io: &mut PmuIo<'_, '_>,
     group: nv_rs_core::gpu::pmu_clk_groups::ClkGroup,
     out: &mut [u8],
+    offset: u32,
+    bytes: usize,
 ) -> Result<(), u32> {
     use nv_rs_core::gpu::pmu_clk_groups::{ADC_COUNT, ClkGroup};
     let mut cal = [(0u8, 0i8, 0i8); ADC_COUNT];
@@ -9476,7 +9488,8 @@ fn pmu_encode_clk_group(
         .clk_tables()
         .ok_or(0x204u32)?
         .encode_set(group, out, Some(&cal))
-        .ok_or(0x205u32)
+        .ok_or(0x205u32)?;
+    pmu_fbq::Io::surface_write(io, offset, &out[..bytes]).map_err(|_| 0x206)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -9494,14 +9507,8 @@ fn pmu_send_clk_group(
     let out = unsafe {
         core::slice::from_raw_parts_mut(memory.pointer.cast::<u8>().as_ptr(), window.len)
     };
-    if let Err(code) = pmu_encode_clk_group(io, group, out) {
+    if let Err(code) = pmu_stage_clk_group(io, group, out, window.offset as u32, window.len) {
         return code;
-    }
-    let stored = io
-        .surface_at(window.offset as u32, window.len)
-        .and_then(|at| io.bar2_bytes(at, window.len, |i| out[i]));
-    if stored.is_err() {
-        return 0x206;
     }
     // Stock asks for max(header, entry) scratch (`_nv017931rm` 0x942872); PMU exits at 0x17781 if smaller.
     let scratch = window.header.max(window.entry);
@@ -9522,11 +9529,6 @@ fn pmu_send_clk_group(
 #[inline(never)]
 fn runtime_pmu_clk_load_groups(io: &mut PmuIo<'_, '_>) {
     use nv_rs_core::gpu::pmu_clk_groups::ClkGroup;
-    // stock divergence SD-219: CLK groups are uploaded only when `v100_power_balance` is on.
-    // SAFETY: the parameter getter takes no arguments and only reads a module flag.
-    if !unsafe { nv_rs_v100_power_balance() } {
-        return;
-    }
     // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for this call.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let saved_budget = *field!(io, budget);
@@ -9542,10 +9544,7 @@ fn runtime_pmu_clk_load_groups(io: &mut PmuIo<'_, '_>) {
     let mut status = 0u32;
     for group in groups {
         status = pmu_send_clk_group(io, gpu_id, group);
-        if status != 0 || field!(io, transport).has_failed() {
-            if status == 0 {
-                status = 0x207;
-            }
+        if status != 0 {
             break;
         }
         done += 1;
@@ -9554,6 +9553,56 @@ fn runtime_pmu_clk_load_groups(io: &mut PmuIo<'_, '_>) {
     *field!(io, budget) = saved_budget;
     // SAFETY: the logger consumes only scalar diagnostic values.
     unsafe { nv_rs_pmu_power_log(gpu_id, 27, 2, status, done) };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_read_vf_status(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> (u32, u32) {
+    use nv_rs_core::gpu::{pmu_clk_groups::ClkGroup, pmu_clk_vf_status as vf};
+    let Some(memory) = Storage::zeroed(vf::RM_WINDOW_BYTES) else {
+        return (0x201, 0);
+    };
+    // SAFETY: `memory` owns `RM_WINDOW_BYTES` zeroed bytes and nothing else refers to them.
+    let out = unsafe { &mut *memory.pointer.cast::<[u8; vf::RM_WINDOW_BYTES]>().as_ptr() };
+    // GET_STATUS reads the header at 0x178ea and imports its mask at 0x17946..0x17949.
+    if let Err(code) = pmu_stage_clk_group(
+        io,
+        ClkGroup::VfPoint,
+        out,
+        vf::CLK_VF_POINT_STATUS_OFFSET as u32,
+        vf::HEADER_BYTES,
+    ) {
+        return (code, 0);
+    }
+    if let Err(status) = field!(io, transport).read_gv100_vf_status_on(io, out, pmu_fbq::Queue::High) {
+        pmu_handle_if_halted(io, gpu_id);
+        return (0x1000 | status.0, 0);
+    }
+    vf::ClkVfStatus::parse(out).map_or((0x209, 0), |parsed| (0, parsed.mclk_logic_vmin_uv()))
+}
+
+/// SD-219: require clean setup before PERF LOAD; missing VOLT_RAIL can halt at 0x204b1.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_perf_load(io: &mut PmuIo<'_, '_>, groups_clean: bool) {
+    if !groups_clean || *field!(io, volt_groups_loaded) != Some(true) || !*field!(io, clk_groups_loaded) {
+        return;
+    }
+    // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for this call.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let saved_budget = *field!(io, budget);
+    *field!(io, budget) = None;
+    let mut rpc = nv_rs_core::gpu::pmu_vfe::build_gv100_vfe_load_rpc(true);
+    let load_st = pmu_exec_clean_rpc(io, gpu_id, &mut rpc);
+    let (st, detail) = if load_st != 0 {
+        (load_st, 0)
+    } else {
+        pmu_read_vf_status(io, gpu_id)
+    };
+    *field!(io, perf_loaded) = st == 0;
+    *field!(io, budget) = saved_budget;
+    // SAFETY: the logger consumes only scalar diagnostic values.
+    unsafe { nv_rs_pmu_power_log(gpu_id, 27, 3, st, detail) };
 }
 
 #[cfg(not(nv_rs_edu_guest))]

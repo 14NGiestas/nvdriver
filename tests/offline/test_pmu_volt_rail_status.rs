@@ -61,6 +61,7 @@ struct State {
     therm_loaded: RefCell<bool>,
     volt_groups_loaded: RefCell<Option<bool>>,
     clk_groups_loaded: RefCell<bool>,
+    perf_loaded: RefCell<bool>,
     kernel_state: RefCell<u32>,
     events: RefCell<pmu_events::Tally>,
     deferred: RefCell<u32>,
@@ -742,6 +743,7 @@ enum ClaimLoss {
 
 struct Post {
     seq: u8,
+    element: u32,
     command: [u8; 4],
     heap_bytes: u16,
 }
@@ -802,6 +804,7 @@ struct PmuIo<'a, 'b> {
     fail_on_func: Option<u8>,
     fw_on_func: Option<(u8, u8)>,
     cmd_mode: Option<([u8; 4], usize, Mode)>,
+    bad_vf_curve: bool,
     number: u16,
     /// The channel whose copy-out record cannot be read.
     copy_out_read_fails: Option<u8>,
@@ -928,6 +931,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             fail_on_func: None,
             fw_on_func: None,
             cmd_mode: None,
+            bad_vf_curve: false,
             number: 1,
             copy_out_read_fails: None,
             copy_out_power: Vec::new(),
@@ -1163,6 +1167,7 @@ impl Io for PmuIo<'_, '_> {
             let seq = self.surface[start as usize + 0xb];
             self.posts.push(Post {
                 seq,
+                element: start,
                 command: [
                     self.surface[req + 1],
                     func,
@@ -1261,8 +1266,7 @@ impl Io for PmuIo<'_, '_> {
             clock::NS.set(at_ns);
         }
         self.auto_replied = self.posts.len();
-        let idx = (self.regs[&LPQ_HEAD] + ELEMENTS - 1) % ELEMENTS;
-        let at = (LPQ_OFFSET + idx * COMMAND_ELEMENT + REQUEST_OFFSET) as usize;
+        let at = (self.posts.last().unwrap().element + REQUEST_OFFSET) as usize;
         let func = self.surface[at + 2];
         let copy_out = self.surface[at + 0x11];
         if copy_out == 1 && self.surface[at + 0x10] == gv100_pmu_tables::COPY_OUT.class {
@@ -1276,6 +1280,20 @@ impl Io for PmuIo<'_, '_> {
             let row = gv100_pmu_tables::vfe_var_status_at(0).unwrap() as usize;
             self.surface[row] = 7;
             self.surface[row + 0x10..][..4].copy_from_slice(&1949u32.to_le_bytes());
+        }
+        if self.surface[at + 1] == 0x0d && func == 0 && copy_out == 1 && self.surface[at + 0x10] == 5 {
+            use nv_rs_core::gpu::pmu_clk_vf_status as vf;
+            let base = vf::CLK_VF_POINT_STATUS_OFFSET;
+            assert_eq!((self.surface[base], self.surface[base + 2]), (5, 5), "VF status header not staged");
+            let gpc = (0..128u32).map(|i| (405 + 15 * i.saturating_sub(1), (450_000 + 6250 * i).max(650_000)));
+            let fixed = [(877, 693_750), (810, 650_000), (1080, 693_750), (1325, 768_750)];
+            for (slot, (freq, volt)) in gpc.chain(fixed).enumerate() {
+                let s = base + vf::HEADER_BYTES + slot * vf::ENTRY_STRIDE;
+                self.surface[s] = if slot < 128 { 3 } else { 2 };
+                let f = if self.bad_vf_curve && slot == 1 { 0 } else { freq };
+                self.surface[s + 0x0c..][..4].copy_from_slice(&f.to_le_bytes());
+                self.surface[s + 0x10..][..4].copy_from_slice(&volt.to_le_bytes());
+            }
         }
         self.surface[at + 5] = if let Some((target_func, fw)) = self.fw_on_func {
             if func == target_func { fw } else { 0 }
@@ -6010,7 +6028,7 @@ fn power_balance_sends_clk_groups_one_through_five_in_order() {
     let clk_posts = |io: &PmuIo<'_, '_>| -> Vec<([u8; 4], u16)> {
         io.posts
             .iter()
-            .filter(|p| p.command[0] == 0x0d)
+            .filter(|p| p.command[0] == 0x0d && p.command[3] == 0)
             .map(|p| (p.command, p.heap_bytes))
             .collect()
     };
@@ -6092,5 +6110,86 @@ fn power_balance_sends_clk_groups_one_through_five_in_order() {
         assert_eq!(sent, vec![[0x0d, 0, 1, 0], [0x0d, 0, 2, 0]]);
         assert!(!*io.state.clk_groups_loaded.borrow());
         assert_eq!(stage27_clk(), vec![(2, 0x202, 2)]);
+    });
+}
+
+const PERF_LOAD: [u8; 4] = [0x13, 2, 1, 0];
+const VF_STATUS: [u8; 4] = [0x0d, 0, 5, 1];
+
+#[test]
+fn power_balance_runs_perf_load_and_vf_copy_out_only_after_volt_and_clk() {
+    // Success follows a short fuse reply, with low V/F points equal at the 650 mV clamp.
+    // Admission refusals post neither command; LOAD errors skip VF, and bad VF never validates.
+    for (enabled, fault, perf_fault, curve, count, status) in [
+        (true, None, Some(([0x19, 1], Mode::Unclean(2, 0, 0))), false, 2, Some(0)),
+        (false, None, None, false, 0, None),
+        (true, Some(([0x0e, 0, 0x14, 0], Mode::Fw(0x56))), None, false, 0, None),
+        (true, Some(([0x0e, 3, 0, 0], Mode::Unclean(2, 0, 1))), None, false, 0, None),
+        (true, Some(([0x0d, 0, 3, 0], Mode::Unclean(2, 0, 1))), None, false, 0, None),
+        (true, None, Some(([0x19, 0], Mode::Unclean(2, 0, 1))), false, 0, None),
+        (true, None, Some(([0x1c, 0], Mode::Unclean(0, 1, 0))), false, 0, None),
+        (true, Some((PERF_LOAD, Mode::Fw(0x56))), None, false, 1, None),
+        (true, Some((PERF_LOAD, Mode::Unclean(2, 0, 1))), None, false, 1, Some(0xc0)),
+        (true, Some((PERF_LOAD, Mode::Unclean(0, 1, 0))), None, false, 1, Some(0xc0)),
+        (true, Some((PERF_LOAD, Mode::Silent)), None, false, 1, None),
+        (true, Some((VF_STATUS, Mode::Fw(0x56))), None, false, 2, None),
+        (true, Some((VF_STATUS, Mode::Unclean(2, 0, 1))), None, false, 2, None),
+        (true, Some((VF_STATUS, Mode::Unclean(0, 1, 0))), None, false, 2, None),
+        (true, None, None, true, 2, Some(0x209)),
+    ] {
+        runtime_case(693_750, |io| {
+            let unretired = matches!(fault, Some((PERF_LOAD, Mode::Silent) | (VF_STATUS, Mode::Unclean(0, 1, 0))));
+            setup_clk_balance(io, 2);
+            if status == Some(0) { io.state.pmu_vbios.replace(Some(PmuVbios(curve_rom::rom()))); }
+            io.cmd_mode = fault.map(|(cmd, mode)| (cmd, 1, mode));
+            io.perf_mode = perf_fault;
+            io.bad_vf_curve = curve;
+            POWER_BALANCE.set(enabled);
+            POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
+            let _ = start_up_to(io, 0);
+            POWER_ACCEPTED.set(None);
+            POWER_BALANCE.set(false);
+            let sent: Vec<_> = io.posts.iter().map(|p| p.command).filter(|c| [PERF_LOAD, VF_STATUS].contains(c)).collect();
+            assert_eq!(sent, [PERF_LOAD, VF_STATUS][..count], "{enabled} {fault:x?} {perf_fault:x?} {curve}");
+            assert_eq!(*io.state.perf_loaded.borrow(), status == Some(0));
+            let logs: Vec<_> = POWER_LOGS.with(|v| v.borrow().iter().filter(|l| l.0 == 27 && l.1 == 3).map(|l| (l.2, l.3)).collect());
+            assert_eq!(logs.len(), usize::from(count != 0));
+            if count != 0 {
+                assert!(status.map_or(logs[0].0 != 0, |st| logs[0].0 == st), "{logs:x?}");
+            }
+            if status == Some(0) {
+                assert!(io.posts.iter().any(|p| p.command == [0x13, 0, 0x19, 1]));
+                assert!(!*io.state.replies_clean.borrow());
+                assert_eq!(logs, [(0, 693_750)]);
+                assert!(pmu_handle_halted_cpuctl(io, 0, 1 << 4));
+                assert!(!*io.state.perf_loaded.borrow());
+            }
+            if unretired {
+                let held = io.posts.iter().rev().find(|p| p.command == sent[count - 1]).unwrap().element as usize;
+                let bytes = io.surface[held..][..COMMAND_ELEMENT as usize].to_vec();
+                io.state.pmu_vbios.replace(Some(PmuVbios::with_fan()));
+                io.registers.fan_source = 0x0800_0000;
+                fan_on(io);
+                io.state.status_shape.replace(Some((1, 1)));
+                io.copy_out_power = vec![(0, 200_000)];
+                for tick in 1..=u64::from(ELEMENTS) {
+                    clock::NS.set(tick * S);
+                    assert_eq!(pmu_power_read(io), Some(200_000));
+                    assert_eq!(fan_rpm(io), Some(Ok(0x469)));
+                }
+                assert_eq!(io.surface[held..][..COMMAND_ELEMENT as usize], bytes);
+                assert_eq!(io.surface_held(FixedSurface::ClkVfPointStatus), count == 2);
+            }
+        });
+    }
+}
+
+#[test]
+fn vf_status_header_write_failure_does_not_post() {
+    runtime_case(693_750, |io| {
+        setup_clk_balance(io, 2);
+        io.surface.truncate(nv_rs_core::gpu::pmu_clk_vf_status::CLK_VF_POINT_STATUS_OFFSET);
+        assert_eq!(pmu_read_vf_status(io, 0), (0x206, 0));
+        assert!(io.posts.is_empty());
     });
 }
