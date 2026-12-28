@@ -57,6 +57,8 @@ FUNCTIONS = [
     "pmu_fan_load_on",
     "teardown_gv100_pmu_fan",
     "show_fan_in_hwmon",
+    "runtime_pmu_fan_on_active",
+    "publish_fan_to_rm",
     "runtime_pmu_fan_status",
     "pmu_fan_cooler_status",
     "pmu_surface_at",
@@ -248,8 +250,9 @@ def extract_production(bringup_path: Path) -> str:
     )
     on_active_src = source[source.index("                                    let on_active = |"):]
     on_active_src = on_active_src[:on_active_src.index("                                    *runtime_result =")]
-    assert "pmu_fan_startup_pmu_alive(&pio)" in on_active_src
+    assert "runtime_pmu_fan_on_active(&mut pio)" in on_active_src
     assert "&on_active," in source
+    assert "runtime_pmu_fan_status(" not in on_active_src
     chunks.extend(re.findall(r"^const (?:START_VOLT_TRIES|TICK_PMU_US|POWER_READ_US): \w+ = \w+;$", source, re.M))
     start = source.index("struct RuntimeP0State {")
     state = source[start:source.index("\n}", start) + 2].replace("crate::gpu::", "gpu::")

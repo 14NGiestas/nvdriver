@@ -5200,8 +5200,8 @@ fn run_runtime_engines(
                                         // SAFETY: only this worker uses `Parts`, which outlives the
                                         // runtime, and no other borrow is live where this is called.
                                         let parts = unsafe { &mut *parts_ptr };
-                                        let pio = PmuIo { registers, parts };
-                                        pmu_fan_startup_pmu_alive(&pio)
+                                        let mut pio = PmuIo { registers, parts };
+                                        runtime_pmu_fan_on_active(&mut pio)
                                     };
                                     *runtime_result = crate::bar1_bringup::run_runtime_hold(
                                         io.registers,
@@ -8271,6 +8271,8 @@ struct FanSession {
     posted: bool,
     /// The slots of the cooler group that the PMU accepted in this session, 0 without one.
     coolers: u32,
+    /// The cooler as reported to the fan controls, after FAN_LOAD(1) succeeds.
+    report: Option<gv100_pmu_tables::Gv100FanCoolerReport>,
     /// The last answer to the status query, or why there is none. `None` before the first.
     status: Option<Result<gv100_pmu_tables::Gv100FanCoolerStatus, u32>>,
 }
@@ -8321,7 +8323,7 @@ fn pmu_fan_session_open(io: &mut PmuIo<'_, '_>) -> Result<(), NoFanSession> {
     let transport = field!(io, transport);
     let mut cooling = fan_cooler::Gv100CoolingSession::new(transport, io).ok_or(Missing)?;
     cooling.set_vbios(transport, io, summary).map_err(|_| Missing)?;
-    *field!(io, fan) = Some(FanSession { cooling, words, posted: false, coolers: 0, status: None });
+    *field!(io, fan) = Some(FanSession { cooling, words, posted: false, coolers: 0, report: None, status: None });
     Ok(())
 }
 
@@ -8412,6 +8414,12 @@ fn pmu_fan_load_on(io: &mut PmuIo<'_, '_>, fan: &mut FanSession) -> u32 {
     let transport = field!(io, transport);
     let status = fan.cooling.load_pmu_fan(transport, io).status();
     fan.posted |= transport.last_execute_published();
+    if status == 0 {
+        fan.report = field!(io, pmu_vbios)
+            .as_ref()
+            .and_then(PmuVbios::tables)
+            .and_then(|vb| vb.gv100_fan_cooler_report(fan.coolers.trailing_zeros() as u8, fan.words));
+    }
     status
 }
 
@@ -8478,8 +8486,49 @@ fn show_fan_in_hwmon(gpu_id: u32, cooler: Option<gv100_pmu_tables::Gv100FanCoole
     unsafe { nv_rs_hwmon_update_fan(gpu_id, mask, pwm, rpm) };
 }
 
+/// Publish the cooler and a pending status before the opener can see them (stock divergence SD-187).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_fan_on_active(io: &mut PmuIo<'_, '_>) -> bool {
+    if !pmu_fan_startup_pmu_alive(io) {
+        return false;
+    }
+    if let Some(fan) = field!(io, fan).as_ref() {
+        // SAFETY: the locked registers provide a live PCI token.
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+        let generation = crate::rmapi_node::live_fan::live_fan_generation(gpu_id);
+        publish_fan_to_rm(gpu_id, generation, fan, Err(pmu_fbq::TIMEOUT.0));
+    }
+    true
+}
+
+/// Publishes a cooler and its latest result after successful fan control and runtime activation.
+#[cfg(not(nv_rs_edu_guest))]
+fn publish_fan_to_rm(
+    gpu_id: u32,
+    generation: Option<u32>,
+    fan: &FanSession,
+    status: Result<gv100_pmu_tables::Gv100FanCoolerStatus, u32>,
+) {
+    use crate::rmapi_node::live_fan;
+    let (Some(report), Some(generation)) = (fan.report, generation) else {
+        return;
+    };
+    // Preserve clean RM statuses. Translate pending requests and uncertain timeouts without
+    // trusting the error codes from other uncertain replies (stock divergence SD-187).
+    let error = |code: u32| match code {
+        0x63 | 0x8000_0065 => pmu_fbq::TIMEOUT,
+        1..0x80 | 0xffff => NvStatus(code),
+        _ => pmu_fbq::INVALID_STATE,
+    };
+    let sample = status.map(|cooler| report.status(&cooler)).map_err(error);
+    // The status first: a client must not find a cooler without one.
+    live_fan::publish_live_fan_status(gpu_id, generation, status.ok().map(|cooler| cooler.pwm_current), sample);
+    live_fan::publish_live_fan_info(gpu_id, generation, Some(report.identity));
+}
+
 /// Asks the PMU for the state of the cooler, keeps the answer in the fan session and shows it
-/// in hwmon. Without a session there is nothing to ask. Runs once a second, where stock asks
+/// in hwmon and NVML. Without a session there is nothing to ask. Runs once a second, where stock asks
 /// when a client does; its timer poller is off on a GV100 (stock divergence SD-187).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
@@ -8489,8 +8538,10 @@ fn runtime_pmu_fan_status(io: &mut PmuIo<'_, '_>) {
     };
     // SAFETY: the locked GPU registers provide the live PCI token.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let generation = crate::rmapi_node::live_fan::live_fan_generation(gpu_id);
     let status = pmu_fan_cooler_status(io, gpu_id, &fan);
     show_fan_in_hwmon(gpu_id, status.ok());
+    publish_fan_to_rm(gpu_id, generation, &fan, status);
     if fan.status.map(Result::err) != Some(status.err()) {
         let (rpm, pwm) = status.map_or((0, 0), |cooler| (cooler.rpm, cooler.pwm_requested));
         // SAFETY: the logger consumes only scalar values.

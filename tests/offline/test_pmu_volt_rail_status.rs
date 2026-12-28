@@ -24,6 +24,7 @@ use pmu_volt::{
     SS_OFF_VOLT_RAIL_GET_STATUS as BASE, SS_SIZE_VOLT_RAIL_GET_STATUS as SIZE,
     VOLT_RAIL_STATUS_ENTRY_BYTES as ENTRY, VOLT_RAIL_STATUS_HDR_BYTES as HDR,
 };
+use rmapi_node::live_fan;
 use std::collections::BTreeMap;
 
 mod clock {
@@ -603,6 +604,36 @@ mod rmapi_node {
         }, &mut policy);
         if !valid || failed { return None; }
         policy.memory_power_policy()
+    }
+    /// The fan facts of the RM node: what the worker published, in its order.
+    pub mod live_fan {
+        use super::super::*;
+        use fan_cooler::{LiveFanCoolerIdentity, LivePmuFanStatus};
+        thread_local! {
+            /// `None` while the runtime is not active.
+            pub static GENERATION: Cell<Option<u32>> = const { Cell::new(Some(7)) };
+            pub static SAMPLE: Cell<Option<(Option<u32>, Result<LivePmuFanStatus, NvStatus>)>> = const { Cell::new(None) };
+            pub static COOLER: Cell<Option<LiveFanCoolerIdentity>> = const { Cell::new(None) };
+        }
+        pub fn live_fan_generation(_: u32) -> Option<u32> {
+            GENERATION.get()
+        }
+        pub fn publish_live_fan_status(
+            _: u32,
+            generation: u32,
+            pwm: Option<u32>,
+            status: Result<LivePmuFanStatus, NvStatus>,
+        ) -> bool {
+            assert_eq!(Some(generation), GENERATION.get());
+            assert!(COOLER.get().is_none() || SAMPLE.get().is_some(), "the status comes first");
+            SAMPLE.set(Some((pwm, status)));
+            true
+        }
+        pub fn publish_live_fan_info(_: u32, generation: u32, cooler: Option<LiveFanCoolerIdentity>) -> bool {
+            assert_eq!(Some(generation), GENERATION.get());
+            COOLER.set(cooler);
+            true
+        }
     }
     pub fn gpu_locked_gpc_clocks(_: u32) -> (GpcClockLock, u32) {
         ASKED.get().lock
@@ -1828,11 +1859,29 @@ fn with_running_fan(test: impl FnOnce(&mut PmuIo<'_, '_>)) {
 /// One tick. The speed that the session holds after it, or why it has none.
 fn fan_rpm(io: &mut PmuIo<'_, '_>) -> Option<Result<u32, u32>> {
     HWMON_FAN.set(None);
+    live_fan::SAMPLE.set(None);
+    live_fan::COOLER.set(None);
     runtime_pmu_fan_status(io);
     let fan = io.state.fan.borrow();
     let rpm = fan.as_ref().and_then(|fan| fan.status).map(|status| status.map(|cooler| cooler.rpm));
     // 0x4c8b of 0x10000 is 30 %. Any status but a good one clears both files.
     assert_eq!(HWMON_FAN.get(), rpm.map(|rpm| rpm.map_or((0, 0, 0), |rpm| (3, 76, rpm))));
+    // The RM node gets the same answer, or the status that stock's control would return.
+    let told = live_fan::SAMPLE.get().map(|(pwm, status)| {
+        assert_eq!(pwm, status.ok().map(|_| 0x4c8b));
+        let cooler = live_fan::COOLER.get().unwrap();
+        assert_eq!((cooler.cooler_type, cooler.info.control_unit, cooler.info.pwm_freq_hz), (2, 1, 25_000));
+        status.map(|status| (status.rpm_curr, status.rpm_max, status.rpm_target))
+    });
+    let active = live_fan::GENERATION.get().is_some() && fan.as_ref().is_some_and(|fan| fan.report.is_some());
+    let want = rpm.filter(|_| active).map(|rpm| match rpm {
+        Ok(rpm) => Ok((rpm, 4000, 0x46a)),
+        Err(code @ (0x1f | 0x56 | 0xffff)) => Err(NvStatus(code)),
+        Err(0x63 | 0x8000_0065) => Err(NvStatus(0x65)),
+        Err(0x40 | 0x84 | 0x85 | 0x8000_0000 | 0x8000_001f | 0x8000_0056 | 0x8000_ffff) => Err(NvStatus(0x40)),
+        Err(other) => panic!("{other:#x}"),
+    });
+    assert_eq!(told, want);
     rpm
 }
 
@@ -1867,6 +1916,39 @@ fn fan_status_query_asks_for_the_accepted_coolers_and_keeps_the_answer() {
 }
 
 #[test]
+fn only_a_loaded_cooler_is_published_after_runtime_activation() {
+    for (generation, refused) in [(None, None), (Some(8), Some(POLICIES)), (Some(8), Some(FAN_ON)), (Some(8), None)] {
+        with_fan_image(Some(PmuVbios::with_fan()), |io| {
+            io.therm_set_mode = refused.map(|command| (command[2], Mode::Fw(1)));
+            assert!(!start_fan(io).2);
+            assert_ne!(io.state.fan.borrow().as_ref().unwrap().coolers, 0);
+            live_fan::GENERATION.set(generation);
+            assert_eq!(fan_rpm(io), Some(refused.map_or(Ok(0x469), |_| Err(NO_FAN_CONTROL))));
+            let visible = generation.is_some() && refused.is_none();
+            assert_eq!(live_fan::COOLER.get().is_some(), visible);
+            assert_eq!(live_fan::SAMPLE.get().is_some(), visible);
+        });
+    }
+}
+
+#[test]
+fn a_cooler_keeps_the_slot_of_its_rom_row() {
+    let PmuVbios(mut rom) = PmuVbios::with_fan();
+    // The cooler moves to row 1, behind an empty row, and the policy names it there.
+    rom[0x303] = 2;
+    rom.copy_within(0x304..0x31e, 0x31e);
+    rom[0x304..0x31e].fill(0);
+    rom[0x204 + 2] = 1;
+    with_fan_image(Some(PmuVbios(rom)), |io| {
+        fan_on(io);
+        assert_eq!(io.state.fan.borrow().as_ref().unwrap().coolers, 2);
+        live_fan::COOLER.set(None);
+        runtime_pmu_fan_status(io);
+        assert_eq!(live_fan::COOLER.get().unwrap().cooler_slot, 1);
+    });
+}
+
+#[test]
 fn the_fan_close_clears_the_speed_in_hwmon() {
     for mode in [Mode::AutoReply, Mode::Silent] {
         with_running_fan(|io| {
@@ -1881,7 +1963,12 @@ fn the_fan_close_clears_the_speed_in_hwmon() {
 #[test]
 fn a_fan_status_answer_that_is_not_clean_gives_no_speed() {
     for (mode, kind, status) in [
+        (Mode::Fw(1), 2, 0x56),
         (Mode::Fw(2), 2, 0x1f),
+        (Mode::Fw(0xff), 2, 0xffff),
+        (Mode::Unclean(0, 1, 1), 2, 0x8000_0056),
+        (Mode::Unclean(0, 1, 2), 2, 0x8000_001f),
+        (Mode::Unclean(0, 1, 0xff), 2, 0x8000_ffff),
         (Mode::Unclean(2, 0, 0), 2, 0x8000_0000),
         // A row that the PMU did not write, and one of another type.
         (Mode::Ack, 0, 0x85),
@@ -1891,8 +1978,16 @@ fn a_fan_status_answer_that_is_not_clean_gives_no_speed() {
             assert_eq!(fan_rpm(io), Some(Ok(0x469)));
             (io.mode, io.fan_row) = (if kind == 2 { mode } else { io.mode }, fan_row(kind, 0x500));
             assert_eq!(fan_rpm(io), Some(Err(status)), "{mode:?} {kind}");
-            assert_eq!(fan_rpm(io), Some(Err(status)), "{mode:?} {kind}");
-            assert_eq!(fan_status_logs(), [(13, 0, 0x469, 0x5c8c), (13, status, 0, 0)], "{mode:?} {kind}");
+            let mut expected = vec![(13, 0, 0x469, 0x5c8c), (13, status, 0, 0)];
+            // A bad checksum leaves the status surface held, so the next poll reports it busy.
+            let repeated = if matches!(mode, Mode::Unclean(_, 1, _)) {
+                expected.push((13, 0x63, 0, 0));
+                0x63
+            } else {
+                status
+            };
+            assert_eq!(fan_rpm(io), Some(Err(repeated)), "{mode:?} {kind}");
+            assert_eq!(fan_status_logs(), expected, "{mode:?} {kind}");
         });
     }
     for loss in [ClaimLoss::Revoked, ClaimLoss::Remapped] {
@@ -2228,7 +2323,7 @@ fn fan_on(io: &mut PmuIo<'_, '_>) {
     for mode in [None, Some(initial)] {
         let _ = pmu_fan_group_set(io, 0, &mut fan, mode);
     }
-    let _ = fan.cooling.load_pmu_fan(&mut io.state.transport.borrow_mut(), io);
+    let _ = pmu_fan_load_on(io, &mut fan);
     io.state.fan.replace(Some(fan));
 }
 
@@ -2527,12 +2622,27 @@ fn pre_park_gate_fails_active_fan_on_recorded_halt_and_keeps_passive_fallback() 
                 io.state.transport.borrow_mut().mark_falcon_halted();
             }
             assert_eq!(pmu_fan_startup_pmu_alive(io), expect_ok, "{name}");
-            let got = bar1_pre_park_gate(Ok(()), io, &|pio| pmu_fan_startup_pmu_alive(pio));
+            let got = bar1_pre_park_gate(Ok(()), io, &runtime_pmu_fan_on_active);
             assert_eq!(got, if expect_ok { Ok(()) } else { Err(-5) }, "{name}");
             // An already-failed activate_runtime error is preserved without running on_active.
             assert_eq!(bar1_pre_park_gate(Err(-12), io, &|_| panic!("must not run")), Err(-12), "{name}");
         });
     }
+    with_running_fan(|io| {
+        io.sync_pwm = true;
+        io.set_synced_uv(693_750);
+        let mut run = started(io, 750_000);
+        let posts = io.posts.len();
+        assert_eq!(bar1_pre_park_gate(Ok(()), io, &runtime_pmu_fan_on_active), Ok(()));
+        assert_eq!(io.posts.len(), posts);
+        let cooler = live_fan::COOLER.get().unwrap();
+        assert_eq!(live_fan::SAMPLE.get(), Some((None, Err(pmu_fbq::TIMEOUT))));
+        tick_once(io, &mut run);
+        assert_eq!(fan_queries(io), 1);
+        let (pwm, status) = live_fan::SAMPLE.get().unwrap();
+        assert_eq!((pwm, status.unwrap().rpm_curr), (Some(0x4c8b), 0x469));
+        assert_eq!(live_fan::COOLER.get(), Some(cooler));
+    });
 }
 
 #[test]
