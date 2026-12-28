@@ -5204,9 +5204,9 @@ pub(crate) fn pre_for_file(
             }
         }
     }
-    // R610 NVML asks `0x2080_8546` event `0x15` for GPU Shutdown Temp; R580 GSP-RM answers
-    // that event (and `0x16`) with NOT_SUPPORTED. Answer it from the thermal limits the
-    // `0x2080_852a`/`0x2080_852c` policy reply already carries (e.g. 94 C on a CMP 50HX).
+    // R610 NVML uses event 0x15 for GPU shutdown. R580 NVML also enumerates it,
+    // but stock 580.178.04 on TU102 and AD102 preserves NOT_SUPPORTED there.
+    // Substituting the GPU shutdown reading can change the AD102 slowdown T.Limit.
     if !g.gmc()
         && m.class == 0x2080
         && cmd == 0x2080_8546
@@ -5225,7 +5225,10 @@ pub(crate) fn pre_for_file(
                     nv_rs_hwmon_update_sample(m.gpu, &sample);
                 }
             }
-            if let Some(tc_mc) = shutdown {
+            // Passive hwmon still needs discovery when the caller sees the refusal.
+            let preserve_refusal =
+                event == 0x15 && node.negotiated_major_for(file_owner, owner) == Some(580);
+            if let Some(tc_mc) = shutdown.filter(|_| !preserve_refusal) {
                 if nv_rs_core::rmapi::nvml_ctrl::fill_thermal_event_temp_reply(
                     params,
                     event,
@@ -24419,6 +24422,68 @@ mod tests {
                 let _ = answer(&mut cache, 4, 0, r);
                 assert_eq!(ask(&cache, 3), kept);
             }
+        }
+    }
+
+    #[test]
+    fn thermal_shutdown_event_respects_the_callers_release() {
+        let (gpu, owner, client, subdev) = (0x580c_a015, 0x580c_0015, 0xc1e5_8015, 0x2080_8015);
+        let cmd = 0x2080_8546;
+        let refused = control_reply(cmd, ST_NOT_SUPPORTED, &[]);
+        let limit = |event, degrees| {
+            let mut reply = [0u8; 24];
+            reply[0] = event;
+            wr(&mut reply, 4, degrees << 8);
+            control_reply(cmd, 0, &reply)
+        };
+        let slowdown = limit(0x0d, 99u32);
+        let shutdown = limit(0x16, 104u32);
+        // Discover on the first refusal and reuse the limits on the second.
+        // A refused R580 event must retain the entire request, including
+        // the offset selector and dirty output.
+        for (version, event, want) in [
+            (&b"580.178.04"[..], 0x15, ST_NOT_SUPPORTED),
+            (b"610.43.02", 0x15, 0),
+            (b"620.85.02", 0x15, 0),
+            (b"580.178.04", 0x16, 0),
+        ] {
+            let replies = [&refused, &slowdown, &shutdown, &refused]
+                .map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice()));
+            crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let mut node = Node::new();
+                    let mut request = [0u8; 72];
+                    request[8..8 + version.len()].copy_from_slice(version);
+                    assert_eq!(node.check_version_str(owner, &mut request), 0);
+                    ga10x::get(gpu).unwrap().test_pending_thermal_limits();
+                    for (parent, object, class) in [(0, client, 0), (client, subdev, 0x2080)] {
+                        assert!(add(Mirror { gpu, owner, client, parent, object, class, ..EMPTY }));
+                    }
+                    for offset in [0, 1] {
+                        let mut params = [0u8; 24];
+                        params[0] = event;
+                        params[4] = 0xa5;
+                        params[8] = offset;
+                        let before = params;
+                        let r = control_through_pre(
+                            &mut node, (client, owner), subdev, cmd, &mut params, &mut [],
+                        );
+                        assert_eq!(r, (Some(0), want), "{version:?}, event {event:#x}");
+                        if want == ST_NOT_SUPPORTED {
+                            assert_eq!(params, before);
+                        } else {
+                            assert_eq!(params[0], event);
+                            assert_eq!(rd(&params, 4), 104 << 8);
+                        }
+                    }
+                    drop_client(gpu, client);
+                });
+                assert_eq!(gsp.test_cmdq_writes(), 4);
+                let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+                for (i, id) in (0u32..).zip([event, 0x0d, 0x16, event]) {
+                    assert_eq!(gsp.test_cmdq_payload(i, h + 24)[h], id);
+                }
+            });
         }
     }
 

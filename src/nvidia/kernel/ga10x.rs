@@ -2501,6 +2501,12 @@ impl Ga10xGpu {
         core::mem::replace(&mut self.gsp, gsp)
     }
 
+    /// Start with only thermal limit discovery pending.
+    #[cfg(test)]
+    pub(crate) fn test_pending_thermal_limits(&mut self) {
+        self.hwmon_disc = tests::pending_thermal_limits();
+    }
+
     /// Reports a runlist for `NV2080_ENGINE_TYPE_*` `engine`.
     #[cfg(test)]
     pub(crate) fn test_report_engine(&mut self, engine: usize) {
@@ -8402,7 +8408,7 @@ mod tests {
         PM_QUARANTINE_PERMANENT,
     };
 
-    fn pending_thermal_limits() -> nv_rs_core::gpu::hwmon_telemetry::HwmonDiscovery {
+    pub(super) fn pending_thermal_limits() -> nv_rs_core::gpu::hwmon_telemetry::HwmonDiscovery {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         ht::HwmonDiscovery {
             therm_ch_state: ht::PROBE_UNSUPPORTED,
