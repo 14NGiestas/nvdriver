@@ -3575,6 +3575,8 @@ pub enum Backing {
         pages: OsToken,
         writable: bool,
         gpu_cacheable: bool,
+        /// Uncompressed layout of the imported pages. Zero uses the mapping GPU's default.
+        pte_kind: u8,
     },
 }
 
@@ -10381,6 +10383,7 @@ mod tests {
             pages: 0x5678,
             writable: true,
             gpu_cacheable: false,
+            pte_kind: 0,
         };
         let object = |handle| Object {
             client: 1,
@@ -10405,6 +10408,7 @@ mod tests {
                 pages: 0x5678,
                 writable: true,
                 gpu_cacheable: false,
+                pte_kind: 0,
             }
         ));
         assert!(!table.has_backing_ref(
@@ -14037,6 +14041,7 @@ mod tests {
                 pages: 2,
                 writable: true,
                 gpu_cacheable: false,
+                pte_kind: 0,
             },
             p2p: 0,
             device_read_only: false,
@@ -14077,6 +14082,7 @@ mod tests {
                 pages: 0x5678,
                 writable: true,
                 gpu_cacheable: false,
+                pte_kind: 0,
             },
             p2p: 0,
             device_read_only: false,
@@ -14298,6 +14304,7 @@ mod tests {
             pages: 16,
             writable: true,
             gpu_cacheable: false,
+            pte_kind: 0,
         };
         let empty_vid = Backing::Video {
             offset: 0,
