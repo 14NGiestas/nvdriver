@@ -2066,7 +2066,14 @@ static _Thread_local bool gtt_evict;
 void fixture_gtt_evict(bool on);
 void fixture_gtt_evict(bool on) { gtt_evict = on; }
 bool nv_rs_rmapi_gtt_evict_enabled(void) { return gtt_evict; }
-bool nv_rs_rmapi_evict_mapped_enabled(void) { return false; }
+static _Thread_local bool evict_mapped;
+void fixture_evict_mapped(bool on);
+void fixture_evict_mapped(bool on) { evict_mapped = on; }
+bool nv_rs_rmapi_evict_mapped_enabled(void) { return evict_mapped; }
+static _Thread_local bool lock_park;
+void fixture_lock_park(bool on);
+void fixture_lock_park(bool on) { lock_park = on; }
+bool nv_rs_rmapi_lock_park_enabled(void) { return lock_park; }
 bool nv_rs_uvm_trylock(void) { return true; }
 void nv_rs_uvm_unlock(void) {}
 void nv_rs_uvm_lock_both(void) {}

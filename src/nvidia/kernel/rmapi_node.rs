@@ -225,6 +225,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_gtt_evict_enabled() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_lock_park_enabled() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_uvm_trylock() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_uvm_unlock();
@@ -10519,13 +10521,13 @@ pub(crate) fn on_irq_owner_closed(owner: *mut core::ffi::c_void) {
 pub(crate) mod test_locks {
     std::thread_local! {
         pub(super) static AFTER_LOCK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
-        pub(super) static AFTER_UNLOCK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
+        pub(crate) static AFTER_UNLOCK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
         pub(super) static LOCKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
-        pub(super) static DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+        pub(crate) static DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
         pub(crate) static TRYLOCK_BUSY: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         pub(crate) static TRYLOCK_BUSY_COUNT: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
         pub(crate) static AFTER_TRYLOCK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
-        pub(super) static UNLOCKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+        pub(crate) static UNLOCKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
         /// A signal is pending.
         pub(super) static INTERRUPTED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
@@ -14620,22 +14622,11 @@ fn test_block(len: usize, words: &[(usize, u32)]) -> std::vec::Vec<u8> {
 /// # Safety
 /// The test owns `node`, and no reference into it lives.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
-unsafe fn test_client(node: *mut Node, gpu: u32, owner: u64, root: u32, sub: u32) -> u32 {
-    use nv_rs_core::le::idx::{put_u32, u32 as rd};
-    use nv_rs_core::rmapi::{channel::NoEngine, escape, memory::NoOs};
+pub(crate) unsafe fn test_client(node: *mut Node, gpu: u32, owner: u64, root: u32, sub: u32) -> u32 {
     // SAFETY: as the caller promises.
-    let node = unsafe { &mut *node };
-    node.gpu_open(gpu).unwrap();
-    let caller = Caller { owner, pid: 0, admin: true, gpu_access: u32::MAX, pinned: false };
-    let call = Call { caller, escape: escape::RM_ALLOC, control_node: true };
-    let mut alloc = |words: &[(usize, u32)], params: &mut [u8]| {
-        let mut top = test_block(48, words);
-        put_u32(&mut top, 16, u32::from(!params.is_empty()));
-        let mut writes = UserWrites::default();
-        node.execute_full_kernel(&mut NoOs, &mut NoEngine, &call, &mut top, params, &mut [], &mut writes);
-        assert_eq!(rd(&top, 40), 0, "{words:x?}");
-        rd(&top, 8)
-    };
+    unsafe { (*node).gpu_open(gpu).unwrap() };
+    // SAFETY: as the caller promises.
+    let alloc = |words: &[(usize, u32)], params: &mut [u8]| unsafe { test_alloc(node, owner, words, params) };
     let client = alloc(&[(0, root), (12, 0x41)], &mut []);
     let device = client ^ 0x80_0000;
     let mut params = test_block(56, &[(0, gpu), (4, client), (48, 2)]);
@@ -14644,12 +14635,32 @@ unsafe fn test_client(node: *mut Node, gpu: u32, owner: u64, root: u32, sub: u32
     client
 }
 
+/// An RM_ALLOC of file `owner` that changes only the node, with `words` in its top block. Returns the new handle.
+///
+/// # Safety
+/// As [`test_client`].
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+pub(crate) unsafe fn test_alloc(node: *mut Node, owner: u64, words: &[(usize, u32)], params: &mut [u8]) -> u32 {
+    use nv_rs_core::le::idx::{put_u32, u32 as rd};
+    use nv_rs_core::rmapi::{channel::NoEngine, escape, memory::NoOs};
+    // SAFETY: as the caller promises.
+    let node = unsafe { &mut *node };
+    let caller = Caller { owner, pid: 0, admin: true, gpu_access: u32::MAX, pinned: false };
+    let call = Call { caller, escape: escape::RM_ALLOC, control_node: true };
+    let mut top = test_block(48, words);
+    put_u32(&mut top, 16, u32::from(!params.is_empty()));
+    let mut writes = UserWrites::default();
+    node.execute_full_kernel(&mut NoOs, &mut NoEngine, &call, &mut top, params, &mut [], &mut writes);
+    assert_eq!(rd(&top, 40), 0, "{words:x?}");
+    rd(&top, 8)
+}
+
 /// [`nv_rs_rmapi_execute`] for a call through the control node, without a nested buffer.
 ///
 /// # Safety
 /// As [`test_client`].
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
-unsafe fn test_execute(node: *mut Node, owner: u64, escape: u32, top: &mut [u8], params: &mut [u8]) -> i32 {
+pub(crate) unsafe fn test_execute(node: *mut Node, owner: u64, escape: u32, top: &mut [u8], params: &mut [u8]) -> i32 {
     // SAFETY: plain old data, for which all-zero is a valid value.
     let mut writes: [RmapiWrite; 3] = unsafe { mem::zeroed() };
     let (mut count, mut major) = (0, 0);
@@ -17779,9 +17790,9 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
 }
 
 /// Runs the escape and returns the ioctl result. `writes` receives up to three buffers to
-/// copy to user memory and `write_count` their number. An RM_ALLOC may give the node mutex to
-/// others while it waits ([`with_unlocked_scrub_wait`]), and so may a video heap request ([`evict_mapped`]); it returns
-/// with the mutex held.
+/// copy to user memory and `write_count` their number. An RM_ALLOC or RM_CONTROL may give the node mutex to
+/// others while it waits ([`with_unlocked_scrub_wait`], [`with_unlocked_control_wait`]), and so may a video heap
+/// request ([`evict_mapped`]); it returns with the mutex held.
 ///
 /// # Safety
 /// As for `nv_rs_rmapi_prepare`; `params` holds the `params_length` bytes that call asked
@@ -17831,7 +17842,25 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         if escape == nv_rs_core::rmapi::escape::RM_ALLOC && !nv_rs_rmapi_gtt_evict_enabled() {
             return with_unlocked_scrub_wait(node, (top, top_length), run, crate::gsp_route::scrub_wait_over);
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        if escape == nv_rs_core::rmapi::escape::RM_CONTROL && nv_rs_rmapi_lock_park_enabled() {
+            return with_unlocked_control_wait(node, (top, top_length), run);
+        }
         run()
+    }
+}
+
+/// Others may take the node's lock for 20 us.
+///
+/// # Safety
+/// The caller holds that lock once, no other lock and no reference into the node.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn pause_without_lock() {
+    // SAFETY: the caller holds the lock; it is held again on return.
+    unsafe {
+        nv_rs_rmapi_node_unlock();
+        crate::ga10x_gsp::sleep_us(20);
+        nv_rs_rmapi_node_lock();
     }
 }
 
@@ -17851,7 +17880,7 @@ unsafe fn with_unlocked_scrub_wait<Over: Fn() -> bool>(
     run: impl Fn() -> i32,
     waiter: impl Fn(u32, u32) -> Over,
 ) -> i32 {
-    use crate::ga10x_gsp::{now_ns, poll_pausing, sleep_us};
+    use crate::ga10x_gsp::{now_ns, poll_pausing};
     use crate::ga10x_scrub::SCRUB_TIMEOUT_US;
     use nv_rs_core::le::idx::{copy, u32 as word};
     use nv_rs_core::rmapi::{gpu::ScrubWait, memory::CLASS_VIDEO};
@@ -17880,11 +17909,7 @@ unsafe fn with_unlocked_scrub_wait<Over: Fn() -> bool>(
             let checked = parent(node);
             // The lock is retaken without a look at signals: this call never failed with EINTR here. A short wait
             // keeps it, as `poll_sleep` does.
-            let ended = poll_pausing(SCRUB_TIMEOUT_US, waiter(gpu, seq), || {
-                nv_rs_rmapi_node_unlock();
-                sleep_us(20);
-                nv_rs_rmapi_node_lock();
-            });
+            let ended = poll_pausing(SCRUB_TIMEOUT_US, waiter(gpu, seq), || pause_without_lock());
             if !ended {
                 // The status is that of a wait that failed.
                 return result;
@@ -17896,6 +17921,53 @@ unsafe fn with_unlocked_scrub_wait<Over: Fn() -> bool>(
             }
             copy(reply, &saved[..top.1]);
         }
+    }
+}
+
+/// `run` for an RM_CONTROL: GSP-RM may answer it, for this object only, while the lock is free (stock divergence SD-3145).
+///
+/// # Safety
+/// As [`with_unlocked_scrub_wait`].
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn with_unlocked_control_wait(node: *mut Node, top: (*mut u8, usize), run: impl Fn() -> i32) -> i32 {
+    use crate::ga10x_gsp::poll_pausing;
+    use nv_rs_core::le::idx::u32 as word;
+    use nv_rs_core::rmapi::gpu::ControlWait;
+    // SAFETY: the caller's lock pins the node. Each reference into it ends with its statement, before the lock goes, and
+    // the wait returns with the lock.
+    unsafe {
+        if !valid(node) || top.0.is_null() || top.1 < 8 {
+            return run();
+        }
+        let (client, handle) = (word(block(top.0, top.1), 0), word(block(top.0, top.1), 4));
+        let object = |node: *mut Node| (*node).server.resource_instance_id(client, handle);
+        (*node).classes.control_wait = ControlWait::Outside;
+        let result = run();
+        // Taken before the lock goes: the field is then the next request's.
+        let owed = mem::take(&mut (*node).classes.control_wait);
+        let ControlWait::Owed { gpu, ticket } = owed else {
+            return result;
+        };
+        let sent_for = object(node);
+        // Uninterruptible, as the wait under the lock is. The request has its own deadline.
+        poll_pausing(u64::MAX / 2000, crate::gsp_route::control_wait_over(gpu, ticket), || pause_without_lock());
+        let now = object(node);
+        if sent_for.is_none() || now != sent_for {
+            // The reply was for an object that is gone. The second run fails at the lookup, without sending.
+            crate::gsp_route::control_wait_abandon(gpu, ticket);
+            if now.is_some() && top.1 >= 32 {
+                // nothing runs for the object that has the handle now
+                nv_rs_core::le::idx::put_u32(block(top.0, top.1), 28, nv_rs_core::rmapi::status::INVALID_STATE.0);
+                return result;
+            }
+        }
+        (*node).classes.control_wait = owed;
+        let result = run();
+        if mem::take(&mut (*node).classes.control_wait) == owed {
+            crate::gsp_route::control_wait_abandon(gpu, ticket);
+        }
+        result
     }
 }
 
