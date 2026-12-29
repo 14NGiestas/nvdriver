@@ -41729,6 +41729,203 @@ fn tesla_clock_controls_switch_together_or_not_at_all() {
     }
 }
 
+#[test]
+fn tesla_perf_pstates_get_control_0x2080a0a9_matches_stock_layout() {
+    use crate::le::idx::put_u32;
+    use crate::rmapi::ctrl_ext4::CMD_PERF_A0A9 as CMD;
+    use crate::rmapi::nvml_ctrl::perf_pstates_control_tesla;
+    const LEN: usize = 17_676;
+    const FLAGS: [u8; 9] = [5, 6, 5, 6, 6, 3, 3, 5, 6];
+
+    for (ids, rom, expected_rails) in [
+        (P4_IDS, P4_ROM.prom(), 0x3u32),
+        (P40_IDS, P40_ROM.prom(), 0x1u32),
+    ] {
+        let tables = tesla_tables(&rom);
+        assert!(tables.read);
+        assert_eq!(tables.rail_mask, expected_rails);
+        let mut sub = tesla_subdevice(ids.0, ids.1, &rom);
+
+        // Cross-check against 0x2080a0a7 GET_INFO on the same subdevice.
+        let mut info_buf = std::vec![0u8; 14_988];
+        assert_eq!(
+            sub.control(CMD_PERF_PSTATES_GET_INFO, &mut info_buf),
+            status::OK.0
+        );
+
+        // Full mask (0x9: slot 0 = P8, slot 3 = P0) on sentinel-filled buffer: verifies
+        // written bytes and preserved caller mask / padding / untouched slots 1..3 & 4..31.
+        let mut buf = std::vec![0xaau8; LEN];
+        put_u32(&mut buf, 4, 0x9);
+        assert_eq!(sub.control(CMD, &mut buf), status::OK.0);
+        assert_eq!((buf[0], buf[1], buf[2], buf[3]), (0x04, 0xaa, 0xaa, 0xaa));
+        assert_eq!(word(&buf, 4), 0x9);
+        assert_eq!((buf[8], buf[9], buf[10], buf[11]), (0x30, 0xaa, 0xaa, 0xaa));
+        for (state, (slot, info_rows)) in [(0usize, 0x20usize), (3, 0x59c)].into_iter().enumerate()
+        {
+            let base = 0x0c + slot * 0x228;
+            assert_eq!((buf[base], buf[base + 1]), (3, 3));
+            assert_eq!(&buf[base + 2..base + 0x10], &[0xaa; 14]);
+            // Present voltage rails (`tables.rail_mask`, P4 = 0x3, P40 = 0x1): type=2 at +0,
+            // +1=0, logicalVoltageuV at +4 (0 per SD-4875), voltOffsetuV at +12 (0).
+            for rail in 0..4usize {
+                let vent = base + 0x10 + rail * 0x24;
+                let end = (vent + 0x24).min(base + 0x98);
+                if (expected_rails & (1u32 << rail)) != 0 {
+                    assert_eq!(
+                        (buf[vent], buf[vent + 1], buf[vent + 2], buf[vent + 3]),
+                        (2, 0, 0xaa, 0xaa)
+                    );
+                    assert_eq!(word(&buf, vent + 4), 0);
+                    assert_eq!(&buf[vent + 8..vent + 12], &[0xaa; 4]);
+                    assert_eq!(word(&buf, vent + 12), 0);
+                    assert!(buf[vent + 16..end].iter().all(|&b| b == 0xaa));
+                } else {
+                    assert!(buf[vent..end].iter().all(|&b| b == 0xaa));
+                }
+            }
+            for (dom, &fl) in FLAGS.iter().enumerate() {
+                let scale = if dom == 8 { 1 } else { 1000 };
+                let [min, max, nom] = tables.pstates[state][dom].map(|v| u32::from(v) * scale);
+                let row = base + 0x98 + dom * 0x10;
+                let irow = info_rows + dom * 0x1c;
+                assert_eq!(
+                    (buf[row], buf[row + 1], buf[row + 2], buf[row + 3]),
+                    (fl, 0xaa, 0xaa, 0xaa)
+                );
+                assert_eq!(
+                    (
+                        word(&buf, row + 4),
+                        word(&buf, row + 8),
+                        word(&buf, row + 12)
+                    ),
+                    (min, max, nom)
+                );
+                assert_eq!(
+                    (
+                        word(&info_buf, irow + 4),
+                        word(&info_buf, irow + 12),
+                        word(&info_buf, irow + 20)
+                    ),
+                    (min, max, nom)
+                );
+            }
+            assert!(buf[base + 0x98 + 9 * 0x10..base + 0x228]
+                .iter()
+                .all(|&b| b == 0xaa));
+        }
+        for slot in (0..32).filter(|&s| s != 0 && s != 3) {
+            let base = 0x0c + slot * 0x228;
+            assert!(buf[base..base + 0x228].iter().all(|&b| b == 0xaa));
+        }
+
+        // Subset masks (P8-only 0x1, P0-only 0x8) and empty mask (0x0): only selected slots write.
+        for mask in [0u32, 1, 8] {
+            let mut sub_buf = std::vec![0x55u8; LEN];
+            put_u32(&mut sub_buf, 4, mask);
+            assert_eq!(sub.control(CMD, &mut sub_buf), status::OK.0);
+            assert_eq!(
+                (sub_buf[0], word(&sub_buf, 4), sub_buf[8]),
+                (0x04, mask, 0x30)
+            );
+            assert_eq!(
+                (&sub_buf[1..4], &sub_buf[9..12]),
+                (&[0x55; 3][..], &[0x55; 3][..])
+            );
+            if mask == 0 {
+                assert!(sub_buf[0x0c..].iter().all(|&b| b == 0x55));
+            }
+            for slot in [0usize, 3] {
+                let base = 0x0c + slot * 0x228;
+                if (mask & (1u32 << slot)) != 0 {
+                    assert_eq!((sub_buf[base], sub_buf[base + 1]), (3, 3));
+                    assert_eq!((sub_buf[base + 0x10], sub_buf[base + 0x98]), (2, FLAGS[0]));
+                } else {
+                    assert!(sub_buf[base..base + 0x228].iter().all(|&b| b == 0x55));
+                }
+            }
+        }
+
+        // Out-of-mask bits (including valid+invalid 0xb and high bits) -> INVALID_ARGUMENT untouched.
+        for bad_mask in [0x2u32, 0x4, 0xb, 0x10, 0x8000_0000, 0xffff_fff0] {
+            let mut bad = std::vec![0x77u8; LEN];
+            put_u32(&mut bad, 4, bad_mask);
+            let before = bad.clone();
+            assert_eq!(sub.control(CMD, &mut bad), status::INVALID_ARGUMENT.0);
+            assert_eq!(bad, before);
+        }
+
+        // Short and oversized buffers: RM enforces exact 17676 B; direct handler accepts >= 17676 B.
+        let mut short = std::vec![0x33u8; LEN - 1];
+        let short_before = short.clone();
+        assert_eq!(sub.control(CMD, &mut short), status::INVALID_ARGUMENT.0);
+        assert_eq!(
+            perf_pstates_control_tesla(&tables, &mut short),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(short, short_before);
+
+        let mut over = std::vec![0x44u8; LEN + 4];
+        put_u32(&mut over, 4, 0x8);
+        let over_before = over.clone();
+        assert_eq!(sub.control(CMD, &mut over), status::INVALID_ARGUMENT.0);
+        assert_eq!(over, over_before);
+        assert_eq!(perf_pstates_control_tesla(&tables, &mut over), status::OK);
+        assert_eq!(&over[LEN..], &[0x44; 4]);
+
+        // Coupled switch-off (missing gpc_mask, vbios_clocks, or vbios_tesla_clocks) untouched.
+        let mut bare = std::vec![0x99u8; LEN];
+        put_u32(&mut bare, 4, 0x9);
+        let bare_before = bare.clone();
+        sub.facts().gpc_mask = None;
+        assert_eq!(sub.control(CMD, &mut bare), status::INVALID_STATE.0);
+        assert_eq!(bare, bare_before);
+        sub.facts().gpc_mask = Some(0xf);
+        sub.facts().vbios_clocks = None;
+        assert_eq!(sub.control(CMD, &mut bare), status::INVALID_STATE.0);
+        assert_eq!(bare, bare_before);
+        sub.facts().vbios_tesla_clocks = None;
+        assert_eq!(sub.control(CMD, &mut bare), status::INVALID_STATE.0);
+        assert_eq!(bare, bare_before);
+    }
+
+    // Rail-mask boundaries (0, 0xf, high bits masked to 4 rails): rail 3 ends at +0x8c < +0x98.
+    let mut custom = tesla_tables(&P40_ROM.prom());
+    for (rail_mask, active_rails) in [(0u32, 0u32), (0xf, 0xf), (0xffff_ffff, 0xf)] {
+        custom.rail_mask = rail_mask;
+        let mut rbuf = std::vec![0xbbu8; LEN];
+        put_u32(&mut rbuf, 4, 0x1);
+        assert_eq!(perf_pstates_control_tesla(&custom, &mut rbuf), status::OK);
+        let base = 0x0c;
+        assert_eq!(rbuf[base + 0x98], FLAGS[0]);
+        for rail in 0..4usize {
+            let vent = base + 0x10 + rail * 0x24;
+            let end = (vent + 0x24).min(base + 0x98);
+            if (active_rails & (1u32 << rail)) != 0 {
+                assert_eq!((rbuf[vent], rbuf[vent + 1]), (2, 0));
+                assert_eq!((word(&rbuf, vent + 4), word(&rbuf, vent + 12)), (0, 0));
+                assert!(rbuf[vent + 16..end].iter().all(|&b| b == 0xbb));
+            } else {
+                assert!(rbuf[vent..end].iter().all(|&b| b == 0xbb));
+            }
+        }
+    }
+
+    // Non-P4/P40 GP102, non-P4 GP104, and GV100 stay on ctrl_ext4 INVALID_STATE untouched.
+    for (pmc, dev) in [
+        (0x1320_00a1u32, 0x1b06_10deu32),
+        (0x1340_00a1, 0x1b80_10de),
+        (0x1400_00a1, 0x1db5_10de),
+    ] {
+        let mut other = tesla_subdevice(pmc, dev, &P40_ROM.prom());
+        let mut buf = std::vec![0x66u8; LEN];
+        put_u32(&mut buf, 4, 0x9);
+        let before = buf.clone();
+        assert_eq!(other.control(CMD, &mut buf), status::INVALID_STATE.0);
+        assert_eq!(buf, before);
+    }
+}
+
 /// `0x20809019` gives the mask of active GPCs. Without that mask all replies stay those of a board
 /// without the tables, also on a P40.
 #[test]
