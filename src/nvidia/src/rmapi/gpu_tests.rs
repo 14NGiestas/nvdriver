@@ -42101,6 +42101,148 @@ fn tesla_p4_clock_steps_match_stock() {
     assert!(faulted.read && !faulted.clock_steps_read);
 }
 
+#[test]
+fn tesla_p4_clk_progs_control_matches_stock_0x2080901f() {
+    use crate::le::idx::{put_u16, put_u32};
+    use crate::rmapi::ctrl_ext4::CMD_CLK_901F;
+    const PROG_OFF: usize = 0xc00;
+    const SUB: (u8, u8, u8, u8) = (3, 4, 2, 2);
+    const STRIDE: usize = 5 + 3 * 4 + 2 * 2;
+    let mut rom = P4_ROM.prom();
+    #[rustfmt::skip]
+    let mut entries = std::vec![
+        (0x11, 405), (0x01, 405), (0x01, 810), (0x81, 2505), (0x81, 3003), (0xa0, 3822),
+        (0x12, 810), (0x02, 1), (0x02, 2), (0x02, 3), (0x02, 3), (0x22, 3695), (0x22, 3417),
+    ];
+    entries.resize(33, (0x00, 0));
+    write_clock_prog_table(&mut rom, PROG_OFF, SUB, &entries);
+    let set_sub = |rom: &mut [u8], idx: usize, s: usize, dom: u8, word: u16| {
+        let at = PROG_OFF + 8 + idx * STRIDE + 5 + s * 3;
+        rom[at] = dom;
+        put_u16(rom, at + 1, word);
+    };
+    set_sub(&mut rom, 0, 0, 0x04, 810 | 0xc000);
+    for (idx, g) in [(1, 1u16), (2, 2), (3, 3), (4, 3)] {
+        set_sub(&mut rom, idx, 0, 0x08, g);
+    }
+    set_sub(&mut rom, 5, 0, 0x01, 0x0561);
+    set_sub(&mut rom, 5, 1, 0x03, 0x005a);
+
+    let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom);
+    assert!(p4.facts().tesla_clocks().is_some_and(|c| c.clk_progs_read));
+    let call_mask = |sub: &mut Gp100Subdevice, mask: [u32; 8], st: u32| {
+        let mut buf = std::vec![0xa5u8; 19_416];
+        for (w, word) in mask.into_iter().enumerate() {
+            put_u32(&mut buf, 4 + w * 4, word);
+        }
+        let hdr = buf[1..0x24].to_vec();
+        assert_eq!(sub.control(CMD_CLK_901F, &mut buf), st);
+        assert_eq!((buf[0], &buf[1..0x24]), (0xff, hdr.as_slice()));
+        buf
+    };
+    fn slot(buf: &[u8], idx: usize) -> &[u8] {
+        &buf[0x24 + idx * 0x4c..0x24 + (idx + 1) * 0x4c]
+    }
+    // Independent raw-byte stock 580.178.04 expectations for master-table, master-ratio, and slave.
+    let raw_entry = |kind: u8, sl_off: usize, slaves: &[u8]| {
+        let mut e = [0xa5u8; 0x4c];
+        (e[0], e[1]) = (kind, kind);
+        if kind == 3 || kind == 4 {
+            e[8..0x30].fill(0);
+            e[sl_off..sl_off + slaves.len()].copy_from_slice(slaves);
+        }
+        e
+    };
+    #[rustfmt::skip]
+    const E0_SL: [u8; 24] = [
+        4, 0, 0x2a, 3, 0xff, 0, 0xff, 0x3f, 0xff, 0, 0xff, 0x3f,
+        0xff, 0, 0xff, 0x3f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    ];
+    #[rustfmt::skip]
+    const E5_SL: [u8; 12] = [1, 0x61, 3, 0x5a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    let (ok, inv) = (status::OK.0, status::INVALID_DATA.0);
+    let got = call_mask(&mut p4, [u32::MAX, 1, 0, 0, 0, 0, 0, 0], ok);
+    assert_eq!(slot(&got, 0), &raw_entry(4, 0x32, &E0_SL));
+    for (idx, g) in [(1, 1u8), (2, 2), (3, 3), (4, 3)] {
+        let mut sl = E0_SL;
+        (sl[0], sl[2], sl[3]) = (8, g, 0);
+        assert_eq!(slot(&got, idx), &raw_entry(4, 0x32, &sl));
+    }
+    assert_eq!(slot(&got, 5), &raw_entry(3, 0x31, &E5_SL));
+    for i in 6..=12 {
+        assert_eq!(slot(&got, i), &raw_entry(1, 0, &[]));
+    }
+    for i in 13..33 {
+        assert_eq!(slot(&got, i), &raw_entry(3, 0x31, &[0xff; 12]));
+    }
+    let unt = |b: &[u8]| b.iter().all(|&x| x == 0xa5);
+    assert!(unt(&got[0x24 + 33 * 0x4c..]));
+    let part = call_mask(&mut p4, [0x61, 1, 0, 0, 0, 0, 0, 0], ok);
+    for i in 0..255 {
+        let want = if matches!(i, 0 | 5 | 6 | 32) {
+            slot(&got, i)
+        } else {
+            &[0xa5; 0x4c][..]
+        };
+        assert_eq!(slot(&part, i), want);
+    }
+    // Empty, bit-255-ignored, out-of-range, and mixed valid+invalid masks leave all entries untouched.
+    for (mask, st) in [
+        ([0; 8], ok),
+        ([0, 0, 0, 0, 0, 0, 0, 1 << 31], ok),
+        ([0, 2, 0, 0, 0, 0, 0, 0], inv),
+        ([0x21, 2, 0, 0, 0, 0, 0, 0], inv),
+        ([0, 0, 1, 0, 0, 0, 0, 0], inv),
+        ([0, 0, 0, 0, 0, 0, 0, 1 << 30], inv),
+    ] {
+        assert!(unt(&call_mask(&mut p4, mask, st)[0x24..]));
+    }
+    // Full BOARDOBJGRP_E255 (255 entries, indices 0..=254) capacity + P40 routing check.
+    let (mut rom255, mut e255) = (P40_ROM.prom(), entries.clone());
+    rom255.resize(0x2800, 0);
+    e255.resize(255, (0x00, 0));
+    e255[254] = (0x11, 405);
+    write_clock_prog_table(&mut rom255, PROG_OFF, SUB, &e255);
+    set_sub(&mut rom255, 254, 0, 0x04, 810);
+    let mut p40_255 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &rom255);
+    let c255 = p40_255.facts().tesla_clocks().unwrap();
+    assert!(c255.clk_progs_read && c255.clk_prog_count == 255);
+    let g255 = call_mask(&mut p40_255, [1, 0, 1, 0, 0, 0, 0, 1 << 30], ok);
+    assert_eq!(slot(&g255, 64), &raw_entry(3, 0x31, &[0xff; 12]));
+    assert_eq!(slot(&g255, 254), &raw_entry(4, 0x32, &E0_SL));
+
+    let mut short = std::vec![0xa5u8; 19_415];
+    assert!(p4.control(CMD_CLK_901F, &mut short) == status::INVALID_ARGUMENT.0 && unt(&short));
+    // Fault entry 5 sub 0 and entry 32 sub 3 (sub_off=0xeb6, high byte of ratio u16 in 0xeb8).
+    let sub_addr = 0x30_0000 + ((PROG_OFF + 8 + 5 * STRIDE + 5) & !3) as u64;
+    let hi_addr = 0x30_0000 + (PROG_OFF + 8 + 32 * STRIDE + 5 + 3 * 3 + 2) as u64;
+    use super::nvml_ctrl::{read_prom_vbios_tesla_clocks as rd_clocks, VbiosTeslaClocks};
+    for addr in [sub_addr, hi_addr] {
+        for fail in [None, Some(0xbad0_0100)] {
+            let mut r = tesla_try_reader(&rom);
+            let mut f = VbiosTeslaClocks::EMPTY;
+            rd_clocks(|a| if a == addr { fail } else { r(a) }, &mut f);
+            assert!(f.read && f.clock_steps_read && !f.clk_progs_read);
+            assert!((f.clk_prog_count, f.clk_progs[0][0]) == (0, 0));
+        }
+    }
+    #[rustfmt::skip]
+    let bads = [(PROG_OFF + 5, 7u8), (PROG_OFF + 8 + 13 * STRIDE, 3), (PROG_OFF + 8 + 13 * STRIDE, 0x30)];
+    for (off, val) in bads {
+        let mut bad_rom = rom.clone();
+        bad_rom[off] = val;
+        let t = tesla_tables(&bad_rom);
+        assert!(t.read && !t.clk_progs_read && t.clk_prog_count == 0 && t.clk_progs[0][0] == 0);
+    }
+    p4.facts().props.is_virtual = true;
+    #[rustfmt::skip]
+    let fallbacks = [p4, tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom()), Gp100Subdevice::with_chip(0x1400_00a1, 0x1db4_10de)];
+    for mut sub in fallbacks {
+        let mut buf = std::vec![0xa5u8; 19_416];
+        assert!(sub.control(CMD_CLK_901F, &mut buf) == ok && buf.iter().all(|&b| b == 0xa5));
+    }
+}
+
 fn p4_nafll_rom() -> std::vec::Vec<u8> {
     let mut rom = P4_ROM.prom();
     rom[0x10e] = 0x14; // Widen BIT 'C' v2 token to 20 B for +0x10 NAFLL table ptr.
