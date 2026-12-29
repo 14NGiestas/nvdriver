@@ -42814,6 +42814,141 @@ fn tesla_p40_clock_steps_and_parser_edges() {
     assert_eq!(buf, expected);
 }
 
+#[test]
+fn tesla_p4_and_p40_therm_monitors_info() {
+    use super::ctrl_ext4::CMD_THERM_8543 as CMD;
+    use super::nvml_ctrl::{
+        read_prom_vbios_tesla_clocks as rd, therm_monitors_info_tesla as info, VbiosTeslaClocks,
+    };
+    const OFF: u32 = 0xd80;
+    let patch = |rom: &mut Vec<u8>, ptr: u32, table: &[u8]| {
+        rom[TeslaRom::PERF_TOKEN + 0x94..TeslaRom::PERF_TOKEN + 0x98]
+            .copy_from_slice(&ptr.to_le_bytes());
+        if !table.is_empty() {
+            rom[ptr as usize..ptr as usize + table.len()].copy_from_slice(table);
+        }
+    };
+    let call = |ids: (u32, u32), rom: &[u8], fill: u8| {
+        let mut buf = std::vec![fill; 76];
+        let st = tesla_subdevice(ids.0, ids.1, rom).control(CMD, &mut buf);
+        (st, buf)
+    };
+    let rolled_back = |t: &VbiosTeslaClocks| {
+        assert!(t.read && !t.therm_monitors_read && t.therm_monitor_mask == 0);
+        assert!(t.therm_monitors.iter().all(|m| *m == [0, 0]));
+    };
+
+    // 1. Exact Tesla P4 VBIOS Thermal Monitor Table 1.0 (`board.rom` BIT 'P' +0x94 -> 0x30904):
+    // 4 entries, all class_id 0xff (INVALID) -> empty E32 group (`mask=0`, `utilsClkFreqKhz=0`).
+    let mut p4_rom = P4_ROM.prom();
+    let p4_tbl = [0x10, 4, 2, 4, 0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0];
+    patch(&mut p4_rom, OFF, &p4_tbl);
+    let (st, buf) = call(P4_IDS, &p4_rom, 0x5a);
+    let mut want_empty = std::vec![0x5au8; 76];
+    want_empty[0] = 0xff;
+    want_empty[4..12].fill(0);
+    assert_eq!((st, buf), (0, want_empty));
+
+    // 2. Tesla P40 active entries (0: 0x00/2, 3: 0x0b/7, 31: 0x01/0; hsz=6, esz=4; skips 0xff/0x0c).
+    let mut tbl = std::vec![0x11, 6, 4, 32, 0xaa, 0xbb];
+    for idx in 0..32u8 {
+        tbl.extend_from_slice(&match idx {
+            0 => [0x00, 0x02, 0x11, 0x22],
+            1 => [0x0c, 0x05, 0, 0],
+            3 => [0x0b, 0x07, 0x33, 0x44],
+            31 => [0x01, 0x00, 0x55, 0x66],
+            _ => [0xff, 0x00, 0, 0],
+        });
+    }
+    let mut p40_rom = P40_ROM.prom();
+    patch(&mut p40_rom, OFF, &tbl);
+    let (st, active_buf) = call(P40_IDS, &p40_rom, 0xa5);
+    let mut want_active = std::vec![0xa5u8; 76];
+    want_active[0] = 0xff;
+    want_active[4..12].copy_from_slice(&[9, 0, 0, 0x80, 0xe0, 0xa5, 1, 0]);
+    for (off, pair) in [(0x0c, [1, 2]), (0x12, [12, 7]), (0x4a, [2, 0])] {
+        want_active[off..off + 2].copy_from_slice(&pair);
+    }
+    assert_eq!((st, active_buf), (0, want_active));
+
+    // 3. Absent ptr (`0`), short BIT 'P' (0x94 < 0x98, no read of 0x30_0394), `ecnt == 0`,
+    // `ecnt == 34` with trailing 0xff at slots >= 32, and expansion-ROM delta (`0x1100 -> 0x1900`).
+    let zero_ptr = tesla_tables(&P4_ROM.prom());
+    assert!(zero_ptr.read && zero_ptr.therm_monitors_read && zero_ptr.therm_monitor_mask == 0);
+    let mut short_tok = P4_ROM.prom();
+    short_tok[0x114..0x116].copy_from_slice(&0x94u16.to_le_bytes());
+    let (mut short_t, mut inner) = (VbiosTeslaClocks::EMPTY, tesla_try_reader(&short_tok));
+    let mut no_read_94 = |a: u64| {
+        assert_ne!(a, 0x30_0394);
+        inner(a)
+    };
+    rd(&mut no_read_94, &mut short_t);
+    assert!(short_t.read && short_t.therm_monitors_read && short_t.therm_monitor_mask == 0);
+    let (mut ecnt0, mut trail_rom, mut exp_rom) = (P4_ROM.prom(), P4_ROM.prom(), P4_ROM.prom());
+    patch(&mut ecnt0, OFF, &[0x10, 4, 2, 0]);
+    let ecnt0_t = tesla_tables(&ecnt0);
+    assert!(ecnt0_t.therm_monitors_read && ecnt0_t.therm_monitor_mask == 0);
+    let mut trail_ff = std::vec![0x10, 4, 2, 34, 0x00, 0x04];
+    trail_ff.extend(std::iter::repeat_n([0xff, 0], 33).flatten());
+    patch(&mut trail_rom, OFF, &trail_ff);
+    let trail_t = tesla_tables(&trail_rom);
+    assert!(trail_t.read && trail_t.therm_monitors_read && trail_t.therm_monitor_mask == 1);
+    assert_eq!(trail_t.therm_monitors[0], [1, 4]);
+    exp_rom.resize(0x2000, 0);
+    for (img, blks, kind, last) in [(0usize, 8u8, 0u8, 0u8), (0x1000, 4, 3, 0x80)] {
+        exp_rom[img..img + 2].copy_from_slice(&[0x55, 0xaa]);
+        exp_rom[img + 0x18..img + 0x20].copy_from_slice(&[0x1c, 0, 0, 0, b'P', b'C', b'I', b'R']);
+        exp_rom[img + 0x2c..img + 0x32].copy_from_slice(&[blks, 0, 0, 0, kind, last]);
+    }
+    patch(&mut exp_rom, 0x1100, &[]);
+    exp_rom[0x1900..0x1906].copy_from_slice(&[0x10, 4, 2, 1, 0x02, 0x05]);
+    let exp_t = tesla_tables(&exp_rom);
+    assert!(exp_t.read && exp_t.therm_monitors_read && exp_t.therm_monitor_mask == 1);
+    assert_eq!(exp_t.therm_monitors[0], [3, 5]);
+
+    // 4. Malformed tables, OOB base/extent, & mid-table PROM faults fail closed with full rollback.
+    let mut bad_idx32 = std::vec![0x10, 4, 2, 33];
+    bad_idx32.extend(std::iter::repeat_n([0xff, 0], 32).flatten());
+    bad_idx32.extend_from_slice(&[0x00, 0x01]);
+    let p40_base = tesla_tables(&p40_rom);
+    assert!(p40_base.therm_monitors_read && p40_base.therm_monitor_mask != 0);
+    let bad_cases: [(u32, &[u8]); 6] = [
+        (OFF, &[0x20, 4, 2, 1, 0, 0]),
+        (OFF, &[0x10, 3, 2, 1, 0, 0]),
+        (OFF, &[0x10, 4, 1, 1, 0, 0]),
+        (OFF, &bad_idx32),
+        (0x000f_fffe, &[]),
+        (0x000f_fff8, &[]),
+    ];
+    for (ptr, bad) in bad_cases {
+        let mut rom = P40_ROM.prom();
+        if ptr == 0x000f_fff8 {
+            rom.resize(0x10_0000, 0);
+            rom[0x000f_fff8..0x000f_fffc].copy_from_slice(&[0x10, 4, 2, 4]);
+        }
+        patch(&mut rom, ptr, bad);
+        let mut stale = p40_base;
+        rd(tesla_try_reader(&rom), &mut stale);
+        rolled_back(&stale);
+        assert_eq!(call(P40_IDS, &rom, 0x3c), (0x56, std::vec![0x3c; 76]));
+    }
+    let fault_addr = 0x30_0000 + (OFF + 4) as u64;
+    for failure in [None, Some(0xbad0_0100)] {
+        let (mut stale, mut r) = (p40_base, tesla_try_reader(&p40_rom));
+        rd(|a| if a == fault_addr { failure } else { r(a) }, &mut stale);
+        rolled_back(&stale);
+    }
+
+    // 5. Short buffer -> `INVALID_PARAM_STRUCT` untouched; non-Tesla board -> `NOT_SUPPORTED`.
+    let mut short_buf = [0x7eu8; 75];
+    assert_eq!(info(&p40_base, &mut short_buf).0, 0x3a);
+    assert!(short_buf.iter().all(|&b| b == 0x7e));
+    assert_eq!(
+        call((0x1340_00a1, 0x1bb0_10de), &p40_rom, 0x2b),
+        (0x56, std::vec![0x2b; 76])
+    );
+}
+
 fn tesla_tables_need_every_read_of(rom: &[u8]) {
     let mut reads = 0usize;
     let mut count = tesla_try_reader(rom);
@@ -42825,16 +42960,18 @@ fn tesla_tables_need_every_read_of(rom: &[u8]) {
         },
         &mut tables,
     );
-    assert!(tables.read && reads > 0);
+    assert!(tables.read && tables.therm_monitors_read && reads > 0);
     for failure in [None, Some(0xbad0_0100)] {
         for failing in 0..reads {
             let mut inner = tesla_try_reader(rom);
             let mut index = 0usize;
+            let mut fault_addr = 0u64;
             super::nvml_ctrl::read_prom_vbios_tesla_clocks(
                 |address| {
                     index += 1;
                     let word = inner(address);
                     if index == failing + 1 {
+                        fault_addr = address;
                         failure
                     } else {
                         word
@@ -42842,7 +42979,15 @@ fn tesla_tables_need_every_read_of(rom: &[u8]) {
                 },
                 &mut tables,
             );
-            assert!(!tables.read, "read {failing} of {reads}, {failure:x?}");
+            let optional_therm = fault_addr == 0x30_0000 + (TeslaRom::PERF_TOKEN + 0x94) as u64;
+            assert_eq!(
+                tables.read, optional_therm,
+                "read {failing} ({fault_addr:#x})"
+            );
+            assert!(
+                !tables.therm_monitors_read,
+                "read {failing} ({fault_addr:#x})"
+            );
         }
     }
     super::nvml_ctrl::read_prom_vbios_tesla_clocks(tesla_try_reader(rom), &mut tables);
