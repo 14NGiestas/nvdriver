@@ -7803,6 +7803,7 @@ unsafe fn read_vbios_facts_with_pwr_topology(
         let mut acpi_max_clocks = None;
         let mut acpi_no_customer_boost = None;
         let mut acpi_perf_points = None;
+        let mut acpi_has_vpstates = None;
         let mut acpi_no_pwr_limit = None;
         let [arch, implementation, _] = facts.arch();
         // Maxwell and Pascal only: the GV100 governor needs a limit, and it keeps the fallback.
@@ -8099,6 +8100,11 @@ unsafe fn read_vbios_facts_with_pwr_topology(
                         [arch, implementation],
                         |addr| acpi_cache.read32_checked(addr, acpi_fetch),
                     );
+                    acpi_cache.clear_failed_page();
+                    acpi_has_vpstates = nv_rs_core::rmapi::nvml_ctrl::read_prom_has_vpstates(
+                        [arch, implementation],
+                        |addr| acpi_cache.read32_checked(addr, acpi_fetch),
+                    );
                 }
             }
             if bios.is_none() {
@@ -8177,6 +8183,9 @@ unsafe fn read_vbios_facts_with_pwr_topology(
         facts.vbios_no_customer_boost = no_customer_boost == Some(true);
         facts.vbios_perf_points = acpi_perf_points.or_else(|| {
             nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_points([arch, implementation], try_rd)
+        });
+        facts.vbios_has_vpstates = acpi_has_vpstates.or_else(|| {
+            nv_rs_core::rmapi::nvml_ctrl::read_prom_has_vpstates([arch, implementation], try_rd)
         });
         facts.thermal_events = nv_rs_core::rmapi::nvml_ctrl::pre_gsp_thermal_events(
             [arch, implementation],
@@ -23349,6 +23358,54 @@ fn read_vbios_facts_takes_the_auto_boost_flag() {
         assert_eq!(read(boot0, &none, None, false), None, "{boot0:#x}");
     }
     assert_eq!(read(0x1620_00a1, &with, None, false), None);
+}
+
+/// Pascal and GV100 take whether the VBIOS has a virtual P-state (`0x20800a45`) from the PROM, else from
+/// the ACPI `_ROM` image. Another chip, or no image, clears what an earlier activation read.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_takes_the_vpstate_presence() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+    let image = |pstate: u8| {
+        let mut rom = [0u8; 0x1000];
+        rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x02");
+        prom_token(&mut rom, 0x10c, b'B', 0, 0, 0x200);
+        prom_token(&mut rom, 0x112, b'P', 2, 0x3c, 0x300);
+        rom[0x10b] = rom[0x100..0x10b].iter().fold(0u8, |sum, &byte| sum.wrapping_sub(byte));
+        put_u32(&mut rom, 0x200, 0x8600_0000);
+        put_u32(&mut rom, 0x300, 0x400);
+        put_u32(&mut rom, 0x338, 0x500);
+        // Virtual P-state table 2.0: a header of 12 bytes and one row with one clock.
+        rom[0x500..0x506].copy_from_slice(&[0x20, 12, 1, 1, 4, 1]);
+        rom[0x50c] = pstate;
+        rom
+    };
+    let (with, without, none) = (image(0x0f), image(0xff), [0u8; 0x1000]);
+    let read = |boot0: u32, prom: &[u8], acpi: Option<&[u8; 0x1000]>| {
+        let try_rd = |addr: u64| {
+            let at = addr.checked_sub(0x30_0000)? as usize;
+            Some(u32::from_le_bytes(prom.get(at..at + 4)?.try_into().unwrap()))
+        };
+        let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(boot0, 0x1b38_10de, 0, 0xa1);
+        facts.vbios_has_vpstates = Some(true);
+        // SAFETY: no PCI handle is used; the `_ROM` image outlives its use by the reader.
+        unsafe {
+            nv_rs_test_rom_acpi_image_set(acpi.map_or(ptr::null(), |rom| rom.as_ptr()));
+            let rd = |addr| try_rd(addr).unwrap_or(0);
+            read_vbios_facts(ptr::null_mut(), &mut facts, rd, try_rd, false, None, None, None);
+            nv_rs_test_rom_acpi_image_set(ptr::null());
+        }
+        facts.vbios_has_vpstates
+    };
+    for boot0 in [0x1320_00a1, 0x1400_00a1] {
+        assert_eq!(read(boot0, &with, None), Some(true), "{boot0:#x}");
+        assert_eq!(read(boot0, &without, None), Some(false), "{boot0:#x}");
+        assert_eq!(read(boot0, &none, Some(&with)), Some(true), "{boot0:#x}");
+        assert_eq!(read(boot0, &none, Some(&without)), Some(false), "{boot0:#x}");
+        assert_eq!(read(boot0, &none, None), None, "{boot0:#x}");
+    }
+    assert_eq!(read(0x1170_00a2, &with, None), None);
+    assert_eq!(read(0x1620_00a1, &with, None), None);
 }
 
 /// The boost flag, the maximum clocks and the P0 memory clock are on the second page of the `_ROM`
