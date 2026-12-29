@@ -266,6 +266,14 @@ fn legacy_device_capability_tables_match_the_inline_controls() {
         assert_eq!(control(v2, &mut inline, &mut []), 0);
         assert_eq!(inline, expected);
         let mut params = [0; 16];
+        params[4..8].copy_from_slice(&0xa5a5_5a5au32.to_le_bytes());
+        let cleared = params;
+        params[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            control(legacy, &mut params, &mut []),
+            status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(params, cleared);
         params[..4].copy_from_slice(&(expected.len() as u32).to_le_bytes());
         params[8..].copy_from_slice(&0x2000u64.to_le_bytes());
         let mut table = std::vec![0xa5; expected.len()];
