@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import shlex
@@ -112,6 +113,23 @@ class VramOvercommit(unittest.TestCase):
             self.assertEqual(result["programs"], [{"held_mib": 2}])
             self.assertEqual(result["error"], "helper exited")
             helper.stop.assert_called_once_with()
+
+    def test_second_launch_failure_reports_first_helper(self):
+        helper = Mock(result={"held_mib": 2, "refused": 1})
+        helper.process.poll.return_value = None
+        stdout = StringIO()
+        env = {"memory.total": "8000", "uuid": self.gpu}
+        argv = ["runner", "--only", "cuda+vk", "--out", "report.json"]
+        with patch.object(sys, "argv", argv), \
+                patch.object(runner, "environment", return_value=env), \
+                patch.object(runner, "run_process_group"), \
+                patch.object(runner, "Program", side_effect=[helper, OSError("launch failed")]), \
+                patch.object(Path, "write_text") as write, redirect_stdout(stdout):
+            self.assertTrue(runner.main())
+        expected = {"error": "launch failed", "programs": [{"held_mib": 2, "refused": 1}]}
+        self.assertEqual(json.loads(stdout.getvalue().split("cuda+vk ", 1)[1]), expected)
+        self.assertEqual(json.loads(write.call_args.args[0])["cuda+vk"], expected)
+        helper.stop.assert_called_once_with()
 
     def test_beside_timeout_kills_sigterm_ignoring_descendant(self):
         with tempfile.TemporaryDirectory() as tmp:
