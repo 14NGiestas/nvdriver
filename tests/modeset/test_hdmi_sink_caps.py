@@ -793,7 +793,12 @@ static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
 #define lockdep_assert_held(m) assert((m)->held)
 static struct mutex nv_rs_dp_sink_lock;
 struct nv_rs_modeset_dma_buf { void *cpu_va; };
-struct nv_rs_kms_memory { u64 handle_id, vram_offset; u8 block_linear, is_vidmem; u32 rm_ctxdma_handle; };
+struct nv_rs_kms_memory {
+    u64 handle_id, size, vram_offset;
+    u8 block_linear, is_vidmem, has_surface_params;
+    u32 surface_layout, log2_gobs_per_block_y, pitch_in_blocks, rm_ctxdma_handle;
+};
+#include "nv_rs_surface_valid.h"
 struct nv_rs_kms_mode_timings {
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
     u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
@@ -832,6 +837,7 @@ struct nv_rs_kms_device {
         bool is_gsp_rm;
         u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors;
         u32 core_user_offset, win_user_offset[NV_RS_KMS_MAX_HEADS];
+        u8 generic_page_kind, page_kind_generation, sector_layout;
         void *os_device_ptr;
     } caps;
     void *disp_bar0;
@@ -1069,6 +1075,7 @@ int main(void)
     assert(ev_n >= 3U);
     assert(ev_log[1].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS && ev_log[1].aux_held);
     assert(ev_log[2].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE && ev_log[2].arg == 1U && ev_log[2].aux_held);
+    assert(fail_logs == 0U);
 
     /* B. Hotplug bumps dp_sink_gen DURING SET_HDMI_ENABLE: returns -EBUSY (retryable
      * by DRM), unlocks AUX, rolls back via SET_HDMI_ENABLE(0); if rollback fails,
@@ -1076,6 +1083,7 @@ int main(void)
     dev.heads[0].hw_active = false;
     dev.heads[0].hw_dpy_id = 0U;
     ev_n = 0U; kickoff_calls = 0U;
+    fail_logs = 0U;
     mock_disable_rc = 0x56U;
     mock_bump_dev_on_enable = &dev;
     mock_bump_dpy_on_enable = 0x2000U;
@@ -1083,6 +1091,8 @@ int main(void)
     assert(!kms_dp_aux_mutex(&dev, 0x2000U)->held);
     assert(kickoff_calls == 0U && !dev.heads[0].hw_active);
     assert(dev.hdmi_pending_disable_mask == 0x2000U);
+    /* Logged: the stale enable, the RM refusal and the failed rollback. */
+    assert(fail_logs >= 3U);
     /* Head disable retries the pending rollback disable and returns -EBUSY while RM refuses. */
     {
         struct nv_rs_kms_head_commit off;
