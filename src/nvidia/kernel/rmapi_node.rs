@@ -16060,6 +16060,135 @@ pub(crate) unsafe fn test_client(node: *mut Node, gpu: u32, owner: u64, root: u3
     client
 }
 
+/// Exercise the ordinary server and nested-list admission with a live GSP topology.
+/// The AD102 instance list and class order come from stock R580 GET_ENGINE_CLASSLIST.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn ada_r580_engine_classes_follow_the_target_gpu() {
+    check_r580_engine_classes(0x1920_00a1, 0x2684);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn quadro_r580_engine_classes_follow_the_target_gpu() {
+    check_r580_engine_classes(0x1620_00a1, 0x1e30);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+fn check_r580_engine_classes(boot: u32, device: u16) {
+    use nv_rs_core::gpu::chip_arch::BootId;
+    use nv_rs_core::le::idx::u32 as rd;
+    use nv_rs_core::rmapi::{ctrl_ext3::CMD_GPU_0124, escape, memory::NoOs, status};
+
+    const OWNER: u64 = 0xdead_0124;
+    const SUB: u32 = 0x2080_0124;
+    const LIST: u32 = 0x2000;
+    let _lock = lock_test_engine_pool();
+    let test = test_rmapi_node();
+    let gpu = add_test_gpu(test.node, 7, device, boot);
+    if device == 0x1e30 {
+        // SAFETY: the fixture owns the node before opening the client.
+        unsafe { (*test.node).gpus.facts_mut(gpu).unwrap().pci_subsystem_id = 0x12ba_10de };
+    }
+    // SAFETY: this test owns the node and holds the engine pool lock.
+    let client = unsafe { test_client(test.node, 0, OWNER, 0, SUB) };
+    let query = |engine: u32, capacity: u32, pointer: u32| {
+        let mut params = test_block(16, &[(0, engine), (4, capacity), (8, pointer)]);
+        let mut top = test_block(32, &[(0, client), (4, SUB), (8, CMD_GPU_0124), (16, 0x1000), (24, 16)]);
+        let len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
+        let mut nested = std::vec![0xa5; len];
+        let call = Call {
+            caller: Caller { owner: OWNER, pid: 0, admin: false, gpu_access: u32::MAX, pinned: false },
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        // SAFETY: the node and pool are exclusive for the duration of this call.
+        let rc = unsafe {
+            (*test.node).execute_full(
+                &mut NoOs,
+                &mut *test_engine_pool(),
+                &call,
+                &mut top,
+                &mut params,
+                &mut nested,
+                &mut UserWrites::default(),
+            )
+        };
+        assert_eq!(rc, 0);
+        let words: std::vec::Vec<_> = (0..len / 4).map(|i| rd(&nested, 4 * i)).collect();
+        (NvStatus(rd(&top, 28)), rd(&params, 4), words)
+    };
+    assert_eq!(query(9, 0, 0).0, status::INVALID_POINTER);
+    crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+        gsp.boot_id = BootId::from_pmc_boot(boot, boot);
+        crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+            let g = crate::ga10x::get(gpu).unwrap();
+            g.mem.ce_class_db = true;
+            if device == 0x1e30 {
+                g.mem.info.engine_caps = [1 << 9, 0, 0];
+                assert_eq!(query(9, 0, 0).0, status::INVALID_POINTER);
+                crate::ga10x::get(gpu).unwrap().test_report_engine(9);
+                assert_eq!(query(9, 0, 0), (status::OK, 1, std::vec![]));
+                assert_eq!(query(9, 1, LIST), (status::OK, 1, std::vec![0xc5b5]));
+                crate::ga10x::get(gpu).unwrap().mem.ce_stubbed = 1;
+                assert_eq!(query(9, 0, 0).0, status::INVALID_POINTER);
+                return;
+            }
+            g.mem.info.engine_caps = [
+                1 << 1 | 0xf << 9 | 1 << 19 | 1 << 28 | 1 << 29,
+                1 << (34 - 32) | 1 << (51 - 32),
+                0,
+            ];
+            // A capability bit alone cannot establish a copy engine.
+            assert_eq!(query(9, 0, 0).0, status::INVALID_POINTER);
+            let g = crate::ga10x::get(gpu).unwrap();
+            for ce in 9..=12 {
+                g.test_report_engine(ce);
+            }
+            for (engine, class) in [
+                (9, 0xc7b5), (10, 0xc7b5), (11, 0xc7b5), (12, 0xc7b5),
+                (19, 0xc9b0), (28, 0xc9b7), (29, 0xc9b7), (51, 0xc9fa),
+            ] {
+                assert_eq!(query(engine, 0, 0), (status::OK, 1, std::vec![]));
+                assert_eq!(query(engine, 1, LIST), (status::OK, 1, std::vec![class]));
+            }
+            for engine in [0x26, 0x2b, 0x2c, 0x2d, 0x2e] {
+                assert_eq!(query(engine, 0, 0).0, status::INVALID_POINTER);
+            }
+            let g = crate::ga10x::get(gpu).unwrap();
+            g.mem.sec2_class = true;
+            g.mem.info.engine_caps[1] |= 1 << (0x26 - 32) | 0xf << (0x2b - 32);
+            assert_eq!(query(0x26, 2, LIST), (status::OK, 2, std::vec![0xb6b9, 0x95a1]));
+            for engine in 0x2b..=0x2e {
+                assert_eq!(query(engine, 1, LIST), (status::OK, 1, std::vec![0xc9d1]));
+            }
+            let sw = [0x9072, 0x9074, 0xc076, 0x40, 0x7d, 0x5080];
+            assert_eq!(query(34, 0, 0), (status::OK, 6, std::vec![]));
+            let (st, count, list) = query(34, 7, LIST);
+            assert_eq!((st, count), (status::OK, 6));
+            assert_eq!(list[..6], sw);
+            assert_eq!(list[6], 0xa5a5_a5a5);
+            assert_eq!(query(34, 2, LIST), (status::INVALID_PARAM_STRUCT, 2, sw[..2].to_vec()));
+            for (count, pointer) in [(1, 0), (0, LIST), (0x4_0001, LIST)] {
+                assert_eq!(query(9, count, pointer), (status::INVALID_ARGUMENT, count, std::vec![]));
+            }
+            // Synthetic stubbed CE, absent instances and unrelated engines keep the fallback.
+            crate::ga10x::get(gpu).unwrap().mem.ce_stubbed = 1;
+            for engine in [9, 13, 20, 27] {
+                assert_eq!(query(engine, 0, 0).0, status::INVALID_POINTER);
+            }
+            assert_eq!(query(0, 0, 0).0, status::INVALID_ARGUMENT);
+
+            // SAFETY: the fixture owns this node. No control is running.
+            unsafe { (*test.node).gpus.facts_mut(gpu).unwrap().props.is_virtual = true };
+            for engine in [10, 19, 34] {
+                assert_eq!(query(engine, 0, 0).0, status::INVALID_POINTER);
+            }
+        });
+        assert_eq!(gsp.test_cmdq_writes(), 0);
+    });
+}
+
 /// An RM_ALLOC of file `owner` that changes only the node, with `words` in its top block. Returns the new handle.
 ///
 /// # Safety
