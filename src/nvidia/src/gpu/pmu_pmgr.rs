@@ -15,6 +15,7 @@
 //!   - `NV_PPWR_PMU_IDLE_MASK(i)  = 0x10a504 + i * 0x10`
 //!   - `NV_PPWR_PMU_IDLE_COUNT(i) = 0x10a508 + i * 0x10` (read `& 0x7fff_ffff`, write `0x8000_0000` to reset)
 //!   - `NV_PPWR_PMU_IDLE_CTRL(i)  = 0x10a50c + i * 0x10` (`1` = busy, `3` = always)
+use super::bar0_poll::is_pri_fault_word;
 use crate::gpu::registers::RegisterIo;
 
 /// `RM_PMU_UNIT_PMGR` (`0x18`).
@@ -669,7 +670,7 @@ pub struct HwUtil {
 /// encoder value: the mean of the rest would look like a full measurement.
 pub fn peek_video_idle_counters<R: RegisterIo>(regs: &mut R) -> VideoUtil {
     let total = match regs.read32(PMU_IDLE_COUNT_BASE) {
-        Ok(raw) if !is_bad_read(raw) => (raw & PMU_IDLE_COUNT_MASK) / 100,
+        Ok(raw) if !is_pri_fault_word(raw) => (raw & PMU_IDLE_COUNT_MASK) / 100,
         _ => 0,
     };
     if total == 0 {
@@ -685,7 +686,7 @@ pub fn peek_video_idle_counters<R: RegisterIo>(regs: &mut R) -> VideoUtil {
             _ => return Err(()),
         }
         match regs.read32(PMU_IDLE_COUNT_BASE + at) {
-            Ok(raw) if !is_bad_read(raw) => {
+            Ok(raw) if !is_pri_fault_word(raw) => {
                 Ok(Some(((raw & PMU_IDLE_COUNT_MASK) / total).min(100)))
             }
             _ => Err(()),
@@ -708,11 +709,6 @@ pub fn peek_video_idle_counters<R: RegisterIo>(regs: &mut R) -> VideoUtil {
     }
 }
 
-#[inline]
-const fn is_bad_read(val: u32) -> bool {
-    val == u32::MAX || (val & 0xfff0_0000) == 0xbad0_0000
-}
-
 /// Graphics/copy busy time since the last read from counter 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BusyWatch(Option<u32>);
@@ -726,7 +722,7 @@ impl BusyWatch {
     /// Microseconds worked (>= 1 if any). Failed reads return a full tick and drop the baseline.
     pub fn work_us_since_last<R: RegisterIo>(&mut self, regs: &mut R) -> u32 {
         let now = match regs.read32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE) {
-            Ok(raw) if !is_bad_read(raw) => raw & PMU_IDLE_COUNT_MASK,
+            Ok(raw) if !is_pri_fault_word(raw) => raw & PMU_IDLE_COUNT_MASK,
             _ => {
                 self.0 = None;
                 return super::thermal_power::TickPace::NORMAL_TICK_US;
@@ -775,7 +771,7 @@ pub fn peek_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSample
     let raw_fb = regs
         .read32(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE)
         .ok()?;
-    if is_bad_read(raw_total) || is_bad_read(raw_gr) || is_bad_read(raw_fb) {
+    if is_pri_fault_word(raw_total) || is_pri_fault_word(raw_gr) || is_pri_fault_word(raw_fb) {
         return None;
     }
     let total = raw_total & PMU_IDLE_COUNT_MASK;
@@ -828,7 +824,7 @@ pub fn hw_idle_counters_zero<R: RegisterIo>(regs: &mut R) -> bool {
     let Ok(raw_fb) = regs.read32(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE) else {
         return false;
     };
-    if is_bad_read(raw_gr) || is_bad_read(raw_fb) {
+    if is_pri_fault_word(raw_gr) || is_pri_fault_word(raw_fb) {
         return false;
     }
     (raw_gr & PMU_IDLE_COUNT_MASK) == 0 && (raw_fb & PMU_IDLE_COUNT_MASK) == 0
