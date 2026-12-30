@@ -20,6 +20,7 @@
 #include "dma_adapter.h"
 #include "dmabuf_p2p.h"
 #include "pci_adapter.h"
+#include "nv_rs_pci_id.h"
 #include "pci_driver.h"
 #include "entry_gate.h"
 #include "platform_driver.h"
@@ -139,9 +140,7 @@ static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
 {
     if (!pdev || !pdev->bus)
         return 0;
-    return (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
-           ((u32)pdev->bus->number << 8) |
-           (u32)PCI_SLOT(pdev->devfn);
+    return nv_rs_pci_dev_id32(pdev);
 }
 
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
