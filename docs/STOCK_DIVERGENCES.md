@@ -4006,6 +4006,10 @@ Existing entries keep their original numbers.
   quarantined, so then it takes a reboot.
   Pages whose unmap on such a GPU was not confirmed before it ended stay allocated in the same way, whoever owned them.
   Each later free that is not refused tries their unmap again, whichever program it comes from.
+  The display module gives out no new buffer for such a GPU and exports no system-memory buffer from it
+  (`kms_alloc_memory`, `kms_export_dmabuf_sgt_fd`), so a compositor that keeps asking does not add to that memory.
+  Two cases remain: a buffer given out while a boot or an end of the GPU is still in progress, and a buffer from before
+  that has an RM handle (`kms_export_memory_fd`), which an import made afterwards also keeps.
   Not covered: the display module's own client, whose frees go on as before, so a buffer that the display writes to can
   be handed out again; and the program's memory on a second GPU, if the last close of that GPU's node comes before the
   close of its control node.
@@ -4015,7 +4019,8 @@ Existing entries keep their original numbers.
   (`0x40`) from every free in one of its clients, also for objects on its other GPUs, and that memory stays in use after
   it has ended.
 - **Code:** `src/nvidia/kernel/rmapi_node.rs` (`refuse_quarantined_free`, comment `stock divergence SD-182`),
-  `src/nvidia/kernel/gsp_route.rs` (`ended_gpu_may_dma`).
+  `src/nvidia/kernel/gsp_route.rs` (`ended_gpu_may_dma`), `kernel-open/nvidia-modeset/nvidia_rs_modeset.c`
+  (`nv_rs_modeset_gpu_quarantined`).
 - **Status:** open. Tested on the host only.
 
 ### SD-102: GA10x context buffers that do not fit the kernel-side area come from 32 MiB chunks of the client heap
