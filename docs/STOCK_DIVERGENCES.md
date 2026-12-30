@@ -2974,6 +2974,58 @@ Existing entries keep their original numbers.
 - **Code** — `src/nvidia/src/nvkms/modes.rs` (`offer_displayid_modes`, comment `stock divergence SD-3857`).
 - **Status** — Open.
 
+### SD-4863: VALIDATE_MODE replies derive modeUsage statically, keep client-only sync enforcement, and emit concise infoString
+
+- **Stock:** 580.178.04 `ValidateMode` (`nvkms-modepool.c:1630-1830`) populates `modeUsage` by mapping the hardware
+  `NVC{3,5,6,9,A}73_DISP_CAPABILITIES` notifier at device init (`nvkms-evo3.c:6094`, `nvkms-evo4.c:1899`) and running
+  RM IMP (`NVC372_CTRL_CMD_IS_MODE_POSSIBLE` via `nvConstructHwModeTimingsImpCheckEvo`), which can tighten per-layer
+  formats or scaling bounds for bandwidth-constrained modes or expose SOC-only 3-plane planar YUV / precomp window
+  scaling. `ValidateModeTimings` (`nvkms-modepool.c:1096-1499`) resolves `validSyncs` and enforces all resolved ranges
+  (with an EDID self-contradiction waiver for `NvKmsModeSourceEdid` unless `OBEY_EDID_CONTRADICTIONS` is set), while
+  `LogModeValidationBegin` / `LogModeValidationEnd` log per-check rejection messages plus DSC/viewport/IMP lines using
+  32-bit `NV_U32_KHZ_TO_HZ` refresh rounding (`nv_mode_timings_utils.h:64`). `InfoStringPrepUserCommon` (`nvkms.c:1900-1927`)
+  checks pointer-width round-trip and the 2048-byte cap, and `nvkms_ioctl_common` maps all internal `FALSE` results
+  (including size/handle mismatches and kernel allocation failures) to `-EPERM`.
+- **nvdriver:** `nvkms_fill_mode_usage()` derives discrete-GPU `modeUsage` (`NvKmsUsageBounds`) statically from
+  `core_channel_class` (`0x917d`..`0x987d` EVO2, `0xc37d` Volta / `0` virtual, `>= 0xc57d` Turing..Blackwell dGPU)
+  with 1x scaling bounds (`1024`), class `minScalerTaps`, and `maxUsageBoundPixelDepth[0..7]` filtering without mapping
+  the display capabilities notifier or calling RM IMP. `nvkms_fill_valid_syncs()` resolves `reply.validSyncs` once
+  before validation using stock priority and Rust EDID sync-limit extraction (`extract_edid_sync_limits` covering
+  base DTDs, CTA-861 ordinary/Y420-only SVDs & DTDs with EDID 1.3 HF-EEODB extension-count override, VTB-EXT
+  DTD/CVT3/ST, DisplayID 1.3 Type I & Tag `0x81` CTA, deferred DisplayID 2.0 Type VII & Tag `0x81` CTA with section
+  checksum/zero-padding/error-stop validation and 128-entry overflow propagation, EDID 1.4 `0xF8` CVT3, base/`0xFA`
+  Standard Timings, Established I/II/`0xF7` III, HDMI 1.4b VSDB extended VICs in wire order, and `0xFD`
+  overrides — intentionally omitting CTA-861-H VFDB [tag 6], CTA-embedded DisplayID Type VII/VIII/X [ext tags
+  34/35/42] and NVRDB [ext tag 8], DisplayID 1.3 Type II/III/IV/V [tags 0x04–0x06, 0x11] and VESA/CEA standard
+  timing blocks [tags 0x07–0x08], DisplayID 2.0 Type VIII/IX/X [tags 0x23/0x24/0x2A], and inner payload validation
+  of non-timing DisplayID 2.0 metadata blocks [tags 0x20–0x21, 0x25–0x2E, 0x7E]), while
+  `nv_rs_modeset_check_mode_validation()` enforces only resolved validated client sync ranges (`CLIENT_BEFORE_EDID`, or
+  `CLIENT_AFTER_EDID` when it wins priority) and defers enforcing `EDID` and `CONSERVATIVE_DEFAULTS`.
+  `nvkms_format_mode_info_string()` formats the canonical 48-byte `NvModeTimings` wire struct with stock clock rounding
+  and scan flags, but widens refresh rounding to 64-bit arithmetic so extreme `RRx1k` inputs near `UINT32_MAX` do not
+  wrap, emits concise rejection reasons (plus stock's interlaced HDMI 3D rejection) instead of all per-check stock
+  messages, and omits IMP/viewport/DSC detail lines. `nvkms_parse_info_string_req()` additionally rejects `u64` pointer+size wraparound at prep time (`-EPERM`),
+  while pre-existing request-envelope validation (`nv_rs_nvkms_validate_mode*`), `copy_from_user`, and `kzalloc` return
+  `-EINVAL` / `-EFAULT` / `-ENOMEM`.
+- **Why:** Standalone `nvidia_rs_modeset` does not yet allocate `NVC*73_DISP_CAPABILITIES` or invoke RM IMP; enforcing
+  conservative defaults on custom `VALIDATE_MODE` requests without a full EDID mode-pool matcher would reject
+  high-resolution modes on monitors without a `0xFD` descriptor; widened 64-bit rounding and wraparound checks prevent
+  integer overflow on untrusted user timings and pointers.
+- **Stock's likely reason:** guess: IMP enforces per-head ISO/hub bandwidth limits for extreme modes, SOC displays
+  advertise extra planar YUV and precomp scaler capabilities through the capabilities notifier, and stock's shared
+  `nvKmsIoctl` boolean dispatch maps all internal failures uniformly to `-EPERM`.
+- **Suspect it when:** a high-bandwidth mode passes `VALIDATE_MODE` with full dGPU `modeUsage` (e.g. 64-bit FP16) but
+  later fails bandwidth/IMP checks at modeset, a custom mode outside EDID/conservative sync ranges is accepted when no
+  client sync range won priority, a client matches exact stock rejection text or IMP/viewport lines in `pInfoString`,
+  or a client distinguishes `-EINVAL`/`-EFAULT`/`-ENOMEM` from `-EPERM` on envelope/request-copy/OOM failures.
+- **Code:** `kernel-open/nvidia-modeset/nvkms_mode_reply.h` (`nvkms_parse_info_string_req`, `nvkms_fill_mode_usage`,
+  `nvkms_format_mode_info_string`, comment `stock divergence SD-4863`),
+  `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nv_rs_modeset_check_mode_validation`,
+  `nv_rs_modeset_validate_begin`, `nv_rs_modeset_validate_alloc_info`,
+  `nv_rs_modeset_validate_mode_index`, `nv_rs_modeset_validate_mode`, comment `stock divergence SD-4863`),
+  `src/nvidia/src/nvkms/modes.rs` (`extract_edid_sync_limits`).
+- **Status:** open.
+
 ### SD-99: the surface of a vblank semaphore control is imported when the control is enabled
 - **Stock:** `REGISTER_SURFACE` with `useFd` imports the RM object at registration (580.178.04 `nvkms-surface.c:506-526`); enabling a control only maps that surface for the CPU (`nvkms-vblank-sem-control.c:266-277`).
 - **nvdriver:** registration keeps the exported `struct file`; `ENABLE_VBLANK_SEM_CONTROL` imports the object from it, without a temporary user fd, and maps it. Video memory is used only when a BAR1 mapping of it already exists.
