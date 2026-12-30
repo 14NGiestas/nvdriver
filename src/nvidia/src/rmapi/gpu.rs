@@ -3234,7 +3234,7 @@ pub struct GpuFacts {
     /// all of them then keep the older form (stock divergence SD-157).
     pub vbios_gm107_clocks:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::gm107_clocks::Gm107Clocks>>,
-    /// GM107: the VBIOS names no virtual P-state for NVML's "Max Customer Boost"
+    /// GM107 and GP102..GP108: the VBIOS names no virtual P-state for NVML's "Max Customer Boost"
     /// (`nvml_ctrl::read_prom_no_customer_boost`). `false` elsewhere or when not read.
     pub vbios_no_customer_boost: bool,
     /// GM107: word `+0x0c` of `0x2080a080` (`nvml_ctrl::read_prom_perf_points`). `None`
@@ -19836,17 +19836,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_PSTATES_GET_STATUS if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::perf_pstates_status_gp100(params)
             }
-            CMD_PERF_VPSTATES_GET_INFO if gpu.vbios_no_customer_boost => {
-                use crate::rmapi::nvml_ctrl as nvml;
-                nvml::perf_vpstates_info_no_customer_boost(gpu.vbios_clocks, params)
-            }
             CMD_PERF_VPSTATES_GET_INFO | CMD_PERF_VPSTATES_GET_CONTROL => {
-                crate::rmapi::nvml_ctrl::perf_vpstates_with_clocks(
+                let info = method.id == CMD_PERF_VPSTATES_GET_INFO;
+                let st = crate::rmapi::nvml_ctrl::perf_vpstates_with_clocks(
                     gpu.vbios_clocks,
-                    method.id == CMD_PERF_VPSTATES_GET_INFO,
-                    gpu.is_gv100(),
+                    info,
+                    gpu.is_gv100() || (info && gpu.arch()[0] == 0x130),
                     params,
-                )
+                );
+                if info && st == status::OK && gpu.vbios_no_customer_boost {
+                    params[0x3f] = 0xff;
+                }
+                st
             }
             CMD_PERF_PSTATES_GET_INFO | CMD_PERF_PSTATES_GET_STATUS
                 if gpu.is_gv100()
