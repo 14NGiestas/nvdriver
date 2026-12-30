@@ -3851,6 +3851,8 @@ fn start_up_with(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (RuntimeP0State, boo
             max_gpc_ndiv: 0,
             cur_gpc_ndiv: 0,
             cur_vid_duty: 0,
+            fabric_cap: u16::MAX,
+            fabric_retry_lower_only: false,
             tier: ThermalTier::Full,
             fabric_pending: false,
         }),
