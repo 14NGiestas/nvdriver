@@ -23508,6 +23508,10 @@ mod pr10_tests {
         fail_page_tables: bool,
         page_table_reserves: Vec<(u64, u64)>,
         fail_dma_at: Option<u64>,
+        /// The batches from this page on fail.
+        batches_until: u64,
+        /// First page and number of pages (0: a single call) of each lookup.
+        lookups: Vec<(u64, usize)>,
         needs_sync: bool,
         l2_stuck: bool,
         dma_cleanup_log: Option<DmaCleanupLog>,
@@ -23538,10 +23542,31 @@ mod pr10_tests {
 
     impl OsMemory for TestOs {
         fn page_dma(&mut self, _: u32, _: OsToken, index: u64) -> Result<u64, nv_rs_abi::NvStatus> {
+            self.lookups.push((index, 0));
             if self.fail_dma_at == Some(index) || !self.gtt {
                 return Err(status::NOT_SUPPORTED);
             }
             Ok(0x1_0000_0000 + index * 8192)
+        }
+
+        fn page_dma_batch(
+            &mut self,
+            gpu: u32,
+            pages: OsToken,
+            first: u64,
+            out: &mut [u64],
+        ) -> Result<(), nv_rs_abi::NvStatus> {
+            self.lookups.push((first, out.len()));
+            if first >= self.batches_until {
+                out.fill(0xbad);
+                return Err(status::NO_MEMORY);
+            }
+            let calls = self.lookups.len();
+            for (page, dma) in (first..).zip(out) {
+                *dma = self.page_dma(gpu, pages, page)?;
+            }
+            self.lookups.truncate(calls);
+            Ok(())
         }
 
         fn gtt_coherent(&self, _: u32, _: OsToken) -> bool {
@@ -27304,6 +27329,42 @@ mod pr10_tests {
         let result = memory::MovePages::<crate::rmapi::slab::HostAlloc>::get(&mut os, 7, 32 * 4096);
         assert_eq!(result.err(), Some(status::NOT_SUPPORTED));
         assert_eq!(os.freed_pages, [0x1000_0001]);
+    }
+
+    /// The addresses are looked up in parts of 4096 pages, the first page of each alone before its batch: each page gets
+    /// its own, in order, also where a batch fails.
+    #[test]
+    fn a_move_looks_up_every_page() {
+        let pages = 2 * 4096 + 3;
+        for batches_until in [0, 4096, u64::MAX] {
+            let mut os = TestOs {
+                gtt: true,
+                batches_until,
+                ..Default::default()
+            };
+            let get = |os: &mut TestOs| {
+                memory::System::migration_dma::<crate::rmapi::slab::HostAlloc>(
+                    os,
+                    7,
+                    1,
+                    pages * 4096,
+                )
+            };
+            let dma = get(&mut os).unwrap();
+            assert!(dma
+                .iter()
+                .copied()
+                .eq((0..pages).map(|i| 0x1_0000_0000 + i * 8192)));
+            if batches_until == u64::MAX {
+                let parts = [(0, 4096), (4096, 4096), (8192, 3)];
+                let calls = parts.map(|(first, count)| [(first, 0), (first, count)]);
+                assert_eq!(os.lookups, calls.as_flattened());
+            }
+            for failing in [4096, 8192, pages - 1] {
+                os.fail_dma_at = Some(failing);
+                assert_eq!(get(&mut os).err(), Some(status::NOT_SUPPORTED));
+            }
+        }
     }
 
     #[test]

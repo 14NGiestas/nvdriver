@@ -20561,7 +20561,7 @@ use nv_rs_core::rmapi::memory::Stay;
 
 /// The largest request that memory moves for, and the largest object that moves for it. The copy holds the locks of every
 /// RM and UVM call. Measured on an RTX 2080 over PCIe 3.0 x16 with a block of 4.35 GiB: 0.4 s, after 0.8 s without the
-/// locks to get the system pages; 0.6 s on its way back.
+/// locks to get the system pages; 0.4 s on its way back.
 /// shortcut: so nothing larger moves; copy in parts, with the channels stopped but the locks free, if that is too long.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) const MAPPED_MOVE_MAX: u64 = 8 << 30;
