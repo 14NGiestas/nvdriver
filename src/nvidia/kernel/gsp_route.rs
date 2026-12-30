@@ -138,6 +138,23 @@ fn post_os_file_data(
     unsafe { nv_rs_rmapi_file_post_data(owner, h_object, notify_index, info32, info16) }
 }
 
+/// `GSP_RPC_TIMEOUT` (`nverror.h`): the Xid number of a request GSP-RM left unanswered.
+const XID_GSP_RPC_TIMEOUT: u32 = 119;
+
+/// `gpuNotifySubDeviceEvent(pGpu, NV2080_NOTIFIERS_GPU_UNAVAILABLE, NULL, 0, GSP_RPC_TIMEOUT, 0)` for each unanswered
+/// request that owes it ([`crate::ga10x_gsp::Ga10xGsp::rpc_timed_out`]), to the actions armed when it was counted.
+/// From the deferred pass, without the bound notifier memory, always 119: stock divergence SD-40.
+fn post_gsp_timeouts<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    g: &mut Ga10xGpu,
+    gpu: u32,
+    classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+) {
+    while let Some(counted_at) = g.take_gsp_timeout_event() {
+        let (d, mut ring_full) = (Delivery::list(XID_GSP_RPC_TIMEOUT, 0), false);
+        let _ = notify_subdevices(g, gpu, classes, NV2080_NOTIFIERS_GPU_UNAVAILABLE, &d, &mut ring_full, counted_at);
+    }
+}
+
 /// The CPU-RM half of `_kgspRpcRCTriggered` for each queued RC, oldest first ([`objs::rc_triggered`]): the channel's
 /// error notifier (615.71.09+), its clients (`krcErrorNotifyClients`), then the subdevices. Each record is completed
 /// in one go, as stock handles it when it arrives, and a stop is traced (the record names no channel nvidia_rs holds,
@@ -14339,6 +14356,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
         ga10x::each_active(|g| {
             let gpu = g.gpu_id;
             write_rc_notifiers(g, gpu, classes);
+            post_gsp_timeouts(g, gpu, classes);
             g.log_gsp_xids(gpu);
         });
     }
@@ -18407,6 +18425,70 @@ mod tests {
         drop_client(gpu, client);
         drop_client(gpu, other_client);
         drop_client(other_gpu, client);
+    }
+
+    /// A request GSP-RM leaves unanswered asks for an event pass, which tells the subdevices that listened when it was
+    /// counted: each of the three on 580, only the third on 615 and later. Not a listener armed afterwards, not
+    /// another GPU's, and not twice.
+    #[test]
+    fn an_unanswered_request_tells_the_subdevices_of_its_gpu() {
+        use nv_rs_core::rmapi::event::{Request, Source, CLASS_OS_EVENT};
+        let asked = crate::ga10x_gsp::test_event_passes_asked;
+        /// No profile and no action of the two GPUs outlives the test, also when an assertion fails.
+        struct Tidy(u32, u32);
+        impl Drop for Tidy {
+            fn drop(&mut self) {
+                nv_rs_core::profile::select(None);
+                clear_nonstall_actions(|a| a.gpu == self.0 || a.gpu == self.1);
+            }
+        }
+        let (gpu, other_gpu, client) = (0xd1d2, 0xd1d3, 0xc1d2_0001u32);
+        let index = NV2080_NOTIFIERS_GPU_UNAVAILABLE;
+        assert_eq!(index, 191);
+        // (subdevice, its GPU, file, event handle)
+        let (repeat, single) = ((0xceef_00d2u32, gpu, 0xbbbb_00d2u64, 0x6001_00d2), (0xceef_00d3, gpu, 0xbbbb_00d3, 0x6001_00d3));
+        let (late, elsewhere) = ((0xceef_00d4, gpu, 0xbbbb_00d4, 0x6001_00d4), (0xceef_00d5, other_gpu, 0xbbbb_00d5, 0x6001_00d5));
+        let of = |(_, _, file, handle): (u32, u32, u64, u32)| (file, handle, 191, 119, 0);
+        let (first, again, none) = (std::vec![of(repeat), of(single)], std::vec![of(repeat)], std::vec![]);
+        let all = std::vec![of(repeat), of(single), of(repeat), of(repeat)];
+        let r615 = nv_rs_core::profile::PROFILES.iter().position(|p| p.version == "615.71.09");
+        assert!(r615.is_some());
+        // per pass: the timeouts counted before it, the passes they ask for, what it posts
+        let one_by_one_580 = [(1, 1, &first), (1, 1, &again), (1, 1, &again), (1, 0, &none)];
+        let one_by_one_615 = [(1, 0, &none), (1, 0, &none), (1, 1, &first), (1, 0, &none)];
+        let batched_580 = [(3, 3, &all), (0, 0, &none)];
+        for (profile, passes) in [(None, &one_by_one_580[..]), (r615, &one_by_one_615[..]), (None, &batched_580[..])] {
+            let _tidy = Tidy(gpu, other_gpu);
+            let mut node = Node::new();
+            for (fd, (sub, on, file, handle)) in (20..).zip([repeat, single, late, elsewhere]) {
+                insert_test_entry(&mut node.classes, client, on, sub, nv_rs_core::rmapi::gpu::Kind::Subdevice, 0);
+                let mut esc = [0u8; 16];
+                (wr(&mut esc, 0, client), wr(&mut esc, 4, 0x0080_0001), wr(&mut esc, 8, fd));
+                node.classes.events.alloc_os_event(file, &mut esc).unwrap();
+                let mut p = [0u8; 24];
+                let _ = [(0, client), (4, sub), (8, CLASS_OS_EVENT), (12, index), (16, fd)].map(|(at, v)| wr(&mut p, at, v));
+                let params = &mut p;
+                let mut req = Request { client, handle, class: CLASS_OS_EVENT, kernel: false, kernel_cb_ex: None, params };
+                assert_eq!(node.classes.events.construct(&mut req, &|_| Some((Source::Subdevice, on))).0, 0);
+            }
+            assert_eq!(record_notify_action(gpu, client, repeat.0, index, 2, true), 0);
+            assert_eq!(record_notify_action(gpu, client, single.0, index, NOTIFY_ACTION_SINGLE, true), 0);
+            assert_eq!(record_notify_action(other_gpu, client, elsewhere.0, index, 2, true), 0);
+            let _ = take_posted_event_data();
+            nv_rs_core::profile::select(profile);
+            crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+                for (pass, &(timeouts, asks, want)) in passes.iter().enumerate() {
+                    let before = asked();
+                    (0..timeouts).for_each(|_| gsp.rpc_timed_out());
+                    assert_eq!(asked() - before, asks, "profile {profile:?} pass {pass}");
+                    if gsp.rpc_timeouts() == 3 && timeouts != 0 {
+                        assert_eq!(record_notify_action(gpu, client, late.0, index, 2, true), 0);
+                    }
+                    ga10x::with_test_control_gpu(gpu, gsp, || later_pass(&mut node));
+                    assert_eq!(&take_posted_event_data(), want, "profile {profile:?} pass {pass}");
+                }
+            });
+        }
     }
 
     /// A lost GPU: every channel with a notifier in system memory gets "fallen off the bus", the display module's too,
