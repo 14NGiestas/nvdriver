@@ -3368,6 +3368,24 @@ Existing entries keep their original numbers.
 
 ## DRM
 
+### SD-3323 — DRM framebuffer sizes include partial chroma samples and rows
+- **Stock:** 580.178.04 `nvkms-surface.c`, `ValidatePlaneProperties` (lines 241–308)
+  scales the byte count by the horizontal decimation factor, rounding up. For vertical
+  decimation it clears the low height bit before dividing by the vertical factor.
+- **nvdriver:** `nv_rs_fb_create` rounds the plane dimensions up before checking
+  the pitch and storage. It still rejects heights below one complete chroma row.
+- **Why:** Match `drm_format_info_plane_width` and `drm_format_info_plane_height`.
+  DRM registration must account for the entire last sample and row, even when
+  scanout uses a shorter source rectangle.
+- **Stock's likely reason:** The comment in `nvkms-surface.c:288–290`
+  says vertical decimation requires an even source fetch height.
+- **Suspect it when:** A 65×33 P010 framebuffer needs 33 UV pairs (132 bytes)
+  in each of 17 rows. With a 256-byte pitch and no offset the scannable plane
+  needs 4352 bytes. A non-scanout import needs 4228 bytes through the last
+  visible sample.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_fb_create`).
+- **Status:** intentional for DRM allocation validation.
+
 ### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one
 - **Stock:** 620.73.04 `nvidia-drm-fence.c`. When `nv_drm_semsurf_export_to_syncobj_point_ioctl` cannot create the
   fence, it leaks the `dma_fence_chain` (`:1883-1910`) and calls `dma_fence_put` on the error pointer (`:1922-1924`).
