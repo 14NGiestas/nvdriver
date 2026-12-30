@@ -4699,6 +4699,26 @@ Existing entries keep their original numbers.
   `tests/offline/test_rmapi_sysmem_budget.py`.
 - **Status:** open, to stay.
 
+### SD-4542: larger GPU pages of system memory need whole runs and a 4 KiB kernel
+- **Stock:** 580.178.04 `nv_alloc_pages` (`kernel-open/nvidia/nv.c:3865-3877`) takes the order from the GPU page size
+  on every kernel page size and returns `NV_ERR_INVALID_ARGUMENT` for a page size of zero. `nv_alloc_system_pages`
+  (`nv-vm.c:494-549`) rounds the request up to whole chunks (`NV_CEIL`) and hands out only the first `num_pages` of
+  them, so the last chunk may be short.
+- **nvdriver:** `nv_rs_rmapi_os_alloc_pages` gives a GPU page above the kernel's page only on a 4 KiB kernel, up to
+  2 MiB, and only for a `count` that is a whole number of runs. A short last run, a larger GPU page on a 16 KiB or
+  64 KiB kernel, a page size that is zero, below the kernel's or no power of two are `NOT_SUPPORTED` (0x56).
+- **Why:** `count` reaches this function in 4 KiB pages, and the DMA map and the user mapping of the record index it
+  in kernel pages. On a larger kernel page the two would describe different bytes. The class `0x3e` constructor
+  rounds the size up to the GPU page (`memory.rs`, `resources_for_arch`), so its requests are whole runs.
+- **Stock's likely reason:** a guess: its OS layer converts between RM pages and OS pages (`os.c`), so one path serves
+  every kernel page size and any length.
+- **Suspect it when:** a system-memory allocation with BIG or HUGE pages fails with 0x56 on an arm64 kernel with
+  16 KiB or 64 KiB pages where stock grants it, or a caller other than the `0x3e` constructor asks for a length that
+  is not a multiple of its GPU page.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_os_alloc_pages`, comment `stock divergence SD-4542`),
+  `tests/offline/test_rmapi_wb_ho_pool.py` (`sc8c`).
+- **Status:** open.
+
 ## System memory release
 
 ### SD-70: the L2 eviction at system-memory release on Maxwell, Pascal and Volta
