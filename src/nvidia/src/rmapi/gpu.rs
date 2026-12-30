@@ -11143,21 +11143,24 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
-    /// Evaluates active `0x00da` semaphore surface waiters against their backing system memory
-    /// slots, matching 580.178.04 `_semsurfEventCallback` + `_semsurfNotifyCompleted`.
-    /// For each waiter with `cur >= wait_val`: removes the waiter, writes `new_val` when
-    /// non-zero (`> cur`), updates monitored-fence threshold, and appends its notification target
-    /// to `out`. Repeats up to 4 passes when a `new_val` write may satisfy chained waiters on the
-    /// same slot. Waiters that hit transient `BUSY_RETRY` on read/write remain pending for a
-    /// subsequent retry pass.
+    /// Polls registered `NV_SEMAPHORE_SURFACE` waiters whose backing slot value has reached
+    /// `wait_val`, matching 580.178.04 `_semsurfEventCallback` + `_semsurfNotifyCompleted`.
+    /// For each satisfied waiter: removes the waiter, writes `new_val` when non-zero (`> cur`),
+    /// updates monitored-fence threshold, and emits up to `out.len()` notification records.
+    /// Returns `(emitted, wrote_new)` where `wrote_new` is `true` if any RM waiter wrote
+    /// `new_val` to backing memory (even silently without a notification).
+    /// Loops up to 4 chained passes so an auto-update can immediately satisfy another waiter
+    /// on the same slot. Waiters that hit transient `BUSY_RETRY` on read/write remain pending
+    /// for a subsequent retry pass.
     #[inline(never)]
-    pub fn poll_semsurf_waiters(
+    pub fn poll_semsurf_waiters_with_writes(
         &mut self,
         gpu_filter: Option<u32>,
         os: &mut dyn OsMemory,
         out: &mut [FiredSemWaiter],
-    ) -> usize {
+    ) -> (usize, bool) {
         let mut emitted = 0usize;
+        let mut any_wrote_new = false;
         let mut chain_passes = 0u32;
         loop {
             let mut wrote_new = false;
@@ -11214,6 +11217,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         continue;
                     }
                     wrote_new = true;
+                    any_wrote_new = true;
                 }
                 *slot = None;
                 if need_dirty {
@@ -11251,7 +11255,16 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 break;
             }
         }
-        emitted
+        (emitted, any_wrote_new)
+    }
+
+    pub fn poll_semsurf_waiters(
+        &mut self,
+        gpu_filter: Option<u32>,
+        os: &mut dyn OsMemory,
+        out: &mut [FiredSemWaiter],
+    ) -> usize {
+        self.poll_semsurf_waiters_with_writes(gpu_filter, os, out).0
     }
     fn entry_slot(&self, client: u32, handle: u32) -> Option<usize> {
         if self.entry_index.is_active() {
