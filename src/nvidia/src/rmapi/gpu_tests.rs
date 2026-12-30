@@ -27259,9 +27259,9 @@ mod pr10_tests {
             phys_backing: Some(source.backing),
             pending_cleanup: false,
             hw_mapped: true,
-            mem_mapper_cleanup: false,
+            mem_mapper: false,
             dma_sparse: false,
-            made: DmaMapMade::new(0, 8),
+            made: DmaMapMade::new(0, 8, 0),
         };
         assert!(classes.memory.pin_export(source.gpu, source.backing));
         assert_eq!(classes.record_dma_map(rec), Ok(None));
@@ -27367,19 +27367,62 @@ mod pr10_tests {
         }
     }
 
+    /// Binds all of `source` as `exec_mm_map` leaves it.
+    fn bind(
+        node: &mut Node,
+        os: &mut TestOs,
+        eng: &mut TestEngine,
+        source: &memory::Object,
+        at: (u32, u64),
+    ) {
+        let (size, backing) = (source.size, source.backing);
+        let pin = node
+            .admit_mem_mapper_dma_map(
+                os,
+                eng,
+                source.client,
+                at.0,
+                source.gpu,
+                0x9000,
+                SPACE,
+                at.1,
+                size,
+                source.gpu,
+                size,
+                backing,
+            )
+            .unwrap();
+        let bound = BoundMemory {
+            memory: source.handle,
+            resolved_mem: source.handle,
+            made: DmaMapMade::new(0, 0x0008_0000, 6),
+        };
+        assert_eq!(
+            node.complete_mem_mapper_dma_map(os, eng, pin, true, Ok(bound)),
+            Ok(true)
+        );
+    }
+
     #[test]
-    fn memory_that_the_rm_api_mapped_moves_with_all_its_mappings_and_returns() {
-        for undo in [false, true] {
+    fn mapped_and_bound_memory_moves_with_all_its_mappings_and_returns() {
+        for (undo, binds) in [(false, 0), (true, 0), (false, 1), (false, 2), (true, 2)] {
             let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
             let heap = node.gpus.facts(source.gpu).unwrap().video.unwrap();
+            for (i, at) in [(0x5001, 0x20_0000), (0x5002, 0x40_0000)]
+                .into_iter()
+                .enumerate()
+            {
+                if i < binds {
+                    bind(&mut node, &mut os, &mut eng, &source, at);
+                } else {
+                    rm_map(&mut node.classes, &source, at, SPACE);
+                }
+            }
             let (classes, gpu) = (&mut node.classes, source.gpu);
             let mut pins = crate::rmapi::slab::DynVec::new();
             let any = |_: &memory::Object, held: &[u32]| {
                 held.is_empty().then_some(0).ok_or(memory::Stay::InUse)
             };
-            for at in [(0x5001, 0x20_0000), (0x5002, 0x40_0000)] {
-                rm_map(classes, &source, at, SPACE);
-            }
             assert_eq!(classes.evict_one(&mut os, &mut eng, gpu), Ok(false));
             assert_eq!(
                 movable_bytes(classes, &eng, gpu, &|_, _| Err(memory::Stay::InUse)),
@@ -27432,6 +27475,69 @@ mod pr10_tests {
             assert_eq!(os.freed_pages.len(), 1);
             assert!(!classes.memory.has_backing_ref(gpu, host.backing));
         }
+    }
+
+    /// A program with sparse resources goes on binding and unbinding while its memory is away.
+    #[test]
+    fn bound_memory_returns_after_binds_and_unbinds_while_it_was_away() {
+        const P: u64 = 0x1000;
+        let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
+        let (gpu, size) = (source.gpu, source.size);
+        let heap = node.gpus.facts(gpu).unwrap().video.unwrap();
+        let mut pins = crate::rmapi::slab::DynVec::new();
+        let any = |_: &memory::Object, _: &[u32]| Ok(0);
+        bind(&mut node, &mut os, &mut eng, &source, (0x5001, 0x20_0000));
+        let moved = node
+            .classes
+            .move_mapped(&mut os, &mut eng, gpu, &mut pins, &any)
+            .unwrap()
+            .unwrap();
+        node.classes.finish_mapped(&mut os, &mut eng, &moved);
+        let away = node
+            .classes
+            .memory
+            .find(source.client, source.handle)
+            .unwrap();
+        assert_eq!(away.backing, moved.target);
+        bind(&mut node, &mut os, &mut eng, &away, (0x5002, 0x40_0000));
+        let middle = 0x20_0000 + P..0x20_0000 + 2 * P;
+        let space = (gpu, 0x9000, SPACE);
+        assert_eq!(
+            node.unbind_mem_mapper(
+                &mut os,
+                &mut eng,
+                (source.client, 0x5001),
+                space,
+                middle,
+                || Ok(())
+            ),
+            Ok(())
+        );
+        eng.scrub_done = Some(u32::MAX >> 1);
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        let back = node
+            .classes
+            .return_mapped(&mut os, &mut eng, gpu, heap, &mut pins, &any)
+            .unwrap()
+            .expect("its return has not ended");
+        let mut maps: Vec<_> = node
+            .classes
+            .dma_maps_of(&source)
+            .map(|rec| {
+                assert_eq!(rec.phys_backing, Some(source.backing));
+                (rec.va, rec.size, rec.made.unwrap().page)
+            })
+            .collect();
+        maps.sort_unstable();
+        let expected = [
+            (0x20_0000, P, 0),
+            (0x20_0000 + 2 * P, size - 2 * P, 2),
+            (0x40_0000, size, 0),
+        ];
+        assert_eq!(maps, expected);
+        node.classes.finish_mapped(&mut os, &mut eng, &back);
+        assert!(!node.classes.memory.has_backing_ref(gpu, away.backing));
+        assert_eq!(os.freed_pages.len(), 1);
     }
 
     #[test]
