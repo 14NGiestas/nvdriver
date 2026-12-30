@@ -5069,7 +5069,7 @@ fn pex_counter_reader_established(kind: Kind, gpu: &GpuFacts) -> bool {
 /// only. Other GP100 boards (the 12 GB PCIe board 10de:15f7, the SXM2 module 10de:15f9) keep
 /// the merge-base doubled-domain answers (`uses_2x_clock_domains`) but none of the recorded
 /// overrides. The same board is the one where stock 580.178.04 enables no NVLink link [O].
-fn is_gp100_recorded_board(gpu: &GpuFacts) -> bool {
+pub(crate) fn is_gp100_recorded_board(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8
 }
 

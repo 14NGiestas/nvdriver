@@ -6086,6 +6086,21 @@ pub fn pmgr_pwr_monitor_info_with_topology(
     status::OK
 }
 
+/// Fallback of [`pmgr_pwr_monitor_info_for_gpu`] when no live decoded Power Topology Table 2.0 is
+/// available. A Tesla P100 PCIe 16 GB (`10de:15f8`) gets its recorded ten-channel reply; every other
+/// board, including a GV100 and unrecorded GP100 variants, keeps the GV100 reply.
+#[inline(never)]
+fn pmgr_pwr_monitor_info_fallback(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    if crate::rmapi::gpu::is_gp100_recorded_board(gpu) {
+        pmgr_pwr_monitor_info_gp100(params)
+    } else {
+        pmgr_pwr_monitor_info(params)
+    }
+}
+
 /// 0x2080a612 for an attached GPU, reading its live decoded VBIOS Power Topology Table when present.
 #[inline(never)]
 pub fn pmgr_pwr_monitor_info_for_gpu(
@@ -6093,13 +6108,41 @@ pub fn pmgr_pwr_monitor_info_for_gpu(
     params: &mut [u8],
 ) -> NvStatus {
     match gpu.vbios_pwr_topology {
-        Some(tref) => tref.with_table(|t| pmgr_pwr_monitor_info_with_topology(t, params)),
-        None => pmgr_pwr_monitor_info(params),
+        Some(tref) => tref.with_table(|t| match t.filter(|t| t.masks[0] != 0) {
+            Some(t) => pmgr_pwr_monitor_info_with_topology(Some(t), params),
+            None => pmgr_pwr_monitor_info_fallback(gpu, params),
+        }),
+        None => pmgr_pwr_monitor_info_fallback(gpu, params),
     }
 }
 
-/// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes): the channels of a GV100, also
-/// on a Tesla P100 (stock divergence SD-268).
+/// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes) on a
+/// Tesla P100 PCIe 16 GB (`GP100`, `10de:15f8`): stock 580.178.04 names ten channels, 0 to 7, 10
+/// and 11 (mask `0xcff`), with channel 0 selected [O] (stock divergence SD-268). The matching
+/// power policies of [`gp100_pcie_pwr_policy_info`] name channels 3 and 4, which this mask holds.
+/// P100 per-channel calibration and relationship words were not recorded, so only the validated
+/// header fields are set and the remaining offsets stay zero.
+#[inline(never)]
+pub fn pmgr_pwr_monitor_info_gp100(params: &mut [u8]) -> NvStatus {
+    if params.len() < 11680 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    const WORDS: [(usize, u32); 4] = [
+        (0x0000, 0x1),
+        (0x0008, 0xcff),
+        (0x000c, 0x1),
+        (0x0018, 0x64),
+    ];
+    apply_words(params, &WORDS);
+    // +0x10 holds the selected channel index in its low byte: 0 selects channel 0.
+    params[0x10] = 0;
+    status::OK
+}
+
+/// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes): the
+/// channels of a GV100. A Tesla P100 PCIe 16 GB uses [`pmgr_pwr_monitor_info_gp100`]
+/// (stock divergence SD-268).
 #[inline(never)]
 pub fn pmgr_pwr_monitor_info(params: &mut [u8]) -> NvStatus {
     if params.len() < 11680 {
@@ -6410,8 +6453,8 @@ fn write_gp100_pwr_policy_entry(dst: &mut [u8], at: usize, kind: u32, mw: &[u32;
 }
 
 /// `0x2080a618` on a Tesla P100 PCIe 16 GB: stock's policy table with the board limits of this GPU. A table to read:
-/// nothing here acts on a policy.
-/// stock divergence SD-268: `0x2080a612` does not have the power channels that go with this table.
+/// nothing here acts on a policy. The type words of policies 3, 4, 7 and 10 name channels 3 and 4,
+/// which the Tesla P100 `0x2080a612` mask `0xcff` holds (stock divergence SD-268).
 #[inline(never)]
 pub fn gp100_pcie_pwr_policy_info(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
     if params.len() < 8620 {
@@ -20057,9 +20100,12 @@ mod tests {
         }
         let mut expected = std::vec![0u8; 11680];
         assert_eq!(pmgr_pwr_monitor_info(&mut expected), status::OK);
+        let mut p100_expected = std::vec![0u8; 11680];
+        assert_eq!(pmgr_pwr_monitor_info_gp100(&mut p100_expected), status::OK);
+        assert_eq!(crate::le::u32(&p100_expected, 8), 0xcff);
+        assert_eq!(p100_expected[0x10], 0);
 
-        let mut facts = crate::rmapi::gpu::GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
-        for tref in [
+        let refs = [
             None,
             Some(VbiosTableRef::Unavailable),
             Some(VbiosTableRef::Live {
@@ -20067,7 +20113,10 @@ mod tests {
                 generation: 1,
                 with_table: retired_provider,
             }),
-        ] {
+            Some(VbiosTableRef::Static(&VbiosPowerTopology::EMPTY)),
+        ];
+        let mut facts = crate::rmapi::gpu::GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+        for tref in refs {
             facts.vbios_pwr_topology = tref;
             let mut out = std::vec![0x5au8; 11680];
             assert_eq!(pmgr_pwr_monitor_info_for_gpu(&facts, &mut out), status::OK);
@@ -20078,6 +20127,34 @@ mod tests {
                 status::INVALID_PARAM_STRUCT
             );
             assert!(short.iter().all(|&b| b == 0x5a));
+        }
+
+        // The recorded Tesla P100 PCIe 16 GB gets its ten-channel fallback for the same refs; the
+        // other recorded GP100 boards keep the GV100 reply.
+        for (boot0, pci) in [
+            (0x1300_00a1, 0x15f8_10de),
+            (0x1300_00a1, 0x15f7_10de),
+            (0x1400_00a1, 0x1db5_10de),
+        ] {
+            let recorded_p100 = pci == 0x15f8_10de;
+            let mut facts = crate::rmapi::gpu::GpuFacts::new(boot0, pci, 0, 0xa1);
+            for tref in refs {
+                facts.vbios_pwr_topology = tref;
+                let mut out = std::vec![0x5au8; 11680];
+                assert_eq!(pmgr_pwr_monitor_info_for_gpu(&facts, &mut out), status::OK);
+                let want = if recorded_p100 {
+                    &p100_expected
+                } else {
+                    &expected
+                };
+                assert_eq!(&out, want);
+                let mut short = std::vec![0x5au8; 11679];
+                assert_eq!(
+                    pmgr_pwr_monitor_info_for_gpu(&facts, &mut short),
+                    status::INVALID_PARAM_STRUCT
+                );
+                assert!(short.iter().all(|&b| b == 0x5a));
+            }
         }
     }
 

@@ -16988,6 +16988,65 @@ fn gp100_power_policies_match_stock() {
     }
 }
 
+/// Tesla P100 PCIe 16 GB `0x2080a612`: stock 580.178.04 names ten channels, 0 to 7, 10 and 11
+/// (mask `0xcff`), with channel 0 selected [O] (SD-268). The per-channel words were not recorded,
+/// so only the validated header fields are emitted; GV100 and other GP100 boards keep GV100's
+/// three-channel reply.
+#[test]
+fn gp100_power_monitor_info_lists_stock_channels() {
+    use crate::rmapi::nvml_ctrl;
+    let mut p100 = Gp100Subdevice::new();
+    let mut info = std::vec![0xa5u8; 11680];
+    assert_eq!(p100.control(CMD_PMGR_PWR_MONITOR_GET_INFO, &mut info), 0);
+    assert_eq!(word(&info, 0x00), 1);
+    assert_eq!(word(&info, 0x08), 0xcff);
+    assert_eq!(word(&info, 0x0c), 1);
+    assert_eq!(info[0x10], 0); // channel 0 selection
+    assert_eq!(word(&info, 0x18), 0x64);
+    let nonzero: Vec<_> = (0..11680)
+        .step_by(4)
+        .map(|at| (at, word(&info, at)))
+        .filter(|&(_, value)| value != 0)
+        .collect();
+    assert_eq!(nonzero, [(0x00, 1), (0x08, 0xcff), (0x0c, 1), (0x18, 0x64)]);
+    assert!(info[0x11..0x18].iter().all(|&b| b == 0));
+
+    // Every channel named by a P100 power policy's type word is in the power-monitor mask.
+    let mut policies = std::vec![0u8; 8620];
+    assert_eq!(p100.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut policies), 0);
+    let mut policy_channels = 0u32;
+    for slot in 0..19 {
+        let at = 0x58 + slot * 0xe4;
+        if word(&policies, at) == 0x30 {
+            let channel = (word(&policies, at + 4) >> 8) & 0xff;
+            assert!(
+                channel < 32 && (0xcff & (1u32 << channel)) != 0,
+                "policy slot {slot} channel {channel}"
+            );
+            policy_channels |= 1u32 << channel;
+        }
+    }
+    assert_eq!(policy_channels, 0x9b); // channels 0, 1, 3, 4 and 7
+
+    // GV100 keeps the three-channel reply; the other GP100 boards were not recorded.
+    for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de), (0x1300_00a1, 0x15f7_10de)] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        let mut reply = std::vec![0xa5u8; 11680];
+        assert_eq!(other.control(CMD_PMGR_PWR_MONITOR_GET_INFO, &mut reply), 0);
+        let mut expected = std::vec![0u8; 11680];
+        assert_eq!(nvml_ctrl::pmgr_pwr_monitor_info(&mut expected), status::OK);
+        assert_eq!(reply, expected);
+        assert_eq!(word(&reply, 0x08), 0x83);
+    }
+
+    let mut short = std::vec![0x5au8; 11679];
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_monitor_info_gp100(&mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert!(short.iter().all(|&b| b == 0x5a));
+}
+
 /// `0x2080a61a` on a Tesla P100 with a mask that was not observed: this is nvdriver's own answer, not stock's. No mask
 /// means the board policy, and with every policy of the table only the board policy has a limit.
 #[test]
