@@ -23795,6 +23795,67 @@ mod tests {
         assert_eq!(TEST_RM_ENGINE_EVENTS_KICKS.load(Ordering::Acquire), 0);
     }
 
+    /// Past its 512 surfaces and 512 waiters the fast path gives the call to the locked RM path, whose tables grow:
+    /// no client sees a status of the limit. Unregistrations follow until the RM waiters are gone.
+    #[test]
+    fn fast_semsurf_tables_hand_what_does_not_fit_to_the_locked_path() {
+        use core::sync::atomic::Ordering;
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
+        let _serial = FastSemSurfTestGuard::acquire();
+        let mut os = MockSemOs::new();
+        os.wr64(0x1001, 0, 0);
+        let surf = |n: u32| FastSemSurf {
+            active: true,
+            atomic_pinned: false,
+            is_64bit: true,
+            same_as_sem: true,
+            monitored_fence: true,
+            client: 0xc1da_0001,
+            handle: 0x000c_0000 + n,
+            parent: 0x80002,
+            device: 0x80001,
+            gpu: 0x320,
+            semsurf_id: 2000 + n,
+            sem_pages: 0x1001,
+            sem_size: 4096,
+            max_pages: 0x1001,
+            max_size: 4096,
+            slots: 128,
+        };
+        for n in 0..MAX_FAST_SEMSURFS as u32 {
+            assert!(publish_fast_semsurf_entry(&surf(n)), "surface {n}");
+        }
+        // one more is not published and stays on the locked path; a surface that is in the table is still updated
+        assert!(!publish_fast_semsurf_entry(&surf(MAX_FAST_SEMSURFS as u32)));
+        let mut again = surf(0);
+        again.slots = 64;
+        assert!(publish_fast_semsurf_entry(&again));
+        assert_eq!(acquire_fast_semsurf(again.client, again.handle).map(|pin| pin.rec.slots), Some(64));
+        assert!(publish_fast_semsurf_entry(&surf(0)));
+        assert_eq!(FAST_SEMSURF_COUNT.load(Ordering::Acquire), MAX_FAST_SEMSURFS as u32);
+
+        let mut reg = [0u8; 32];
+        let mut register = |value: u64, os: &mut MockSemOs| {
+            wr64(&mut reg, 8, value);
+            fast_semsurf_control_with(surf(0).client, surf(0).handle, 0x00da_0003, &mut reg, false, os)
+        };
+        for n in 0..MAX_FAST_SEMSURF_WAITERS as u64 {
+            assert_eq!(register(50 + n, &mut os), Some(0), "waiter {n}");
+        }
+        assert!(!FAST_SEMSURF_WAITERS_OVERFLOWED.load(Ordering::Acquire));
+        assert_eq!(register(9000, &mut os), None);
+        assert!(FAST_SEMSURF_WAITERS_OVERFLOWED.load(Ordering::Acquire));
+        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), MAX_FAST_SEMSURF_WAITERS as u32);
+        // the waiter that RM now holds may be older than a fast one: RM settles the unregister
+        let mut unregister = [0u8; 24];
+        wr64(&mut unregister, 8, 50);
+        assert_eq!(
+            fast_semsurf_control_with(surf(0).client, surf(0).handle, 0x00da_0005, &mut unregister, false, &mut os),
+            None
+        );
+        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), MAX_FAST_SEMSURF_WAITERS as u32);
+    }
+
     #[test]
     fn fast_semsurf_concurrency_races_unpublish_cancel_firing_and_bounds() {
         use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
