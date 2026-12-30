@@ -62,10 +62,20 @@ typedef int8_t s8;
 typedef int16_t s16;
 typedef int32_t s32;
 typedef int64_t s64;
+/* Use the host UAPI when available. Equal-width stdint types can conflict
+ * with the long long aliases pulled in by the scheduler headers. */
+#if __has_include_next(<linux/types.h>)
+#include_next <linux/types.h>
+#elif __has_include(<asm/types.h>)
+#include <asm/types.h>
+#else
 typedef uint32_t __u32;
 typedef uint64_t __u64;
 typedef int32_t __s32;
 typedef int64_t __s64;
+#endif
+_Static_assert(sizeof(__u32) == 4 && sizeof(__s32) == 4 && sizeof(__u64) == 8,
+               "linux/types.h must preserve the scheduler ABI");
 typedef uint64_t dma_addr_t;
 typedef uint64_t phys_addr_t;
 typedef uint64_t resource_size_t;
@@ -574,7 +584,9 @@ MOCK_EMPTY_H = """\
 """
 
 HARNESS_C = r"""
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
