@@ -45629,6 +45629,7 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
         partition_count: 3,
         subpartition_count: 2,
         ltc_slice_count: 2,
+        ecc_disabled_known: false,
     };
     let mut fs_sbe = [[0u64; 2]; 16];
     fs_sbe[2][0] = 9;
@@ -45940,6 +45941,7 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
         ltc_ecc_enabled: true,
         is_gp100: true,
         geometry_valid: true,
+        ecc_disabled_known: false,
     };
     let mut gp100_counts = [0xAAu8; 0x410];
     gp100_counts[0..4].copy_from_slice(&2u32.to_le_bytes());
@@ -46387,6 +46389,106 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
         alloc(&mut node, who, client, gv_sub, 0xc0e1, &[]).0,
         status::NOT_SUPPORTED.0
     );
+}
+
+#[test]
+fn c0e1_geometry_uses_raw_hardware_ecc_not_disable_ecc_override() {
+    use super::node::ATTACH_REGISTERS;
+    let (mut node, ..) = pre_gsp_caps_node(0x1340_00a1, 0x1bb3_10de);
+    let gpu_id = node.gpus.gpu_id_of_minor(0).unwrap();
+    let mut words = [0u32; ATTACH_REGISTERS.len()];
+    words[22] = 0x110; // disable_ecc=1 cleared bit 0 in the reported attach word
+    node.gpu_attach_registers_with_raw_ecc(0, &words, 0x111)
+        .unwrap();
+    {
+        let facts = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(facts.known_ecc_enabled(), Some(false));
+        assert_eq!(facts.ecc_raw_enabled, Some(true));
+        assert!(!facts.c0e1_ecc_geometry().ecc_disabled_known);
+    }
+    node.gpu_attach_registers_with_raw_ecc(0, &words, 0x110)
+        .unwrap();
+    {
+        let facts = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(facts.known_ecc_enabled(), Some(false));
+        assert_eq!(facts.ecc_raw_enabled, Some(false));
+        assert!(facts.c0e1_ecc_geometry().ecc_disabled_known);
+    }
+}
+
+#[test]
+fn pascal_c0e1_ecc_addresses_require_raw_hardware_ecc_off() {
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1);
+    facts.fb_geo = Some(FbGeometry {
+        bus_width: 256,
+        ram_type: 0x0c,
+        fbp_count: 4,
+        fbp_mask: 0x0f,
+        partition_mask: 0x0f,
+        l2_cache_bytes: 2 * 1024 * 1024,
+        ltc_count: 8,
+        lts_count: 16,
+        active_subp_mask: 0xff,
+    });
+    // `disable_ecc=1` reporting override: reported off, unmodified hardware read on.
+    facts.update_ecc_enabled(0);
+    facts.update_raw_ecc_enabled(1);
+    assert_eq!(facts.known_ecc_enabled(), Some(false));
+    let geo = facts.c0e1_ecc_geometry();
+    assert!(!geo.ecc_disabled_known);
+    let mask = facts.c0e1_active_subp_mask();
+    let counts = [[1u64; 2]; 16];
+    let zero = [[0u64; 2]; 16];
+    let mut addr = [0xa5u8; 76];
+    addr[0..8].fill(0);
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(geo, mask, false, &zero, &mut addr),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(geo, mask, true, &counts, &mut addr),
+        status::NOT_SUPPORTED
+    );
+    let mut latest = [0xa5u8; 1544];
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_latest_ecc_addresses(
+            geo,
+            mask,
+            false,
+            &counts,
+            &counts,
+            &mut latest,
+        ),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(&addr[8..], &[0xa5u8; 68]);
+    assert!(latest.iter().all(|&byte| byte == 0xa5));
+
+    // Verified raw hardware ECC off allows the empty replies without a live sample.
+    facts.update_raw_ecc_enabled(0);
+    let geo = facts.c0e1_ecc_geometry();
+    assert!(geo.ecc_disabled_known);
+    let mut addr = [0xa5u8; 76];
+    addr[0..8].fill(0);
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(geo, mask, false, &counts, &mut addr),
+        status::OK
+    );
+    assert_eq!(&addr[8..12], &[0; 4]);
+    assert_eq!(&addr[12..76], &[0xa5u8; 64]);
+    let mut latest = [0xa5u8; 1544];
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_latest_ecc_addresses(
+            geo,
+            mask,
+            false,
+            &counts,
+            &counts,
+            &mut latest,
+        ),
+        status::OK
+    );
+    assert!(latest.iter().all(|&byte| byte == 0));
 }
 
 #[test]

@@ -3119,11 +3119,16 @@ pub struct GpuFacts {
     pub fb_geo: Option<FbGeometry>,
     /// L2 layout of each partition, read at activation (`0x20801328`).
     pub l2_layout: Option<super::l2_layout::L2Layout>,
-    /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
+    /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`),
+    /// as reported to RMAPI/NVML (the `disable_ecc=1` override clears this reported bit).
     pub ecc_enabled: bool,
     /// Whether `ecc_enabled` has received a valid non-PRI reading of `0x9a050c`
     /// (stock divergence SD-237).
     pub ecc_enabled_known: bool,
+    /// Unmodified hardware reading of `0x9a050c` bit 0 before any `disable_ecc=1` reporting
+    /// override; `None` while unknown. Only `Some(false)` lets the `0xc0e1` fault-address
+    /// controls skip live ECC count checks.
+    pub ecc_raw_enabled: Option<bool>,
     /// GV100: ECC on or off for all units, read at activation (`nvml_ctrl::read_gv100_ecc_units`);
     /// `None` when unknown, mixed or with `disable_ecc=1`. Only `ecc_units_enabled` uses it.
     pub gv100_ecc_units: Option<bool>,
@@ -3642,6 +3647,7 @@ impl GpuFacts {
             l2_layout: None,
             ecc_enabled: false,
             ecc_enabled_known: false,
+            ecc_raw_enabled: None,
             gv100_ecc_units: None,
             ecc_modes: None,
             active_nvlink_mask: 0,
@@ -4090,12 +4096,21 @@ impl GpuFacts {
             _ => None,
         }
     }
-    /// Updates `ecc_enabled` from `NV_PFB_FBPA_ECC_CONTROL` (`0x9a050c`, attach slot 22).
-    /// A PRI-fault word leaves the previously known state unchanged.
+    /// Updates the reported `ecc_enabled` from `NV_PFB_FBPA_ECC_CONTROL` (`0x9a050c`, attach slot
+    /// 22), which may carry the `disable_ecc=1` reporting override. A PRI-fault word leaves the
+    /// previously known state unchanged. The unmodified hardware reading is tracked separately
+    /// by [`Self::update_raw_ecc_enabled`].
     pub fn update_ecc_enabled(&mut self, ecc_ctl: u32) {
         if !crate::gpu::bar0_poll::is_pri_fault_word(ecc_ctl) {
             self.ecc_enabled = (ecc_ctl & 1) != 0;
             self.ecc_enabled_known = true;
+        }
+    }
+    /// Updates [`Self::ecc_raw_enabled`] from the unmodified hardware reading of `0x9a050c`.
+    /// A PRI-fault word leaves the previously known raw state unchanged.
+    pub fn update_raw_ecc_enabled(&mut self, raw_ecc_ctl: u32) {
+        if !crate::gpu::bar0_poll::is_pri_fault_word(raw_ecc_ctl) {
+            self.ecc_raw_enabled = Some((raw_ecc_ctl & 1) != 0);
         }
     }
     /// Returns `Some(ecc_enabled)` once `0x9a050c` has been read validly, or `None` while the
@@ -4321,6 +4336,7 @@ impl GpuFacts {
             ltc_ecc_enabled: is_gp100 && self.ecc_enabled,
             is_gp100,
             geometry_valid,
+            ecc_disabled_known: self.ecc_raw_enabled == Some(false),
         }
     }
     /// Active FBPA subpartition mask used to map logical `0xc0e1` partition indices onto

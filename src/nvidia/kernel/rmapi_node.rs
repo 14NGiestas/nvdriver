@@ -5621,6 +5621,7 @@ fn refresh_ecc_enabled_with(
             && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(ecc_ctl)
         {
             facts.update_ecc_enabled(ecc_ctl);
+            facts.update_raw_ecc_enabled(ecc_ctl);
             return;
         }
     }
@@ -20818,6 +20819,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
             dst.add(index).write_volatile(values.add(index).read());
         }
         let words = words.assume_init();
+        let raw_ecc_ctl = words[22];
         #[cfg(not(test))]
         let words = {
             let mut words = words;
@@ -20825,6 +20827,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
                 // Dynamic zero-reboot ECC disable: clear the ECC-enabled status bit
                 // without flashing InfoROM so RMAPI / NVML reports ECC off.
                 // An unread word stays one, so that the next open reads it again.
+                // `raw_ecc_ctl` keeps the unmodified hardware reading for raw provenance.
                 if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(words[22]) {
                     words[22] &= !1;
                 }
@@ -20834,7 +20837,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
         let gpus = &(&*node).gpus;
         let facts = gpus.gpu_id_of_minor(minor).and_then(|id| gpus.facts(id));
         let display_known = facts.is_some_and(|f| f.display_fuse_read());
-        match (&mut *node).gpu_attach_registers(minor, &words) {
+        match (&mut *node).gpu_attach_registers_with_raw_ecc(minor, &words, raw_ecc_ctl) {
             Ok(()) => {
                 #[cfg(not(nv_rs_edu_guest))]
                 {

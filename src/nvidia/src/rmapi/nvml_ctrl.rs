@@ -2107,6 +2107,12 @@ pub struct C0e1EccGeometry {
     pub ltc_ecc_enabled: bool,
     pub is_gp100: bool,
     pub geometry_valid: bool,
+    /// The unmodified hardware reading of the FBPA ECC-control register `0x9a050c` was valid
+    /// and says ECC is off (the `disable_ecc=1` reporting override does not set this). Stock
+    /// has no fault-address records in that state, so `0xc0e10103`/`0xc0e10104` and
+    /// `0xc0e10106` may return their empty replies without a live DRAM sample. Unknown stays
+    /// `false`, keeping the fail-closed path.
+    pub ecc_disabled_known: bool,
 }
 
 #[inline]
@@ -2188,8 +2194,8 @@ pub fn fb_c0e1_get_ecc_counts(
 /// 76 = 0x4c bytes. Validates `partition < partition_count && subpartition < subpartition_count`,
 /// else `NV_ERR_INVALID_ARGUMENT` (`0x1f`); returns empty `status::OK` (writing `addressCount = 0`
 /// at `params[8..12]` without overwriting `params[12..76]`, matching `_nv045111rm`/`_nv044836rm`)
-/// only when live ECC counts are valid and the mapped physical `(partition, subpartition)` count
-/// is known `0`, else `NV_ERR_NOT_SUPPORTED` (`0x56`).
+/// when the unmodified `0x9a050c` hardware read says ECC is off, or when live ECC counts are valid and
+/// the mapped physical `(partition, subpartition)` count is known `0`; else `NV_ERR_NOT_SUPPORTED` (`0x56`).
 #[inline(never)]
 pub fn fb_c0e1_get_ecc_addresses(
     geo: C0e1EccGeometry,
@@ -2212,6 +2218,10 @@ pub fn fb_c0e1_get_ecc_addresses(
     let phys = nth_active_phys_fbpa(active_subp_mask, partition as usize);
     if !is_subp_active(active_subp_mask, phys, subpartition as usize) {
         return status::INVALID_ARGUMENT;
+    }
+    if geo.ecc_disabled_known {
+        put(params, 0x08, 0);
+        return status::OK;
     }
     // stock divergence SD-148: fault-address entries are not tracked; fail closed when nonzero ECC errors exist.
     if !live_ecc_valid || per_subp_counts[phys][subpartition as usize] != 0 {
@@ -2269,8 +2279,9 @@ pub fn fb_c0e1_get_aggregate_ecc_counts(
 }
 
 /// 0xc0e10106 `_nv029283rm` -> `_nv044983rm` (`GET_LATEST_ECC_ADDRESSES`, 1544 = 0x608 B).
-/// Zeroes `[..1544]` and returns empty `status::OK` only when live ECC counts are valid and all
-/// active subpartitions have `0` SBE/DBE counts, else `NV_ERR_NOT_SUPPORTED` (`0x56`).
+/// Zeroes `[..1544]` and returns empty `status::OK` when the unmodified `0x9a050c` hardware read
+/// says ECC is off, or when live ECC counts are valid and all active subpartitions have `0`
+/// SBE/DBE counts; else `NV_ERR_NOT_SUPPORTED` (`0x56`).
 #[inline(never)]
 pub fn fb_c0e1_get_latest_ecc_addresses(
     geo: C0e1EccGeometry,
@@ -2283,7 +2294,10 @@ pub fn fb_c0e1_get_latest_ecc_addresses(
     if params.len() < 1544 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if !geo.geometry_valid || !live_ecc_valid {
+    if !geo.geometry_valid {
+        return status::NOT_SUPPORTED;
+    }
+    if !geo.ecc_disabled_known && !live_ecc_valid {
         return status::NOT_SUPPORTED;
     }
     let parts = geo.partition_count.min(16) as usize;
@@ -2293,7 +2307,7 @@ pub fn fb_c0e1_get_latest_ecc_addresses(
         let phys = nth_active_phys_fbpa(active_subp_mask, p);
         let mut s = 0usize;
         while s < subps {
-            if is_subp_active(active_subp_mask, phys, s) {
+            if is_subp_active(active_subp_mask, phys, s) && !geo.ecc_disabled_known {
                 // stock divergence SD-148: latest fault-address entries are not tracked; fail closed on nonzero errors.
                 if per_subp_sbe[phys][s] != 0 || per_subp_dbe[phys][s] != 0 {
                     return status::NOT_SUPPORTED;
@@ -20005,6 +20019,7 @@ mod tests {
             ltc_ecc_enabled: false,
             is_gp100: false,
             geometry_valid: true,
+            ecc_disabled_known: false,
         };
         let mut v41 = [[0u32; 8]; 16];
         v41[0][4] = 10; // logical 0, subp 0 SBE
@@ -20047,6 +20062,58 @@ mod tests {
     }
 
     #[test]
+    fn c0e1_ecc_addresses_accept_empty_reply_only_when_ecc_is_known_off() {
+        let disabled = C0e1EccGeometry {
+            partition_count: 1,
+            subpartition_count: 2,
+            ltc_slice_count: 2,
+            dram_ecc_enabled: false,
+            ltc_ecc_enabled: false,
+            is_gp100: false,
+            geometry_valid: true,
+            ecc_disabled_known: true,
+        };
+        let counts = [[1u64; 2]; 16];
+        let zero = [[0u64; 2]; 16];
+        let mut addr = [0xa5u8; 76];
+        put(&mut addr, 0, 0);
+        put(&mut addr, 4, 0);
+        assert_eq!(
+            fb_c0e1_get_ecc_addresses(disabled, 0, false, &counts, &mut addr),
+            status::OK
+        );
+        assert_eq!(get(&addr, 8), 0);
+        assert_eq!(&addr[12..76], &[0xa5u8; 64]);
+        let mut latest = [0xa5u8; 1544];
+        assert_eq!(
+            fb_c0e1_get_latest_ecc_addresses(disabled, 0, false, &counts, &counts, &mut latest),
+            status::OK
+        );
+        assert!(latest.iter().all(|&byte| byte == 0));
+
+        // Unknown ECC state keeps the fail-closed behavior even when the stored flag is false.
+        let unknown = C0e1EccGeometry {
+            ecc_disabled_known: false,
+            ..disabled
+        };
+        let mut addr = [0x5au8; 76];
+        put(&mut addr, 0, 0);
+        put(&mut addr, 4, 0);
+        assert_eq!(
+            fb_c0e1_get_ecc_addresses(unknown, 0, false, &zero, &mut addr),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(&addr[..8], &[0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(addr[8..].iter().all(|&byte| byte == 0x5a));
+        let mut latest = [0x5au8; 1544];
+        assert_eq!(
+            fb_c0e1_get_latest_ecc_addresses(unknown, 0, false, &zero, &zero, &mut latest),
+            status::NOT_SUPPORTED
+        );
+        assert!(latest.iter().all(|&byte| byte == 0x5a));
+    }
+
+    #[test]
     fn c0e1_latest_ecc_addresses_preserves_caller_buffer_on_not_supported() {
         let geo = C0e1EccGeometry {
             partition_count: 1,
@@ -20056,6 +20123,7 @@ mod tests {
             ltc_ecc_enabled: false,
             is_gp100: false,
             geometry_valid: true,
+            ecc_disabled_known: false,
         };
         let zero = [[0u64; 2]; 16];
         let mut sbe = [[0u64; 2]; 16];
