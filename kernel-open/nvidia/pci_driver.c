@@ -2056,7 +2056,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                 dev_err(&pdev->dev,
                         "nvidia_rs: AER slot_reset blocked: unresolved retained DMA on this function (gpu_id=0x%08x); disconnecting device\n",
                         gpu_id);
-                return PCI_ERS_RESULT_DISCONNECT;
+                goto err_disconnect;
             }
             if (nv_rs_pci_is_suspend_dma_revoked(lease)) {
                 if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 0) ||
