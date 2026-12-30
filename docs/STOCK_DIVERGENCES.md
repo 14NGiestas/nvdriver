@@ -722,6 +722,28 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/kernel/ga10x_scrub.rs` (`SCRUB_TIMEOUT_US`, comment `stock divergence SD-255`).
 - **Status:** open.
 
+### SD-4791: video memory that `gtt=1` put in system pages is refused as a display channel's image
+
+- **Stock:** has no `gtt`: a class 0x40 allocation is framebuffer memory or fails (`video_mem.c`). When a context
+  DMA's flags leave the layout on "auto", `instmemCommitContextDma_v03_00` (`disp_inst_mem_0300.c:174-198`) asks the
+  HAL, which on Turing reads the allocation's FORMAT attribute (`mem_mgr_tu102_base.c:75-89`).
+- **nvdriver:** with `gtt=1` (off by default) an allocation that found no video memory, or one moved out before its
+  context DMA was made, can be in system pages and still answers as video memory. `disp_instmem_bind` refuses a
+  context DMA over such a grant with `NV_ERR_INVALID_ARGUMENT`, before its layout and alignment checks. A bind made
+  before stays.
+  Requests marked for display never get such a grant.
+- **Why:** on "auto" the bind's system-memory arm describes the image as pitch, and the grant does not keep the
+  FORMAT attribute (a Turing+ grant has the generic page kind for pitch and block-linear alike), so a block-linear
+  image would be shown as pitch. Whether the bind got that far depended on the pages forming one DMA run, which an
+  IOMMU may or may not give. The cost: a lent image of one DMA run whose context DMA names its layout, or is pitch,
+  bound before and is refused now.
+- **Stock's likely reason:** none needed; its video memory is video memory.
+- **Suspect it when:** with `gtt=1` and a full card, a program that shows an image it did not mark for display gets
+  `NV_ERR_INVALID_ARGUMENT` from `NV0002_CTRL_CMD_BIND_CONTEXTDMA`.
+- **Code:** `src/nvidia/src/rmapi/memory.rs` (`display_readable`), `src/nvidia/kernel/gsp_route.rs`
+  (`disp_instmem_bind`, comment `stock divergence SD-4791`).
+- **Status:** open. Host-tested only.
+
 ### SD-278: an allocation of video memory waits for scrubs without the RM API node's lock
 
 - **Stock:** `vidmemConstruct_IMPL` gets the frames before it takes the GPU lock (620.73.04 `video_mem.c:712-721`), and

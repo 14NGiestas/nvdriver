@@ -2093,6 +2093,11 @@ impl Params {
     }
 }
 
+/// False for a grant that answers as video memory from lent system pages (`gtt`): refused for a new display image.
+pub fn display_readable(object: &Object) -> bool {
+    !matches!(object.backing, Backing::System { spilled: true, .. })
+}
+
 /// Largest user VRAM allocation that is kept inside the static BAR1 identity window when one
 /// is smaller than the heap (see [`Table::set_bar1_mappable_end`]): CUDA context buffers, channel
 /// USERDs and other RAM objects it CPU-maps through `RM_MAP_MEMORY` are a few MiB; larger
@@ -11454,6 +11459,22 @@ mod tests {
         put_quad(&mut block, 64, size);
         put_quad(&mut block, 72, align);
         block
+    }
+
+    #[test]
+    fn a_display_reads_video_and_real_system_memory_but_no_lent_pages() {
+        let video = video_object(7, 10, 0x4000, 0x4000, 0);
+        let system = |pte_kind, spilled| Object {
+            backing: System::gtt(0x4000).backing(1, pte_kind, spilled),
+            ..video
+        };
+        assert!(display_readable(&video));
+        for pte_kind in [0, 6] {
+            assert!(
+                display_readable(&system(pte_kind, false))
+                    && !display_readable(&system(pte_kind, true))
+            );
+        }
     }
 
     fn eviction_video(offset: u64, bytes: u64) -> Backing {

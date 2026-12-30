@@ -11271,6 +11271,11 @@ fn disp_instmem_bind(
     if !nv_rs_core::rmapi::memory::usable_on_gpu(&mem, gpu_id) || !chan_gpu_ok {
         return ST_INVALID_ARGUMENT;
     }
+    // Lent pages keep the page kind of the video memory they answer as, which the system arm below does not
+    // read (stock divergence SD-4791).
+    if !nv_rs_core::rmapi::memory::display_readable(&mem) {
+        return ST_INVALID_ARGUMENT;
+    }
     // Match 580.196.07 `instmemCommitContextDma_v03_00` (0x1aa1c5..0x1aa3c7):
     // - (flags >> 16) & 3: 1 = force BLOCK_LINEAR, 2 = force PITCH, 0 = auto from PTE kind, 3 = INVALID_STATE.
     // - (flags & 3) == 1: READ_ONLY (clears w0 bit 2).
@@ -23549,6 +23554,70 @@ mod tests {
                 g.disp_binds[..binds.len()].iter().map(|b| b.used).collect()
             })
         })
+    }
+
+    #[test]
+    fn display_bind_refuses_lent_pages_and_accepts_real_system_memory() {
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        let (gpu, client) = (0xd09, 0xc1d0_0090);
+        let (lent_mem, lent_ctx, real_mem, real_ctx) = (0x4001, 0x5001, 0x4002, 0x5002);
+        // one page and several, with no page kind and with the generic kind a Turing+ grant gets; then with the
+        // layout named by the context DMA (1 block-linear, 2 pitch) and with the layout value that is refused
+        let cases = [(0x1000, 0, 0), (0x1000, 6, 0), (0x1_0000, 6, 0), (0x1_0000, 6, 1), (0x1_0000, 6, 2), (0x1_0000, 6, 3)];
+        for (size, pte_kind, layout) in cases {
+            let mut node = Node::new();
+            for (handle, ctx, spilled) in [(lent_mem, lent_ctx, true), (real_mem, real_ctx, false)] {
+                let backing = Backing::System {
+                    pages: 0x3000_0000,
+                    contiguous: false,
+                    cache: 0,
+                    gpu_cacheable: false,
+                    kernel_mapped: false,
+                    shared: false,
+                    pte_kind,
+                    spilled,
+                };
+                let object = Object { client, handle, gpu, size, backing, p2p: 0, device_read_only: false, duped: false };
+                node.classes.memory.insert(object).unwrap();
+                insert_test_entry(&mut node.classes, client, gpu, ctx, nv_rs_core::rmapi::gpu::Kind::ContextDma, handle);
+                let entry = node.classes.remove_entry(client, ctx).unwrap();
+                let entry = nv_rs_core::rmapi::gpu::Entry { ctxdma_flags: layout << 16, ..entry };
+                node.classes.insert_entry(entry).unwrap();
+                node.classes.rebind_copied_context_dma(client, ctx);
+            }
+            objs::tests::with_ram_backed_test_pool(gpu, 0x940_0000, 64, false, || {
+                let _regs = objs::tests::TestGspRegsGuard::enable();
+                let g = ga10x::get(gpu).unwrap();
+                g.disp_instmem_pa = 0x940_0000;
+                assert_eq!(disp_instmem_bind(g, &node, gpu, client, lent_ctx, 0), ST_INVALID_ARGUMENT);
+                assert_eq!(g.disp_binds_hi, 0);
+                assert!(g.disp_hash_used.iter().all(|bits| *bits == 0));
+                assert!(g.disp_inst_used.iter().all(|bits| *bits == 0));
+                for off in (0..0x1_0000u64).step_by(4) {
+                    assert_eq!(g.mem.rd32(g.disp_instmem_pa + off), 0, "write at {off:#x}");
+                }
+
+                if layout == 3 {
+                    assert_eq!(disp_instmem_bind(g, &node, gpu, client, real_ctx, 0), ST_INVALID_STATE);
+                    return;
+                }
+                assert_eq!(disp_instmem_bind(g, &node, gpu, client, real_ctx, 0), 0);
+                assert_eq!(g.disp_binds_hi, 1);
+                let desc_pa = g.disp_instmem_pa + (u64::from(g.disp_binds[0].inst_32b_idx) << 5);
+                assert_eq!(g.mem.rd32(desc_pa) & 0xf, 0x7);
+                // The same memory, now lent: a repeat of its bind is answered, a new bind is not made.
+                let Backing::System { spilled, .. } = &mut node.classes.memory.find_mut(client, real_mem).unwrap().backing
+                else {
+                    unreachable!()
+                };
+                *spilled = true;
+                assert_eq!(node.classes.context_dma_memory(client, real_ctx), Some(real_mem));
+                assert_eq!(disp_instmem_bind(g, &node, gpu, client, real_ctx, 0), 0);
+                clear_disp_bind_slot(g, 0);
+                assert_eq!(disp_instmem_bind(g, &node, gpu, client, real_ctx, 0), ST_INVALID_ARGUMENT);
+                disp_bind_track_remove_gpu(gpu);
+            });
+        }
     }
 
     /// A free of memory, or of a context DMA, unbinds that context DMA from the display before the native free, which
