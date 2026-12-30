@@ -1869,8 +1869,8 @@ Existing entries keep their original numbers.
   program is idle when it has channels on the GPU and for 5 s none of them, those of its process and of the RM client
   that owns the memory, was busy in its status register or got new work (`GP_PUT`). With the option on, all channels are
   sampled once a second while there are any, and again for each move. A channel that cannot be read, also one whose
-  USERD is in system memory, keeps its program's memory in place. On Ampere and later, whose status register is another
-  one, none can be read: nothing moves there. Nor does memory in a space that another RM client holds, whose channels
+  USERD is in system memory, keeps its program's memory in place. GA10x has the status in the channel RAM of each runlist;
+  on GA100, Ada and later its busy bit is not measured, so nothing moves there. Nor does memory in a space that another RM client holds, whose channels
   nobody has judged. All channels of that space stop (`NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS`),
   the memory is copied, its page table entries are written again, the channels start. Once a second, memory that moved
   returns in the same way when a channel of its program was seen in use and there is room: to its old place if that is
@@ -1878,7 +1878,7 @@ Existing entries keep their original numbers.
   256 MiB, which the last object may exceed, the rest waits for the next second. Nothing else moves for it, so two
   programs in use take no memory from each other. Memory that `gtt_evict=1` moved while nothing mapped it returns in the
   same way once CUDA has mapped it again, whatever its size, so a large object can hold up its program and every driver
-  call for longer. On GV100 and on Ampere and later, where nobody can tell that a program works, it stays in system
+  call for longer. On GV100, GA100, Ada and later, where nobody can tell that a program works, it stays in system
   memory. After CUDA has unmapped it, also with `gtt_evict=1` alone, the next RM map (`NVOS46`) can bring it back, but
   only to its old place. No memory returns after a try to bring it back has failed, be it the copy or the page table
   entries (it would hold up the memory after it), or after it got a user other than its mappings in one GPU VA space.
