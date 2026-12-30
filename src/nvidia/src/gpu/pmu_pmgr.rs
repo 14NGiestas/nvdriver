@@ -143,7 +143,7 @@ pub fn parse_vbios_pwr_devices(table: &[u8], out: &mut [VbiosPwrDevice; 8]) -> u
             continue;
         }
         if n < out.len() {
-            let param0 = u32::from_le_bytes([e[2], e[3], e[4], e[5]]);
+            let param0 = crate::le::idx::u32(e, 2);
             out[n] = VbiosPwrDevice {
                 index: idx as u8,
                 dev_type,
@@ -526,16 +526,10 @@ pub fn write_boardobjgrp_e32_header(buf: &mut [u8], class_id: u8, obj_slots: u8,
     buf[1] = 0xff; // NV2080_CTRL_BOARDOBJGRP_CLASS_ID_INVALID (stock 580.178.04)
     buf[2] = class_id;
     buf[3] = 0x00;
-    let slots16 = u16::from(obj_slots).to_le_bytes();
-    buf[4] = slots16[0];
-    buf[5] = slots16[1];
+    crate::le::idx::put_u16(buf, 4, u16::from(obj_slots));
     buf[6] = 0x00; // flags (0 = full CMD_SET)
     buf[7] = 0x00;
-    let mask = obj_mask.to_le_bytes();
-    buf[8] = mask[0];
-    buf[9] = mask[1];
-    buf[10] = mask[2];
-    buf[11] = mask[3];
+    crate::le::idx::put_u32(buf, 8, obj_mask);
 }
 
 /// Builds a `RM_PMU_UNIT_PMGR` `BOARDOBJ_GRP_CMD` RPC (`_nv012207rm`, `0x14` bytes).
@@ -566,17 +560,11 @@ pub fn init_pwr_monitor_status_rpc(
     rpc: &mut [u8; RPC_SIZE_PWR_MONITOR_GET_STATUS],
     chan_mask: u32,
 ) {
-    let zero = core::hint::black_box(0u8);
-    for b in rpc.iter_mut() {
-        *b = core::hint::black_box(zero);
-    }
+    crate::le::idx::zero(rpc);
     rpc[0] = 0x00;
     rpc[1] = UNIT_PMGR;
     rpc[2] = FUNC_PWR_MONITOR_GET_STATUS;
-    let m = chan_mask.to_le_bytes();
-    for j in 0..4 {
-        rpc[0x10 + j] = core::hint::black_box(m[j]);
-    }
+    crate::le::idx::put_u32(rpc, 0x10, chan_mask);
 }
 
 /// Decodes channel `channel_idx` (0..32) from a completed `PWR_MONITOR_GET_STATUS` reply buffer.
@@ -591,10 +579,9 @@ pub fn parse_pwr_channel_status(
     if off + 12 > rpc.len() {
         return None;
     }
-    let pwr_avg_mw = u32::from_le_bytes([rpc[off], rpc[off + 1], rpc[off + 2], rpc[off + 3]]);
-    let volt_avg_uv = u32::from_le_bytes([rpc[off + 4], rpc[off + 5], rpc[off + 6], rpc[off + 7]]);
-    let curr_avg_ma =
-        u32::from_le_bytes([rpc[off + 8], rpc[off + 9], rpc[off + 10], rpc[off + 11]]);
+    let pwr_avg_mw = crate::le::idx::u32(rpc, off);
+    let volt_avg_uv = crate::le::idx::u32(rpc, off + 4);
+    let curr_avg_ma = crate::le::idx::u32(rpc, off + 8);
     Some(PwrChannelReading {
         pwr_avg_mw,
         volt_avg_uv,
