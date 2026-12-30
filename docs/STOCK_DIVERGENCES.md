@@ -593,7 +593,8 @@ Existing entries keep their original numbers.
 - **nvdriver:** sets the fixed override (3) in all four domains. XBAR, SYS and NVD follow the GPC target at 95, 93 and
   90 %, rounded down in whole MHz as in stock (`docs/gv100-fabric-clocks.md`), but not below 555 MHz and not above 1380,
   1410 and 1350 MHz. The percentages are constants, not read from the VBIOS. The voltage for a GPC clock comes from
-  constants made for V100-SXM2 boards, not from the curve of the card. While the PMU has not confirmed the voltage, the
+  constants made for V100-SXM2 boards; the curve of the card can only raise it, and only above 1290 MHz
+  (SD-5031). While the PMU has not confirmed the voltage, the
   driver counts the rail 25 mV below its PWM reading, and if that is less than 718.75 mV, all four run at 555 MHz until
   the PMU confirms the voltage. The open-loop thermal targets also honor an explicit fabric limit while it is in
   effect. A retry of a reduction required by that limit cannot raise clocks, even if a GPC sample is lower than the
@@ -633,6 +634,32 @@ Existing entries keep their original numbers.
   mV by at most about 1 %. With a private build that has these fabric clocks and lowers the rail with the clock (712.5
   and 725 mV at 1170 MHz), three matrix products at a 220 W limit took 6 to 9 % less time than at the defaults on the
   first Quadro, and about the same time (within 3 %) on the second.
+
+### SD-5031: above 1290 MHz the curve of a GV100 can raise the rail
+
+- **Stock:** the PMU takes the rail of every GPC clock from the V/F curve of the card (PERF table `0x20`, VFE
+  equations over voltage, temperature and the speed fuse of the die). It moves a fuse value outside the range of the
+  VBIOS to the end of that range, and uses the VBIOS default where the fuse has none. It clocks in a closed loop.
+- **nvdriver:** for a GPC clock above 1290 MHz the rail is the higher of the constants of SD-200 and the curve of the
+  card plus 43.75 mV. The CPU evaluates the curve of the GPC domain, at its worst temperature from 0 to 81 C. It
+  counts only if the PMU gave the fuse of this die (not blank), the value is in the range of the VBIOS and
+  `v100_p0_volt_uv` is not set; else voltage and clocks are those of every card. A clock that the rail or the ceiling
+  (the VBIOS maximum, 1,050 mV) does not carry runs lower, by this rule never below 1290 MHz. Up to 1290 MHz the
+  curve changes nothing, also where it asks for more than the rail. At the start the rail goes up in two steps,
+  because the PMU reads the fuse only after it got the power groups.
+- **Why:** the constants were made on V100-SXM2 boards. A slow die needs more: by the VBIOS of a V100 PCIe 937.5 mV
+  at 1425 MHz for the slowest die that it allows, where the constants give 837.5 mV. A fuse that the driver does not
+  have would make every die the slowest one. The margin is the one of the constants on one V100-SXM2 card at 1425 MHz;
+  for other cards and clocks it is inferred, and no test has shown that it is needed or enough.
+- **Stock's likely reason:** a closed loop can lower a clock when the rail droops. This is read from the design.
+- **Suspect it when:** a clock above 1290 MHz runs lower than asked (`GV100 P0 GPC NDIV request capped`), or a GV100
+  takes more power or has a higher rail there than before. The curve does not show that a die is stable.
+- **Code:** `src/nvidia/src/gpu/gv100_card_rail.rs` (`floor_uv`, `cap`), `src/nvidia/kernel/pmu_bringup.rs`
+  (`cap_on_rail`, `runtime_startup_card_rail`), `src/nvidia/src/gpu/gv100_p0_boost.rs` (`vid_duty_on_card`); comment
+  `stock divergence SD-5031`.
+- **Status:** open. Commit `5b281e75a` ran at 1380 MHz on a Tesla V100 PCIe (fuse 1959) and a Quadro GV100 (fuse
+  1885), both with the rail that the curve gives, 825 mV. No higher clock ran, no later commit ran, and no card ran the
+  check of the settled rail on a board whose PWM the CPU writes.
 
 ### SD-4518: Pascal `0x208090a2` recalibrates ADC fuses live from BAR0 instead of cached init-time calibration
 - **Stock:** 580.178.04 `_nv021167rm` reads GP10x ADC fuses once at `OBJCLK` init and caches slope/intercept; `0x208090a2` (`_nv057510rm` -> `_nv012403rm`) returns cached values without BAR0 reads.
