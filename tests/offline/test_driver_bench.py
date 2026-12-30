@@ -1483,6 +1483,35 @@ class DriverBenchTest(unittest.TestCase):
             field = (out / "field-report-benchmark.md").read_text()
             self.assertTrue(field.endswith(f"[Benchmark result.json]({link})\n"))
 
+    def test_summary_labels_incomplete_headlines_per_run(self):
+        name = "pinned_h2d_gbps"
+        full = samples([5] * 5, 32 * cuda.MIB)
+        partial = samples([5], 32 * cuda.MIB) + [failed(801, 4)]
+        worker = {"case": "pinned", **bench.error(999, "transfer", "cuda")}
+
+        def summary(*runs):
+            for run in runs:
+                bench.validate(run)
+            bundle = (Path("capture.json"), runs, bench.DEFAULT_MIN_EFFECT, None)
+            text = results_table.render(Path("."), [bundle])
+            return [line for line in text.splitlines() if "](capture.json)" in line]
+
+        single = capture("nvidia_rs", {name: partial})
+        self.assertIn("| 5 GB/s (partial 1/5) |", summary(single)[0])
+        single["worker_errors"].append(worker)
+        self.assertIn("| 5 GB/s (partial 1/5) (worker failed) |", summary(single)[0])
+
+        stock = capture("nvidia", {name: full})
+        candidate = capture("nvidia_rs", {name: full, "pageable_d2h_gbps": [failed(801, 5)]})
+        stock["worker_errors"].append(dict(worker, source="cleanup"))
+        candidate["worker_errors"].append(worker)
+        first, second = summary(stock, candidate)
+        self.assertIn("| 5 GB/s |", first)
+        self.assertIn("| 5 GB/s (worker failed) | — |", second)
+        self.assertEqual(second.count("worker failed"), 1)
+        self.assertIn("| 0 | 0 | 0 |", second)
+        self.assertIn("[B](capture.json)", second)
+
     def test_shared_results_keep_visible_and_pre_redaction_mismatches(self):
         rate = "llm_cuda_tg128_tps"
         stock = capture("nvidia", {"init_us": samples([100] * 5), rate: samples([30] * 5)})
