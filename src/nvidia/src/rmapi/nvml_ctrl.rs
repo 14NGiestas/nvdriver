@@ -5526,6 +5526,8 @@ pub fn perf_video_engine_sample(gpu: &crate::rmapi::gpu::GpuFacts, params: &mut 
     }
     let measured = gpu.gv100_gr_static_info_loaded;
     let (busy, period_us) = match get(params, 0) {
+        1 if gpu.maxwell_pascal_chip().is_some() && !gpu.has_nvenc_engine() => (None, 0),
+        2 if gpu.maxwell_pascal_chip().is_some() && !gpu.has_nvdec_engine() => (None, 0),
         1 | 2 if !gpu.is_gv100() => {
             // `channel::Table::object_alloc` creates no video engine object on these GPUs, so
             // nothing can use the engines. The period is stock's: 167 ms on a Tesla P100 PCIe [O], as in
