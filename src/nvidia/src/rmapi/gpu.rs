@@ -3174,6 +3174,9 @@ pub struct GpuFacts {
     /// read after Devinit on Pascal/Volta (`0x20808540`/`0x20808546`); `None` falls back to board
     /// constants on `0x20808546` and `NOT_SUPPORTED` on `0x20808540`.
     pub thermal_event_regs: Option<crate::rmapi::nvml_ctrl::ThermalEventRegs>,
+    /// Verified Pascal `(temp1_max_mc, temp1_crit_mc)` hwmon limits retained across early
+    /// first-open / hwmon-slot registration races, cleared on runtime deactivation.
+    pub pascal_hwmon_limits: Option<(i32, i32)>,
     /// The same on Maxwell. `None`: not read, or no engine; `0x20808540`/`0x20808546` then have no
     /// answer.
     pub maxwell_thermal_limits: Option<super::maxwell_therm::MaxwellThermalLimits>,
@@ -3677,6 +3680,7 @@ impl GpuFacts {
             vbios_clocks: None,
             vbios_tesla_clocks: None,
             thermal_event_regs: None,
+            pascal_hwmon_limits: None,
             maxwell_thermal_limits: None,
             perf_test_spec: None,
             vbios_load_record: None,

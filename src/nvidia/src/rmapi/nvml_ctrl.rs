@@ -3400,6 +3400,30 @@ impl ThermalEventRegs {
             thermal1_sets_max: thermal1 < other,
         })
     }
+
+    /// Returns the Pascal `(max_mc, crit_mc)` hwmon thermal limits (slowdown and shutdown in
+    /// millidegrees Celsius) decoded from captured `NV_THERM` event registers, matching NVML's
+    /// `0x20808546` minimum across slowdown events `0x0a`, `0x0c`, `0x0d` and shutdown event
+    /// `0x16` (`apply_offset = false`).
+    ///
+    /// Fails closed (`None`) if any of the four registers is unreadable, unprogrammed, or decodes
+    /// to `slowdown > shutdown`, so a partial PRI fault cannot publish an overstated limit.
+    pub fn pascal_hwmon_limits(&self, pre_gp106: bool) -> Option<(i32, i32)> {
+        use crate::gpu::hwmon_telemetry::{
+            fxp24_8_to_millic, THERMAL_EVENT_SHUTDOWN, THERMAL_EVENT_SLOWDOWN,
+        };
+
+        let decode_mc = |event: u8| -> Option<i32> {
+            let (raw, _, _, _) = self.decode_event_inner(event, false, pre_gp106, false)?;
+            let fxp = i32::try_from(raw).ok()?;
+            (fxp > 0).then(|| fxp24_8_to_millic(fxp))
+        };
+        let slowdown = decode_mc(0x0a)?
+            .min(decode_mc(0x0c)?)
+            .min(decode_mc(THERMAL_EVENT_SLOWDOWN)?);
+        let shutdown = decode_mc(THERMAL_EVENT_SHUTDOWN)?;
+        (slowdown <= shutdown).then_some((slowdown, shutdown))
+    }
 }
 
 /// `_nv058647rm` converts hotspot domains 4/6 and average domains 5/7.
@@ -19261,6 +19285,101 @@ mod tests {
                 ..regs
             };
             assert_eq!(reversed.gv100_hwmon_limits(&policy), None);
+        }
+    }
+
+    #[test]
+    fn pascal_hwmon_limits_decode_bare_metal_and_fail_closed() {
+        // Quadro P4000 (GP104, pre_gp106 = true): stock 93 C slowdown / 96 C shutdown.
+        let p4000 = ThermalEventRegs {
+            shutdown_20054: 0x0840_6000,
+            offset_204a0: 0x0000_0e00,
+            offset_206f8: 0xbadf_5040,
+            evt_ext_overt_2070c: 0x0e10_6e00,
+            evt_thermal0_20714: 0x0e10_6d00,
+            evt_thermal1_20718: 0x0210_6b00,
+        };
+        assert_eq!(p4000.pascal_hwmon_limits(true), Some((93_000, 96_000)));
+
+        // GT 1030 DDR4 (GP108, pre_gp106 = false): stock 99 C slowdown / 102 C shutdown.
+        let gt1030 = ThermalEventRegs {
+            shutdown_20054: 0x0840_6600,
+            offset_204a0: 0x0000_0800,
+            offset_206f8: 0xbadf_5040,
+            evt_ext_overt_2070c: 0x0e10_6e00,
+            evt_thermal0_20714: 0x0e10_6d00,
+            evt_thermal1_20718: 0x0210_6b00,
+        };
+        assert_eq!(gt1030.pascal_hwmon_limits(false), Some((99_000, 102_000)));
+
+        // Tesla P4 (GP104, pre_gp106 = true): stock 91 C slowdown / 94 C shutdown.
+        let p4 = ThermalEventRegs {
+            shutdown_20054: 0x0000_5e00,
+            offset_204a0: 0x0000_0b00,
+            offset_206f8: 0,
+            evt_ext_overt_2070c: 0x0e10_6900,
+            evt_thermal0_20714: 0x0e10_6800,
+            evt_thermal1_20718: 0x0210_6600,
+        };
+        assert_eq!(p4.pascal_hwmon_limits(true), Some((91_000, 94_000)));
+
+        // Thermal event 0x0a (ext overt) supplying the minimum slowdown temperature independently.
+        let ext_overt_min = ThermalEventRegs {
+            evt_ext_overt_2070c: 0x0e10_6400, // 0x64 = 100 - 14 = 86 C
+            evt_thermal0_20714: 0x0e10_6d00,  // 95 C
+            evt_thermal1_20718: 0x0210_6b00,  // 93 C
+            ..p4000
+        };
+        assert_eq!(
+            ext_overt_min.pascal_hwmon_limits(true),
+            Some((86_000, 96_000))
+        );
+
+        // Thermal event 0x0c (thermal0) supplying the minimum slowdown temperature independently.
+        let thermal0_min = ThermalEventRegs {
+            evt_ext_overt_2070c: 0x0e10_6e00, // 96 C
+            evt_thermal0_20714: 0x0e10_6700,  // 0x67 = 103 - 14 = 89 C
+            evt_thermal1_20718: 0x0210_6b00,  // 93 C
+            ..p4000
+        };
+        assert_eq!(
+            thermal0_min.pascal_hwmon_limits(true),
+            Some((89_000, 96_000))
+        );
+
+        // Any faulted or unprogrammed register (or faulted 0x204a0 when flags == 1) fails closed.
+        for bad in [
+            ThermalEventRegs {
+                shutdown_20054: 0xbadf_5040,
+                ..p4000
+            },
+            ThermalEventRegs {
+                shutdown_20054: 0,
+                ..p4000
+            },
+            ThermalEventRegs {
+                evt_ext_overt_2070c: 0xbadf_5040,
+                ..p4000
+            },
+            ThermalEventRegs {
+                evt_thermal0_20714: 0,
+                ..p4000
+            },
+            ThermalEventRegs {
+                evt_thermal1_20718: u32::MAX,
+                ..p4000
+            },
+            ThermalEventRegs {
+                offset_204a0: 0xbadf_5040,
+                ..p4000
+            },
+            // Reversed order: slowdown (99 C) > shutdown (96 C).
+            ThermalEventRegs {
+                offset_204a0: 0x0000_0800,
+                ..p4000
+            },
+        ] {
+            assert_eq!(bad.pascal_hwmon_limits(true), None);
         }
     }
 
