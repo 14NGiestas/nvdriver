@@ -361,17 +361,20 @@ class TestLlamaAndPerfBench(unittest.TestCase):
             model = Path(td) / "model.gguf"
             binary.touch()
             model.touch()
-            for layers, buffer_device, size, expected in (
-                (25, "Vulkan1", 68.25, True),
-                (25, "Vulkan0", 68.25, False),
-                (25, "Vulkan_Host", 68.25, False),
-                (25, "CUDA1", 68.25, False),
-                (25, "Vulkan1", 0.0, False),
-                (0, "Vulkan1", 68.25, False),
+            verbose = "".join(f"load_tensors: layer {i} assigned to device Vulkan1\n" for i in range(25))
+            for prefix, layers, buffer_device, size, expected in (
+                ("", 25, "Vulkan1", 68.25, True),
+                (verbose, 25, "Vulkan1", 68.25, True),
+                ("", 25, "Vulkan0", 68.25, False),
+                ("", 25, "Vulkan_Host", 68.25, False),
+                ("", 25, "CUDA1", 68.25, False),
+                ("", 25, "Vulkan1", 0.0, False),
+                ("", 0, "Vulkan1", 68.25, False),
             ):
-                with self.subTest(layers=layers, buffer_device=buffer_device, size=size):
-                    log = (f"load_tensors: offloaded {layers}/25 layers to GPU\n"
-                           f"load_tensors: {buffer_device} model buffer size = {size} MiB")
+                with self.subTest(verbose=bool(prefix), layers=layers, buffer_device=buffer_device, size=size):
+                    offload = f"load_tensors: offloaded {layers}/25 layers to GPU"
+                    buffer = f"load_tensors: {buffer_device} model buffer size = {size} MiB"
+                    log = f"{prefix}{offload}\n{buffer}"
                     result = subprocess.CompletedProcess([], 0, "A complete deterministic answer.", log)
                     with (mock.patch.dict(os.environ, {"LLAMA_VULKAN_DEVICE": "Vulkan1"}),
                           mock.patch.object(mod, "resolve_llama_paths", return_value=(binary, model, "")),
@@ -384,6 +387,10 @@ class TestLlamaAndPerfBench(unittest.TestCase):
                     payload = json.loads(output.call_args.args[0])
                     self.assertIs(payload["passed"], expected)
                     self.assertEqual(payload["vulkan_device"], "Vulkan1")
+                    self.assertLessEqual(len(payload["vulkan_log"]), 10)
+                    if expected:
+                        self.assertIn(offload, payload["vulkan_log"])
+                        self.assertIn(buffer, payload["vulkan_log"])
 
     def test_llama_parity_rejects_invalid_vulkan_device(self):
         mod = _load_tool("llama_cpp_parity")
