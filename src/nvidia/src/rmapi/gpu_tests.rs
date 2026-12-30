@@ -42998,6 +42998,119 @@ fn tesla_p4_freq_controllers_info_matches_stock_0x20809025() {
     assert_eq!(c0[30..38], [0xff, 0, 0, 0, 2, 0, 0x23, 0x01]);
 }
 
+#[test]
+fn tesla_p4_nafll_devices_control_matches_stock_0x208090b2() {
+    use super::nvml_ctrl::clk_nafll_devices_control_tesla as nafll_ctrl;
+    use crate::le::idx::put_u32;
+    use crate::rmapi::ctrl_ext4::CMD_CLK_90B2;
+    let rom = p4_nafll_rom();
+    let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom);
+    assert!(p4.facts().tesla_clocks().is_some_and(|c| c.nafll_read));
+
+    // Full requested mask (0x3f): writes version=1 and entry[0..3]=[1,1,0] for requested slots,
+    // leaving input objMask, header padding, entry[3..7], and unrequested slots untouched.
+    let mut buf = std::vec![0xa5u8; 236];
+    put_u32(&mut buf, 4, 0x3f);
+    let mut want = buf.clone();
+    want[0] = 1;
+    for slot in 0..6usize {
+        let at = 9 + slot * 7;
+        (want[at], want[at + 1], want[at + 2]) = (1, 1, 0);
+    }
+    assert_eq!(p4.control(CMD_CLK_90B2, &mut buf), 0);
+    assert_eq!(buf, want);
+
+    // Tesla P40 (GP102) dispatches 0x208090b2 through the same VBIOS-backed path.
+    let mut p40 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &rom);
+    let mut p40_buf = std::vec![0xa5u8; 236];
+    put_u32(&mut p40_buf, 4, 0x3f);
+    assert_eq!(p40.control(CMD_CLK_90B2, &mut p40_buf), 0);
+    assert_eq!(p40_buf, want);
+
+    // Proper subset mask (0x15) populates only slots 0, 2, 4; empty mask (0) writes version only.
+    let mut sub = std::vec![0xa5u8; 236];
+    put_u32(&mut sub, 4, 0x15);
+    let mut sub_want = sub.clone();
+    sub_want[0] = 1;
+    for slot in [0usize, 2, 4] {
+        let at = 9 + slot * 7;
+        (sub_want[at], sub_want[at + 1], sub_want[at + 2]) = (1, 1, 0);
+    }
+    assert_eq!(p4.control(CMD_CLK_90B2, &mut sub), 0);
+    assert_eq!(sub, sub_want);
+
+    let mut zero_req = std::vec![0xa5u8; 236];
+    put_u32(&mut zero_req, 4, 0);
+    let mut zero_want = zero_req.clone();
+    zero_want[0] = 1;
+    assert_eq!(p4.control(CMD_CLK_90B2, &mut zero_req), 0);
+    assert_eq!(zero_req, zero_want);
+
+    // Out-of-range or floorswept request bits return INVALID_DATA (`_nv018067rm`).
+    let clocks = *p4.facts().tesla_clocks().unwrap();
+    for (gpc_mask, bad_req) in [(0xf, 0x40), (0xf, 0xa5a5_a5a5), (0b1011, 1 << 2)] {
+        let mut bad = std::vec![0xa5u8; 236];
+        put_u32(&mut bad, 4, bad_req);
+        let mut bad_want = bad.clone();
+        bad_want[0] = 1;
+        assert_eq!(
+            nafll_ctrl(&clocks, gpc_mask, &mut bad),
+            status::INVALID_DATA
+        );
+        assert_eq!(bad, bad_want);
+    }
+
+    // Valid floorswept mask (0x3b under gpc_mask=0b1011) populates slots 0,1,3,4,5 only.
+    let mut swept = std::vec![0u8; 236];
+    put_u32(&mut swept, 4, 0x3b);
+    let mut swept_want = swept.clone();
+    swept_want[0] = 1;
+    for slot in [0usize, 1, 3, 4, 5] {
+        let at = 9 + slot * 7;
+        (swept_want[at], swept_want[at + 1], swept_want[at + 2]) = (1, 1, 0);
+    }
+    assert_eq!(nafll_ctrl(&clocks, 0b1011, &mut swept), status::OK);
+    assert_eq!(swept, swept_want);
+
+    // Short buffer and empty device mask fail closed without mutating params.
+    let mut short = std::vec![0xa5u8; 235];
+    assert_eq!(
+        p4.control(CMD_CLK_90B2, &mut short),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        nafll_ctrl(&clocks, 0xf, &mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert!(short.iter().all(|&b| b == 0xa5));
+
+    // With `nafll_read == true` and `obj_mask == 0`, `_nv057553rm` -> `_nv017919rm` still writes
+    // `params[0] = 1`, returns `OK` for `req_mask == 0`, and rejects nonzero bits with `INVALID_DATA`.
+    let mut empty = clocks;
+    empty.nafll_count = 0;
+    let mut empty_zero = [0xa5u8; 236];
+    put_u32(&mut empty_zero, 4, 0);
+    let mut empty_zero_want = empty_zero;
+    empty_zero_want[0] = 1;
+    assert_eq!(nafll_ctrl(&empty, 0xf, &mut empty_zero), status::OK);
+    assert_eq!(empty_zero, empty_zero_want);
+    let mut empty_nz = [0xa5u8; 236];
+    let mut empty_nz_want = empty_nz;
+    empty_nz_want[0] = 1;
+    assert_eq!(nafll_ctrl(&empty, 0xf, &mut empty_nz), status::INVALID_DATA);
+    assert_eq!(empty_nz, empty_nz_want);
+
+    // Without NAFLL table support (`nafll_read == false`), falls back to ctrl_ext4 OK no-op.
+    let mut no_nafll = tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom());
+    assert!(no_nafll
+        .facts()
+        .tesla_clocks()
+        .is_some_and(|c| !c.nafll_read));
+    let mut fb = std::vec![0xa5u8; 236];
+    assert_eq!(no_nafll.control(CMD_CLK_90B2, &mut fb), 0);
+    assert!(fb.iter().all(|&b| b == 0xa5));
+}
+
 #[rustfmt::skip]
 const P4_ADC_FUSES: [(u32, u32); 7] = [
     (0x2_164c, 2), (0x2_1650, 0x01bf_67aa), (0x2_1654, 0x0000_6140), (0x2_1658, 0x0003_11f0),
