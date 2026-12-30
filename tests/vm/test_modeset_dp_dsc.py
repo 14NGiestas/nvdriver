@@ -3121,6 +3121,7 @@ int main(void) {{
     d1->heads[0].hw_dsc_enabled = true;
     d1->heads[0].hw_dpy_id = 0x2000U;
     kms_close_device(d1);
+    assert(latch_waits == 1U);
     assert(ev_n == 5U);
     assert(ev_log[0] == EV_CORE_DETACH && ev_arg[0] == 1U);
     assert(ev_log[1] == EV_IOUNMAP);
@@ -3140,6 +3141,7 @@ int main(void) {{
     d2->heads[0].hw_dsc_enabled = true;
     d2->heads[0].hw_dpy_id = 0x2000U;
     kms_close_device(d2);
+    assert(latch_waits == 2U);
     assert(ev_n == 5U);
     assert(ev_log[0] == EV_CORE_DETACH && ev_arg[0] == 0U);
     assert(ev_log[1] == EV_IOUNMAP);
@@ -3162,6 +3164,7 @@ int main(void) {{
     d3->heads[0].hw_dpy_id = 0x2000U;
     d3->dsc_teardown_sink_mask = 0x0800U;
     kms_close_device(d3);
+    assert(latch_waits == 3U);
     assert(ev_n == 5U);
     assert(ev_log[0] == EV_CORE_DETACH && ev_arg[0] == 0U);
     assert(ev_log[1] == EV_IOUNMAP);
@@ -3191,6 +3194,7 @@ int main(void) {{
     d4->heads[0].hw_dpy_id = 0x2000U;
     d4->dsc_teardown_sink_mask = 0x0800U;
     kms_close_device(d4);
+    assert(latch_waits == 4U);
     assert(dma_free_calls == 0U && released_client == 0U);
     assert(!list_empty(&nv_rs_retained_session_list));
     assert(nv_rs_retained_dsc_cleanups[0].active &&
@@ -4855,8 +4859,14 @@ int main(void) {{
     dev.heads[0].hw_dsc_enabled = true;
     dev.heads[0].hw_dpy_id = 0x2000U;
     mock_teardown_ok = false;
+    u32 lw_before = latch_waits;
+    td_before = teardown_calls;
     c.head = 0U; c.enable = 0U;
     assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
+    assert(latch_waits == lw_before + 1U && teardown_calls == td_before + 1U);
+    /* A retry of the failed sink cleanup must not detach the head again. */
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
+    assert(latch_waits == lw_before + 1U && teardown_calls == td_before + 2U);
     mock_link_train_ok = true;
     mock_link_train_dsc = false;
     c.head = 0U; c.enable = 1U; c.dpy_id = 0x0800U; c.mode.pixel_clock_khz = 148500U;
