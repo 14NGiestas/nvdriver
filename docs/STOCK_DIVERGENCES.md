@@ -3352,6 +3352,26 @@ Existing entries keep their original numbers.
   and `src/nvidia/src/rmapi/server.rs` (`finish_pid_query`).
 - **Status:** open for namespace duplicate handling.
 
+### SD-4856: a memory mapper's queue is zeroed and counted against a RAM budget
+
+- **Stock:** `memmapperConstruct_IMPL` and `memmapperCtrlCmdResizeQueue_IMPL` (580.178.04 `mem_mapper.c:381-385`,
+  `:616-650`) allocate `maxQueueSize` operations with `portMemAllocNonPaged` and answer `NV_ERR_NO_MEMORY` when that
+  allocation fails. The memory is not cleared and no total is kept.
+- **nvdriver:** the queue is allocated with `kvzalloc`, so it is cleared, under the RM API lock. A queue of more than
+  `INT_MAX` bytes is refused, kernel modeset's too. The queues of all clients but kernel modeset together may take a
+  quarter of the UVM RAM budget (an eighth of RAM) less 64 bytes, and those of one uid a quarter of that quarter; a
+  request past either answers `NV_ERR_NO_MEMORY`. A resize is counted at its new size and its old queue is not
+  counted, but both exist until the queued operations are moved. A table of 2,048 mappers holds the mappers, with
+  the same per-uid rule on its entries.
+- **Why:** `maxQueueSize` is a number from user space, and the allocation is kernel memory that stays for the life
+  of the object.
+- **Stock's likely reason:** (guess) it leaves the limit to the kernel allocator and the caller's privileges.
+- **Suspect it when:** creating a mapper or `NV00FE_CTRL_CMD_RESIZE_QUEUE` fails with `NV_ERR_NO_MEMORY` on a host
+  with free memory, for one user with many sparse resources or on a host with little RAM; or a very large resize
+  holds the RM API lock for the time the clearing takes.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`mm_resize_ring`, `reserve_mem_mapper_slot`).
+- **Status:** open.
+
 ## Failed teardown
 
 ### SD-49: memory kept after an unconfirmed GSP-RM stop, freed only by a requested reset
