@@ -1815,7 +1815,7 @@ Existing entries keep their original numbers.
   64 objects. Only what the free memory lacks moves, also when others take what became free meanwhile, nothing more once
   others have made room, and nothing when
   all that can move is not enough. A copy holds up
-  every driver call: 0.4 s for a block of 4.35 GiB, 0.6 s for its return. The system pages for it take another 0.8 s,
+  every driver call: 0.4 s for a block of 4.35 GiB, 0.55 s for its return; its old system pages are freed after that. New ones take another 0.8 s,
   got and mapped for the GPU before the copy while others can make driver calls; what moves is chosen again after that. If that has another size, or the GPU was removed and probed
   again meanwhile, the pages are freed and got again, once. Memory in several pieces moves too, one copy for each. If it
   moved while nothing mapped it, only one free range at the place of its first piece takes it back. A request that could not use system memory

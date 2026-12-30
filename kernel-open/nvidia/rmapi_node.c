@@ -548,6 +548,7 @@ static atomic_t nv_rs_gpu_nice_stopping = ATOMIC_INIT(0);
 static void nv_rs_gpu_nice_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_gpu_nice_work, nv_rs_gpu_nice_work_fn);
 
+void nv_rs_rmapi_free_gtt_late(bool late);
 #ifndef NV_RS_PCI_TEST_EDU
 /* RUSD: the 620-layout shadows of GSP-RM 580 buffers that 0xde objects map are refreshed from
  * GSP-RM's page at the poll interval (gsp_route::rusd_refresh) while any is mapped. */
@@ -596,11 +597,15 @@ static void nv_rs_channel_sample_work_fn(struct work_struct *work)
 
     nv_rs_rmapi_lock_acquire();
     any = nv_rs_rmapi_state && nv_rs_sample_channels();
-    if (any)
+    if (any) {
+        nv_rs_rmapi_free_gtt_late(true);
         nv_rs_return_mapped();
+    }
     mutex_unlock(&nv_rs_rmapi_lock);
-    if (any)
+    if (any) {
+        nv_rs_rmapi_free_gtt_late(false);
         nv_rs_channel_sample_schedule();
+    }
 }
 #endif
 
@@ -1315,6 +1320,9 @@ struct nv_rs_rmapi_alloc {
     u64 token, count;
     bool gtt_backing;
     u32 gtt_gpu;
+    /* nv_rs_rmapi_late_frees: the next record, and what this one still holds of the budget. */
+    struct nv_rs_rmapi_alloc *late_next;
+    u64 late_charge;
     u32 cache;
     bool contiguous;
     bool user_pinned;
@@ -6801,6 +6809,11 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     return 0;
 }
 
+/* Moved memory (gtt_backing) that the task nv_rs_rmapi_frees_late freed; nv_rs_rmapi_free_gtt_late gives its pages back.
+ * Other tasks may need the room of what they free at once. Both under nv_rs_rmapi_alloc_lock. */
+static struct nv_rs_rmapi_alloc *nv_rs_rmapi_late_frees;
+static struct task_struct *nv_rs_rmapi_frees_late;
+
 /* nv_free_pages: the RM object is gone; the token names nothing from here on,
  * while remaining in the Rust registry until users == 0 so hot-unplug DMA
  * teardown never misses a record still held by a file mapping context. */
@@ -6813,11 +6826,40 @@ void nv_rs_rmapi_os_free_pages(u64 token)
     destroy = nv_rs_alloc_reg_mark_freed_and_put(token, &ptr, &charge);
     if (ptr && !destroy)
         nv_rs_rmapi_alloc_unmap(ptr);
+    if (destroy && nv_rs_rmapi_frees_late == current && ((struct nv_rs_rmapi_alloc *)ptr)->gtt_backing) {
+        struct nv_rs_rmapi_alloc *alloc = ptr;
+
+        alloc->late_charge = charge;
+        alloc->late_next = nv_rs_rmapi_late_frees;
+        nv_rs_rmapi_late_frees = alloc;
+        destroy = false;
+    }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (!ptr)
         return;
     if (destroy)
         nv_rs_rmapi_alloc_destroy(ptr, charge);
+}
+
+/* Between a call with `late` and one without, nv_rs_rmapi_os_free_pages keeps the pages of moved memory that the caller
+ * frees; the second call gives them back. Unmapping and freeing 4 GiB takes 70 ms: with nv_rs_rmapi_lock held, every
+ * driver call would wait for it. Only the channel sample work calls this, the second time without that lock. Until the
+ * pages are back they count against NVreg_GTTsize, so near that limit a move out can fail for this long. */
+void nv_rs_rmapi_free_gtt_late(bool late)
+{
+    struct nv_rs_rmapi_alloc *alloc = NULL;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    nv_rs_rmapi_frees_late = late ? current : NULL;
+    if (!late)
+        swap(alloc, nv_rs_rmapi_late_frees);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    while (alloc) {
+        struct nv_rs_rmapi_alloc *next = alloc->late_next;
+
+        nv_rs_rmapi_alloc_destroy(alloc, alloc->late_charge);
+        alloc = next;
+    }
 }
 
 bool nv_rs_rmapi_gtt_evict_enabled(void)
