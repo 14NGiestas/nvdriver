@@ -30982,6 +30982,77 @@ mod tests {
         });
     }
 
+    #[test]
+    fn spilled_depth_maps_with_uncompressed_kind_across_a_2m_boundary() {
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        use objs::tests::TestGspRegsGuard;
+        let (gpu, client, handle) = (0x0007_007c, 0xc1d0_6003, 0x4003);
+        let mut node = Node::new();
+        objs::tests::with_ram_backed_test_pool(gpu, 0x940_0000, 64, false, || {
+            let g = ga10x::get(gpu).unwrap();
+            g.test_set_ga102();
+            let _regs = TestGspRegsGuard::enable();
+            unsafe extern "C" {
+                fn nv_rs_test_page_dma_batch(on: bool);
+            }
+            // SAFETY: selects deterministic adjacent DMA addresses in this test thread's C fixture.
+            unsafe { nv_rs_test_page_dma_batch(true) };
+            for (case, (flags, kind_override)) in [(0, 0), (0x8, 0), (0x8_0000, 0x0c)]
+                .into_iter()
+                .enumerate()
+            {
+                let case = case as u64;
+                let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+                let va = 0x1f_f000 + case * 0x20_0000;
+                let pages = 0x3000_0000 + case * 0x1000_0000;
+                let backing_kind = if flags == 0 { 3 } else { 6 };
+                let mem = Object {
+                    client,
+                    handle: handle + case as u32,
+                    gpu,
+                    size: 0x3000,
+                    backing: Backing::System {
+                        pages,
+                        contiguous: false,
+                        cache: 0,
+                        gpu_cacheable: false,
+                        kernel_mapped: false,
+                        shared: false,
+                        pte_kind: backing_kind,
+                        spilled: true,
+                    },
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                };
+                node.classes.memory.insert(mem).unwrap();
+                let map = Ga10xDmaMap {
+                    binding: (root, case, None),
+                    mem,
+                    va,
+                    aligned_off: 0,
+                    map_len: 0x3000,
+                    span: 0x3000,
+                    dma_pte_kind: if flags == 0 { 3 } else { 0x0c },
+                    dma_sparse: false,
+                    space: 0,
+                    access_ro: false,
+                };
+                assert_eq!(map_dma_ga10x(&node, g, &map, mem.handle, flags, kind_override), Ok(true));
+                for page in 0..3u64 {
+                    let (_, pte, _) = g.mem.probe4k(root, va + page * 0x1000);
+                    let dma = pages + page * 0x1000;
+                    let expected = (dma >> 4) | (3 << 56) | (2 << 1) | (1 << 3) | 1;
+                    assert_eq!(pte, expected, "flags={flags:#x} page={page}");
+                }
+            }
+            // SAFETY: restores the fixture default after the mappings above.
+            unsafe { nv_rs_test_page_dma_batch(false) };
+        });
+        assert_eq!(nv_rs_core::rmapi::memory::gmk_only_kind(3), 6);
+        assert_eq!(nv_rs_core::rmapi::memory::gmk_only_kind(0x0c), 9);
+    }
+
     fn tsg_sched_ok_replies(hdr: usize) -> (std::vec::Vec<u8>, std::vec::Vec<u8>) {
         use nv_rs_core::gpu_nice::{CMD_TSG_SET_INTERLEAVE_LEVEL, CMD_TSG_SET_TIMESLICE};
         let mut il_ok = std::vec![0u8; hdr + 4];
