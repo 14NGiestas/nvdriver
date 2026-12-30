@@ -19036,6 +19036,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .or_else(|| gpu.is_pascal().then_some(pascal));
                 crate::rmapi::nvml_ctrl::thermal_event_stats(events, params)
             }
+            // GP100's fallback thresholds are the Tesla P100's (slowdown 82 C, shutdown 85 C),
+            // not the GV100 fallback values; captured NV_THERM registers and the SW offset
+            // still drive the reply when present.
+            CMD_THERMAL_EVENT_TEMP if gpu.is_gp100() => {
+                let regs = gpu.thermal_event_regs.as_ref();
+                crate::rmapi::nvml_ctrl::thermal_event_temp_gp100(regs, params)
+            }
             CMD_THERMAL_EVENT_TEMP => {
                 crate::rmapi::nvml_ctrl::thermal_event_temp_for_gpu(gpu, params)
             }

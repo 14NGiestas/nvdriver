@@ -3372,6 +3372,44 @@ pub fn thermal_event_temp(params: &mut [u8]) -> NvStatus {
     thermal_event_temp_for_board(false, params)
 }
 
+/// NVIDIA's GPU Slowdown and GPU Shutdown temperatures on a Tesla P100 (GP100), as stock
+/// 580.178.04 reports them (`nvidia-smi` and control `0x20808546`): 82 C and 85 C.
+pub const GP100_THERMAL_SLOWDOWN_C: u32 = 82;
+pub const GP100_THERMAL_SHUTDOWN_C: u32 = 85;
+
+/// `0x20808546` on GP100 (`Tesla P100`): events `0x0d` and `0x16` decode the captured
+/// `NV_THERM` threshold registers and `0x204a0` SW offset like other pre-GP106 Pascal GPUs
+/// (`_nv016237rm`), including the requested offset conversion in byte `0x8`. When a register
+/// is unreadable or unprogrammed, the reply falls back to the board's stock thresholds,
+/// [`GP100_THERMAL_SLOWDOWN_C`] and [`GP100_THERMAL_SHUTDOWN_C`]; other events stay
+/// `NV_ERR_NOT_SUPPORTED`.
+#[inline(never)]
+pub fn thermal_event_temp_gp100(regs: Option<&ThermalEventRegs>, params: &mut [u8]) -> NvStatus {
+    if params.len() < 24 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let (event_id, fallback) = match params[0] {
+        0x0d => (0x0d, (GP100_THERMAL_SLOWDOWN_C, 0x80, 0x100)),
+        0x16 => (0x16, (GP100_THERMAL_SHUTDOWN_C, 0x1, 0x1)),
+        _ => return status::NOT_SUPPORTED,
+    };
+    if let Some((temp_fxp, factor_a, factor_b, flags)) =
+        regs.and_then(|regs| regs.decode_event(event_id, params[8] != 0, true))
+    {
+        put(params, 0x04, temp_fxp);
+        put(params, 0x0c, factor_a);
+        put(params, 0x10, factor_b);
+        params[0x14] = flags;
+        return status::OK;
+    }
+    let (celsius, factor_a, factor_b) = fallback;
+    put(params, 0x04, celsius << 8);
+    put(params, 0x0c, factor_a);
+    put(params, 0x10, factor_b);
+    params[0x14] = 0x7;
+    status::OK
+}
+
 /// 0x20808546 (`_nv058647rm` -> `_nv016237rm`) using the board's live `NV_THERM_EVT_*` /
 /// `NV_THERM_I2CS_SENSOR_01` / `NV_THERM_SENSOR_9` BAR0 threshold registers when captured after
 /// Devinit (`GP10x`/`GV100`), falling back to per-board (`P106-090` `10de:1c09` vs `GV100`)
@@ -13573,6 +13611,64 @@ mod tests {
         assert_eq!(get(&filled, 0x10), 1);
         assert_eq!(filled[0x14], 0x7);
         assert!(!fill_thermal_event_temp_reply(&mut filled, 0x15, 0));
+
+        // 0x2080_8546 on a Tesla P100 (GP100): fallback constants and captured registers
+        let mut gp100_ev = [0u8; 24];
+        gp100_ev[0] = 0x16;
+        assert_eq!(thermal_event_temp_gp100(None, &mut gp100_ev), status::OK);
+        assert_eq!(parse_thermal_event_temp_c(&gp100_ev), Some((0x16, 85)));
+        assert_eq!(get(&gp100_ev, 0x0c), 1);
+        assert_eq!(get(&gp100_ev, 0x10), 1);
+        assert_eq!(gp100_ev[0x14], 0x7);
+        let mut gp100_ev = [0u8; 24];
+        gp100_ev[0] = 0x0d;
+        assert_eq!(thermal_event_temp_gp100(None, &mut gp100_ev), status::OK);
+        assert_eq!(parse_thermal_event_temp_c(&gp100_ev), Some((0x0d, 82)));
+        assert_eq!(get(&gp100_ev, 0x0c), 0x80);
+        assert_eq!(get(&gp100_ev, 0x10), 0x100);
+        // Recorded P100 shutdown 0x5500 (85 C) and +20 C SW offset (0x1400); the slowdown
+        // word 0x0200_5300 (83 C, slow_idx 2 -> factor_a 0x80, flags 0) distinguishes live
+        // decoding from the 82 C fallback.
+        let gp100_regs = ThermalEventRegs {
+            shutdown_20054: 0x0000_5500,
+            offset_204a0: 0x0000_1400,
+            offset_206f8: 0,
+            evt_ext_overt_2070c: 0,
+            evt_thermal0_20714: 0,
+            evt_thermal1_20718: 0x0200_5300,
+        };
+        let mut gp100_ev = [0u8; 24];
+        gp100_ev[0] = 0x16;
+        gp100_ev[8] = 1;
+        assert_eq!(
+            thermal_event_temp_gp100(Some(&gp100_regs), &mut gp100_ev),
+            status::OK
+        );
+        assert_eq!(parse_thermal_event_temp_c(&gp100_ev), Some((0x16, 105)));
+        assert_eq!(gp100_ev[0x14], 1);
+        let mut gp100_ev = [0u8; 24];
+        gp100_ev[0] = 0x0d;
+        assert_eq!(
+            thermal_event_temp_gp100(Some(&gp100_regs), &mut gp100_ev),
+            status::OK
+        );
+        assert_eq!(parse_thermal_event_temp_c(&gp100_ev), Some((0x0d, 83)));
+        assert_eq!(get(&gp100_ev, 0x0c), 0x80);
+        assert_eq!(get(&gp100_ev, 0x10), 0x100);
+        assert_eq!(gp100_ev[0x14], 0);
+        gp100_ev[0] = 0x0a;
+        assert_eq!(
+            thermal_event_temp_gp100(Some(&gp100_regs), &mut gp100_ev),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            thermal_event_temp_gp100(None, &mut gp100_ev),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            thermal_event_temp_gp100(None, &mut [0u8; 23]),
+            status::INVALID_PARAM_STRUCT
+        );
 
         // 0x2080_a613 power monitor (10.05 W = 10050 mW)
         let mut pwr = [0u8; 64];
