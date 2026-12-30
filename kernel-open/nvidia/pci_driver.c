@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/wait.h>
@@ -1173,6 +1174,39 @@ static DECLARE_DELAYED_WORK(nv_rs_pm_restart_work, nv_rs_pm_restart_fn);
 static void nv_rs_pm_resume_work_fn(struct work_struct *work);
 static DECLARE_WORK(nv_rs_pm_resume_work, nv_rs_pm_resume_work_fn);
 
+static DEFINE_SPINLOCK(nv_rs_pm_wq_lock);
+static bool nv_rs_pm_wq_stopping;
+
+static void nv_rs_pm_allow_work(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_pm_wq_lock, flags);
+    nv_rs_pm_wq_stopping = false;
+    spin_unlock_irqrestore(&nv_rs_pm_wq_lock, flags);
+}
+
+static void nv_rs_pm_stop_and_drain_work(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_pm_wq_lock, flags);
+    nv_rs_pm_wq_stopping = true;
+    spin_unlock_irqrestore(&nv_rs_pm_wq_lock, flags);
+    cancel_delayed_work_sync(&nv_rs_pm_restart_work);
+    cancel_work_sync(&nv_rs_pm_resume_work);
+}
+
+static void nv_rs_pm_queue_resume_work(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_pm_wq_lock, flags);
+    if (!nv_rs_pm_wq_stopping)
+        queue_work(system_freezable_wq, &nv_rs_pm_resume_work);
+    spin_unlock_irqrestore(&nv_rs_pm_wq_lock, flags);
+}
+
 static int nv_rs_pm_drain_modeset_resume(struct device *dev, void *data)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
@@ -1209,12 +1243,17 @@ static void nv_rs_pm_queue_modeset_resume(struct nv_rs_gpu_owner *owner)
     if (!owner)
         return;
     nv_rs_gpu_owner_set_modeset_resume_pending(owner);
-    queue_work(system_freezable_wq, &nv_rs_pm_resume_work);
+    nv_rs_pm_queue_resume_work();
 }
 
 static void nv_rs_pm_restart_later(void)
 {
-    queue_delayed_work(system_freezable_wq, &nv_rs_pm_restart_work, msecs_to_jiffies(5000));
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_pm_wq_lock, flags);
+    if (!nv_rs_pm_wq_stopping)
+        queue_delayed_work(system_freezable_wq, &nv_rs_pm_restart_work, msecs_to_jiffies(5000));
+    spin_unlock_irqrestore(&nv_rs_pm_wq_lock, flags);
 }
 
 /* A hibernation image was made while a GPU was saved: the GPU stays off while it is written. The image itself has this
@@ -1398,7 +1437,7 @@ static int nv_rs_pm_notify(struct notifier_block *block, unsigned long event, vo
     }
     nv_rs_pm_image_made = false;
     if (!prepare)
-        queue_work(system_freezable_wq, &nv_rs_pm_resume_work);
+        nv_rs_pm_queue_resume_work();
     return notifier_from_errno(error);
 }
 
@@ -2130,6 +2169,9 @@ int nv_rs_pci_driver_register(void)
         return error;
     }
     nv_rs_acpi_power_init();
+#ifdef CONFIG_PM
+    nv_rs_pm_allow_work();
+#endif
     error = pci_register_driver(&nv_rs_driver);
     if (error) {
         nv_rs_gsp_clk_override_exit();
@@ -2143,6 +2185,9 @@ int nv_rs_pci_driver_register(void)
     }
     error = nv_rs_platform_driver_register();
     if (error) {
+#ifdef CONFIG_PM
+        nv_rs_pm_stop_and_drain_work();
+#endif
         nv_rs_rmapi_stop_backing_reclaim();
         pci_unregister_driver(&nv_rs_driver);
         nv_rs_gsp_clk_override_exit();
@@ -2164,8 +2209,8 @@ void nv_rs_pci_driver_unregister(void)
 {
 #ifdef CONFIG_PM
     (void)unregister_pm_notifier(&nv_rs_pm_notifier);
-    cancel_delayed_work_sync(&nv_rs_pm_restart_work);
-    cancel_work_sync(&nv_rs_pm_resume_work);
+    /* Block new queueing and drain both PM workers while nv_rs_driver is still registered. */
+    nv_rs_pm_stop_and_drain_work();
 #endif
     nv_rs_rmapi_stop_backing_reclaim();
     nv_rs_platform_driver_unregister();
