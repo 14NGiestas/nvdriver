@@ -131,6 +131,8 @@ extern u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client, u32 h_channel
 					 u32 h_ctxdma);
 extern u32 nv_rs_modeset_gsp_detach_pushbuf(u32 gpu_id, u32 h_client, u32 h_class,
 					    u32 h_instance);
+extern bool nv_rs_modeset_save_disp_instmem(u32 gpu_id, u32 cfg, u32 addr);
+extern bool nv_rs_modeset_get_disp_instmem(u32 gpu_id, u32 *out_cfg, u32 *out_addr);
 extern void nv_rs_irq_stats_dump(void);
 /* Exported by nvidia_rs.ko (rmapi_node.c, EXPORT_SYMBOL_GPL). */
 extern void nv_rs_gpu_nice_set_drm_master(u32 gpu_id, u32 pid, u64 start_time);
@@ -1150,43 +1152,19 @@ static struct nv_rs_kms_retained_dsc_cleanup
  * (620.85.02 disp_inst_mem.c:362-399 instmemStateInitLocked), and never on a channel
  * allocation.  Teardown stops the FE by clearing both, so the next display session on
  * the same GPU writes back what RM had there; without it the new core channel never
- * reads its push buffer.  Kept per GPU across devices, like the retained DSC cleanups.
- * stock divergence SD-98. */
-#define NV_RS_KMS_MAX_SAVED_INSTMEM 8
+ * reads its push buffer.  Stored in nvidia_rs.ko per GPU so it survives unloading and
+ * reloading nvidia_rs_modeset while GSP-RM stays live, and cleared on GPU remove,
+ * PM suspend, or FLR.  stock divergence SD-98. */
 struct nv_rs_kms_saved_instmem {
-	bool active;
-	u32 gpu_id;
 	u32 cfg;
 	u32 addr;
 };
-static struct nv_rs_kms_saved_instmem nv_rs_saved_instmem[NV_RS_KMS_MAX_SAVED_INSTMEM];
-static DEFINE_SPINLOCK(nv_rs_saved_instmem_lock);
 
 static void kms_save_disp_instmem(u32 gpu_id, u32 cfg, u32 addr)
 {
-	struct nv_rs_kms_saved_instmem *dst = NULL;
-	unsigned long flags;
-	u32 i;
-
 	if (cfg == 0U)
 		return;
-	spin_lock_irqsave(&nv_rs_saved_instmem_lock, flags);
-	for (i = 0; i < NV_RS_KMS_MAX_SAVED_INSTMEM; i++) {
-		if (nv_rs_saved_instmem[i].active && nv_rs_saved_instmem[i].gpu_id == gpu_id) {
-			dst = &nv_rs_saved_instmem[i];
-			break;
-		}
-		if (!nv_rs_saved_instmem[i].active && !dst)
-			dst = &nv_rs_saved_instmem[i];
-	}
-	if (dst) {
-		dst->active = true;
-		dst->gpu_id = gpu_id;
-		dst->cfg = cfg;
-		dst->addr = addr;
-	}
-	spin_unlock_irqrestore(&nv_rs_saved_instmem_lock, flags);
-	if (!dst)
+	if (!nv_rs_modeset_save_disp_instmem(gpu_id, cfg, addr))
 		pr_warn("nvidia_rs_modeset: no slot to keep the display instance memory pointer of gpu_id=%u\n",
 			gpu_id);
 }
@@ -1196,20 +1174,10 @@ static void kms_save_disp_instmem(u32 gpu_id, u32 cfg, u32 addr)
 static void kms_restore_disp_instmem(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_saved_instmem saved = { 0 };
-	unsigned long flags;
-	u32 i;
 
 	if (!dev->disp_fe)
 		return;
-	spin_lock_irqsave(&nv_rs_saved_instmem_lock, flags);
-	for (i = 0; i < NV_RS_KMS_MAX_SAVED_INSTMEM; i++) {
-		if (nv_rs_saved_instmem[i].active && nv_rs_saved_instmem[i].gpu_id == dev->gpu_id) {
-			saved = nv_rs_saved_instmem[i];
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&nv_rs_saved_instmem_lock, flags);
-	if (!saved.active)
+	if (!nv_rs_modeset_get_disp_instmem(dev->gpu_id, &saved.cfg, &saved.addr))
 		return;
 	if (readl(dev->disp_fe + 0x10010U) != 0U || readl(dev->disp_fe + 0x10014U) != 0U)
 		return;
