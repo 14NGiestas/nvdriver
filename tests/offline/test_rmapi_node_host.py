@@ -1435,6 +1435,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/proc_fs.h": '#include "mock_rmapi_state.h"\n',
     "linux/ratelimit.h": '#include "mock_rmapi_state.h"\n',
     "linux/rcupdate.h": '#include "mock_rmapi_state.h"\n',
+    "linux/refcount.h": '#include "mock_rmapi_state.h"\n',
     "linux/scatterlist.h": '#include "mock_rmapi_state.h"\n',
     "linux/sched.h": '#include "mock_rmapi_state.h"\n',
     "linux/sched/signal.h": '#include "mock_rmapi_state.h"\n',
