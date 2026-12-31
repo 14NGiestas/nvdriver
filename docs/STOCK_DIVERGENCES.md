@@ -23,6 +23,37 @@ Existing entries keep their original numbers.
 
 ---
 
+## PCI error recovery
+
+### SD-5185 — Bounded AER recovery for frozen or permanently failed links
+
+- **Stock:** The shipped 580.178.04 `nvidia.ko` has a null `nv_pci_driver.err_handler` (`.data+0xf10` in the
+  x86-64 module, with no relocation at that field).
+- **nvdriver:** On a frozen link, rejects BAR I/O immediately and allows 250 ms for the bounded waits in
+  `error_detected`. Reopens BAR I/O for the liveness check in `slot_reset` only after retirement, any
+  diagnostic DMA quarantine, and peer containment succeed. A permanent failure closes the PCI lease
+  before requesting worker retirement. A frozen CPU-RM engine that joined its Linux IRQ handlers can
+  retain its backing through reset and stop its DMA producers after BAR0 verification with Bus Master off.
+  CPU-RM teardown then enables Bus Master only for the remaining MMU flushes to a pinned page,
+  including on Maxwell and Pascal engines without a deferred BAR1 hold. AER admission and suspend
+  DMA revocation stay in force. Bus Master is disabled and drained before the flush page is released
+  or PCI recovery restores normal DMA. If the drain fails, the engine keeps the flush page pinned.
+  Slot reset drains deferred cold IRQ closes and verifies the PMC interrupt masks before opening
+  the flush window. Maxwell clears its three interrupt enable registers directly. Pascal and
+  GV100 use the clear aliases for the stall and non-stall banks.
+  If slot reset fails after enabling memory decoding, it closes the PCI lease and gives in-flight
+  MMIO 250 ms to drain before disabling decoding. It disconnects with decoding enabled if the drain
+  cannot be confirmed.
+  The post-reset RM lock wait is bounded. Confirmed retirement releases retained eviction
+  reservations, revokes suspended static BAR1 DMA-BUFs before resume permits access again,
+  and triggers reclamation of retired UVM backing.
+  A GSP session whose DMA teardown cannot be confirmed remains quarantined.
+- **Why:** The PCI error thread has to reach every affected device promptly while DMA and BAR1 remain contained.
+- **Stock's likely reason:** Guess: stock may rely on internal RM recovery and leave PCIe disconnect handling to the PCI core.
+- **Suspect it when:** A frozen GPU is disconnected after a short retirement or mapping-drain timeout.
+- **Code:** `kernel-open/nvidia/pci_driver.c` (`nv_rs_aer_error_detected`, stock divergence SD-5185).
+- **Status:** Open.
+
 ## PMU and FBQ
 
 ### SD-3224: a fault hold keeps GV100 scheduling paused and requeues recovery by channel group
