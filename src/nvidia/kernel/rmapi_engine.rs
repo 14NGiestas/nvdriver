@@ -8407,8 +8407,13 @@ impl LiveEngine {
         self.runlist_skips_tsg_preempt(runlist).then_some(runlist)
     }
 
-    /// Whether the TSGs of `runlist` are not preempted through `TSG_PREEMPT`.
+    /// Whether the TSGs of `runlist` are not preempted through `TSG_PREEMPT`. GV100 preempts all of
+    /// its runlists: its video falcons run firmware that keeps the context of a channel that is gone
+    /// (`CURCTX` bit 30), and the next channel at the same instance address is then never loaded.
     fn runlist_skips_tsg_preempt(&mut self, runlist: u8) -> bool {
+        if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+            return false;
+        }
         let copy_runlist_mask =
             if matches!(runlist, 1..=5) && matches!(self.arch_mode, EngineArchMode::Maxwell(_)) {
                 self.maxwell_copy_runlist_mask()
@@ -15621,6 +15626,18 @@ impl Engine for LiveEngine {
         if wait {
             if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
                 let st = self.gv100_wait_group_off(group & 0xfff, timeout_us);
+                // Only the video runlists report a flush that does not arrive. Other GV100 groups keep
+                // the unchecked flush, so their callers see the same result as before.
+                if matches!(self.tsg_runlist_of(group), Some(1..=5)) {
+                    let flush = self.flush_bus_checked();
+                    if st != status::OK {
+                        return st;
+                    }
+                    if let Err(flush_st) = flush {
+                        return flush_st;
+                    }
+                    return status::OK;
+                }
                 self.flush_bus();
                 return st;
             }
@@ -22930,11 +22947,11 @@ mod tests {
         let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2634, 0xbadf_5040), (0x2100, 0), (0x259c, 0)]);
         assert_eq!(eng.preempt_group_checked(0x100, 6), status::INVALID_STATE);
         eng.clear_and_free();
-        // A runlist that skips TSG_PREEMPT (GV100 runlists 1..=5) cycles its scheduling with
+        // A runlist that skips TSG_PREEMPT (Maxwell runlists 1..=5) cycles its scheduling with
         // checked accesses: a failed 0x2630 write is reported.
         let mut gv = pascal_engine_with_mmu_fault(&mock, &[(0x2630, 0), (0x2100, 0), (0x259c, 0)]);
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().latching_regs.push(0x2630));
-        gv.arch_mode = EngineArchMode::VoltaGv100;
+        gv.arch_mode = EngineArchMode::Maxwell(ChipId::Gm200);
         assert!(gv.tracked_tsgs.push(TsgTrack { tsg_id: 6, runlist: 2 }).is_some());
         assert_eq!(gv.preempt_group_checked(0x100, 6), status::OK);
         let sched = || MOCK_PRAMIN.with(|m| m.borrow().as_ref().unwrap().plain_regs[&0x2630]);
@@ -23244,8 +23261,71 @@ mod tests {
         pool.clear_and_free();
     }
 
-    /// The runlist decides whether a preempt is a confirmation. Runlists 1 to 5 have none on GV100,
-    /// and on Maxwell unless PTOP names a copy engine there.
+    /// A video group is preempted in hardware and waited for, as a group of any other runlist: only then
+    /// has the falcon given up the context of a channel that is about to go. Without it the next channel
+    /// at the same instance address was taken for the one still loaded, and its work never ran.
+    #[test]
+    fn gv100_preempts_a_video_group_and_waits_for_it() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        let clear = || mock.with(|m| m.reg_writes.clear());
+        let preempts = |group: u32| {
+            mock.with(|m| m.reg_writes.iter().filter(|w| (w.0, w.1) == (TSG_PREEMPT_REG, 0x0100_0000 | group)).count())
+        };
+        // NVDEC0, NVENC0, SEC2, NVENC1 and NVENC2.
+        for runlist in 1..=5u8 {
+            let group = 0x20 + u32::from(runlist);
+            assert!(pool.engines[0].tracked_tsgs.push(TsgTrack { tsg_id: group, runlist }).is_some());
+            clear();
+            assert_eq!(pool.preempt_group(TSG_GPU, group, true, None), status::OK);
+            assert_eq!(preempts(group), 1, "runlist {runlist}");
+            clear();
+            assert_eq!(pool.engines[0].preempt_group_checked(TSG_GPU, group), status::OK);
+            assert_eq!(preempts(group), 1, "runlist {runlist}");
+            // An engine that still has the group loaded is no completed preempt.
+            let engine = 0x2640 + 8 * u64::from(runlist);
+            set_reg(engine, LOADED | group);
+            assert_eq!(pool.preempt_group(TSG_GPU, group, true, None), NvStatus(0x65));
+            set_reg(engine, 0);
+        }
+        pool.clear_and_free();
+    }
+
+    /// On a video runlist a preempt whose bus flush does not arrive reports the flush error: callers
+    /// such as stop_retired unbind on OK, and a group that left the GPU over an unproven bus must
+    /// not read as a completed preempt. A failed wait keeps its own error. A GR group keeps OK.
+    #[test]
+    fn gv100_video_preempt_reports_a_flush_that_does_not_arrive() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        let group = 0x21; // NVDEC0, runlist 1.
+        assert!(pool.engines[0].tracked_tsgs.push(TsgTrack { tsg_id: group, runlist: 1 }).is_some());
+        // The wait succeeds — the group is off the GPU — but the flush fails.
+        mock.with(|m| m.fail_bus_flush_after = Some(m.bus_flushes));
+        assert_eq!(pool.preempt_group(TSG_GPU, group, true, None), status::INVALID_STATE);
+        // The wait error is preserved when the group is still on the GPU.
+        mock.with(|m| m.fail_bus_flush_after = None);
+        let engine = 0x2640 + 8 * 1u64;
+        set_reg(engine, LOADED | group);
+        assert_eq!(pool.preempt_group(TSG_GPU, group, true, None), NvStatus(0x65));
+        set_reg(engine, 0);
+        // With the flush arriving again, the same preempt completes.
+        assert_eq!(pool.preempt_group(TSG_GPU, group, true, None), status::OK);
+        // A GR group (runlist 0) keeps the unchecked flush: the same failing flush still reports OK.
+        let gr_group = 0x30;
+        assert!(pool.engines[0].tracked_tsgs.push(TsgTrack { tsg_id: gr_group, runlist: 0 }).is_some());
+        mock.with(|m| m.fail_bus_flush_after = Some(m.bus_flushes));
+        assert_eq!(pool.preempt_group(TSG_GPU, gr_group, true, None), status::OK);
+        mock.with(|m| m.fail_bus_flush_after = None);
+        pool.clear_and_free();
+    }
+
+    /// The runlist decides whether a preempt is a confirmation. Runlists 1 to 5 have none on Maxwell,
+    /// unless PTOP names a copy engine there, and none on GSP-RM. GV100 confirms on all of them.
     #[test]
     fn a_preempt_confirms_nothing_on_a_runlist_that_skips_it() {
         let mock = MockPraminGuard::install();
@@ -23262,7 +23342,8 @@ mod tests {
             (EngineArchMode::Maxwell(ChipId::Gm200), &[1, 2, 3, 4, 5]),
             (EngineArchMode::Pascal(ChipId::Gp100), &[]),
             (EngineArchMode::Pascal(ChipId::Gp104), &[]),
-            (EngineArchMode::VoltaGv100, &[1, 2, 3, 4, 5]),
+            (EngineArchMode::VoltaGv100, &[]),
+            (EngineArchMode::GspRm(ArchFamily::Ampere), &[1, 2, 3, 4, 5]),
         ] {
             pool.engines[0].arch_mode = mode;
             for runlist in 0..=6 {
@@ -23322,7 +23403,8 @@ mod tests {
     }
 
     /// The cleanup of a retired channel on a video runlist does not cycle the runlist's scheduling:
-    /// a restore that is lost there is recorded nowhere. On runlist 0 it preempts.
+    /// a restore that is lost there is recorded nowhere. On runlist 0 it preempts, and on a video runlist
+    /// it preempts only on GV100.
     #[test]
     fn retired_channel_cleanup_cycles_no_video_runlist() {
         // NV2080_ENGINE_TYPE_GR0 and _NVDEC0.
@@ -23330,6 +23412,7 @@ mod tests {
             (EngineArchMode::Maxwell(ChipId::Gm200), 1, 0),
             (EngineArchMode::Maxwell(ChipId::Gm200), 0x13, 1),
             (EngineArchMode::VoltaGv100, 0x13, 1),
+            (EngineArchMode::GspRm(ArchFamily::Ampere), 0x13, 1),
         ] {
             let mock = MockPraminGuard::install();
             let mut pool = LiveEnginePool::new();
@@ -23351,7 +23434,8 @@ mod tests {
             mock.with(|m| {
                 let wrote = |reg: u64| m.reg_writes.iter().any(|w| w.0 == reg);
                 assert!(!wrote(SCHED_DISABLE_REG), "{mode:?} {runlist}: {:x?}", m.reg_writes);
-                assert_eq!(wrote(TSG_PREEMPT_REG), runlist == 0, "{mode:?} {runlist}: {:x?}", m.reg_writes);
+                let preempts = runlist == 0 || matches!(mode, EngineArchMode::VoltaGv100);
+                assert_eq!(wrote(TSG_PREEMPT_REG), preempts, "{mode:?} {runlist}: {:x?}", m.reg_writes);
             });
             pool.clear_and_free();
         }
