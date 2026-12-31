@@ -60,7 +60,7 @@ pub fn rd32(rom: &[u8], off: usize) -> Option<u32> {
 
 /// Locates the `\xff\xb8BIT\x00` header in `rom` and returns the matching `BitEntry`.
 pub fn find_bit_entry(rom: &[u8], id: u8) -> Option<BitEntry> {
-    let bit_pos = rom.windows(6).position(|w| w == b"\xff\xb8BIT\x00")?;
+    let bit_pos = super::rom_bit::locate_validated(rom)?;
     let hdr_sz = usize::from(rd8(rom, bit_pos + 8)?);
     let tok_sz = usize::from(rd8(rom, bit_pos + 9)?);
     let tok_cnt = usize::from(rd8(rom, bit_pos + 10)?);
@@ -155,6 +155,18 @@ pub fn ramcfg_index(rom: &[u8], strap: u8) -> Result<u8, ExecError> {
                     let tbl_type =
                         rd8(rom, base + 4).ok_or(ExecError::Truncated((base + 4) as u16))?;
                     if tbl_type == 0x00 && len >= 2 {
+                        let entries = usize::from(cnt)
+                            .checked_mul(len)
+                            .ok_or(ExecError::Truncated(base as u16))?;
+                        let end = base
+                            .checked_add(hdr)
+                            .and_then(|start| start.checked_add(entries))
+                            .ok_or(ExecError::Truncated(base as u16))?;
+                        if rom.get(base..end).is_none() {
+                            return Err(ExecError::Truncated(
+                                rom.len().min(u16::MAX as usize) as u16
+                            ));
+                        }
                         for idx in 0..cnt {
                             let e = base + hdr + idx * len;
                             let b0 = rd8(rom, e).ok_or(ExecError::Truncated(e as u16))?;
@@ -377,6 +389,12 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     for _ in 0..count {
                         self.exec_script(self.repeat as u16, depth + 1)?;
                     }
+                    if self.repend == self.repeat {
+                        return Err(ExecError::InvalidOperand {
+                            opcode: op,
+                            offset: op_off,
+                        });
+                    }
                     off = self.repend;
                     self.repeat = prev_repeat;
                     self.repend = prev_repend;
@@ -469,11 +487,20 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     if self.rom.get(off..end).is_none() {
                         return Err(ExecError::Truncated(off as u16));
                     }
-                    for _ in 0..count {
-                        let data = rd32(self.rom, off).ok_or(ExecError::Truncated(off as u16))?;
-                        off += 4;
-                        self.wr32_reg(base, data)?;
-                        base = base.wrapping_add(4);
+                    if self.is_exec() {
+                        self.steps = self.steps.saturating_add(usize::from(count));
+                        if self.steps > 100_000 {
+                            return Err(ExecError::DepthExceeded(op_off));
+                        }
+                        for _ in 0..count {
+                            let data =
+                                rd32(self.rom, off).ok_or(ExecError::Truncated(off as u16))?;
+                            off += 4;
+                            self.wr32_reg(base, data)?;
+                            base = base.wrapping_add(4);
+                        }
+                    } else {
+                        off = end;
                     }
                 }
                 0x5b => {
@@ -853,6 +880,7 @@ mod tests {
         rom[0xa1..0xa5].copy_from_slice(&0x0010_0000u32.to_le_bytes());
         rom[0xa5..0xa9].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         rom[0xa9] = 0x71;
+        seal_bit_header(&mut rom);
 
         let mut io = MockIo {
             writes: [(0, 0); 8],
@@ -921,6 +949,7 @@ mod tests {
         rom[0xb8..0xbc].copy_from_slice(&0xffff_00ffu32.to_le_bytes());
         rom[0xbc] = 8;
         rom[0xbd] = 0x71; // INIT_DONE
+        seal_bit_header(&mut rom);
 
         let mut io = MockIo {
             writes: [(0, 0); 8],
@@ -932,6 +961,78 @@ mod tests {
         assert_eq!(io.writes[0], (0x0010_0000, 0x11));
         assert_eq!(io.writes[1], (0x0010_0000, 0x11));
         assert_eq!(io.writes[2], (0x0010_0004, 0xab00));
+    }
+
+    #[test]
+    fn repeat_without_end_repeat_fails_after_one_body() {
+        let mut rom = make_bit_i_rom(0x90);
+        rom[0x90] = 0x33;
+        rom[0x91] = 1;
+        rom[0x92] = 0x7a;
+        rom[0x93..0x97].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        rom[0x97..0x9b].copy_from_slice(&0x11u32.to_le_bytes());
+        rom[0x9b] = 0x71;
+        seal_bit_header(&mut rom);
+
+        let mut io = MockIo {
+            writes: [(0, 0); 8],
+            nwrites: 0,
+            strap: 0,
+        };
+        assert_eq!(
+            exec_post(&rom, &mut io),
+            Err(ExecError::InvalidOperand {
+                opcode: 0x33,
+                offset: 0x90,
+            })
+        );
+        assert_eq!(io.nwrites, 1);
+    }
+
+    #[test]
+    fn zm_reg_sequence_counts_each_write_against_execution_budget() {
+        let mut rom = make_bit_i_rom(0x90);
+        rom[0x90] = 0x33;
+        rom[0x91] = 255;
+        rom[0x92] = 0x33;
+        rom[0x93] = 255;
+        rom[0x94] = 0x58;
+        rom[0x95..0x99].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        rom[0x99] = 2;
+        rom[0x9a..0xa2].copy_from_slice(&[0; 8]);
+        rom[0xa2] = 0x36;
+        rom[0xa3] = 0x36;
+        seal_bit_header(&mut rom);
+
+        let mut io = MockIo {
+            writes: [(0, 0); 8],
+            nwrites: 0,
+            strap: 0,
+        };
+        assert!(matches!(
+            exec_post(&rom, &mut io),
+            Err(ExecError::DepthExceeded(_))
+        ));
+        assert!(io.nwrites <= 8);
+    }
+
+    #[test]
+    fn find_bit_entry_skips_bad_checksum_decoy() {
+        let mut rom = [0u8; 512];
+        for start in [0x20, 0x80] {
+            rom[start..start + 6].copy_from_slice(b"\xff\xb8BIT\0");
+            rom[start + 8] = 12;
+            rom[start + 9] = 6;
+            rom[start + 10] = 1;
+            let token = start + 12;
+            rom[token] = b'I';
+            rom[token + 1] = 2;
+            rom[token + 2..token + 4].copy_from_slice(&0x12u16.to_le_bytes());
+            rom[token + 4..token + 6].copy_from_slice(&0x100u16.to_le_bytes());
+        }
+        // The first signature is an invalid-checksum decoy.
+        seal_bit_header_at(&mut rom, 0x80);
+        assert_eq!(find_bit_entry(&rom, b'I').unwrap().offset, 0x100);
     }
 
     #[test]
@@ -961,6 +1062,8 @@ mod tests {
         rom[0x87] = 0x50;
         rom[0x88] = 0x02;
 
+        seal_bit_header(&mut rom);
+
         assert_eq!(ramcfg_count(&rom).unwrap(), 8);
         assert_eq!(ramcfg_index(&rom, 5), Ok(2));
         assert_eq!(ramcfg_index(&rom, 3), Ok(1));
@@ -974,10 +1077,39 @@ mod tests {
             ramcfg_index(&rom[..0x80], 5),
             Err(ExecError::Truncated(0x80))
         );
-        // A readable zero pointer keeps the xlat fallback (cleared here).
+        // A readable zero pointer falls back to the legacy v2 xlat table while
+        // preserving the M token's declared version and length.
         rom[0x63..0x65].fill(0);
-        rom[tok + 1..tok + 3].fill(0);
-        assert_eq!(ramcfg_index(&rom, 5), Ok(5));
+        let mut fallback = [0u8; 0x710];
+        fallback[..rom.len()].copy_from_slice(&rom);
+        fallback[0x63..0x65].fill(0);
+        fallback[0x61..0x63].copy_from_slice(&0x90u16.to_le_bytes());
+        fallback[0x95] = 0x0b; // xlat[strap 5] => group 11
+        seal_bit_header(&mut fallback);
+        assert_eq!(ramcfg_index(&fallback, 5), Ok(0x0b));
+    }
+
+    #[test]
+    fn m0203_validates_full_declared_table_before_matching() {
+        let mut rom = [0u8; 256];
+        rom[0x20..0x26].copy_from_slice(b"\xff\xb8BIT\0");
+        rom[0x28] = 12;
+        rom[0x29] = 6;
+        rom[0x2a] = 1;
+        let token = 0x2c;
+        rom[token] = b'M';
+        rom[token + 1] = 2;
+        rom[token + 2..token + 4].copy_from_slice(&7u16.to_le_bytes());
+        rom[token + 4..token + 6].copy_from_slice(&0x60u16.to_le_bytes());
+        rom[0x60] = 8;
+        rom[0x63..0x65].copy_from_slice(&0x80u16.to_le_bytes());
+        rom[0x80..0x85].copy_from_slice(&[0x10, 5, 2, 2, 0]);
+        rom[0x85..0x89].copy_from_slice(&[0x50, 2, 0x30, 1]);
+        seal_bit_header(&mut rom);
+        assert_eq!(
+            ramcfg_index(&rom[..0x88], 5),
+            Err(ExecError::Truncated(0x88))
+        );
     }
 
     #[test]
@@ -1000,6 +1132,7 @@ mod tests {
         rom[0x97..0x9b].copy_from_slice(&0x1111_1111u32.to_le_bytes());
         rom[0x9b..0x9f].copy_from_slice(&0x2222_2222u32.to_le_bytes());
         rom[0x9f] = 0x71;
+        seal_bit_header(&mut rom);
 
         // Strap bits are 5:2 of 0x101000, so raw 4 selects xlat index 1.
         for (strap, expected) in [(0u32, 0x1111_1111u32), (4, 0x2222_2222)] {
@@ -1157,7 +1290,21 @@ mod tests {
         rom[tok + 4..tok + 6].copy_from_slice(&0x60u16.to_le_bytes());
         rom[0x60..0x62].copy_from_slice(&0x80u16.to_le_bytes());
         rom[0x80..0x82].copy_from_slice(&script_off.to_le_bytes());
+        seal_bit_header(&mut rom);
         rom
+    }
+
+    fn seal_bit_header(rom: &mut [u8]) {
+        seal_bit_header_at(rom, 0x20);
+    }
+
+    fn seal_bit_header_at(rom: &mut [u8], start: usize) {
+        let size = usize::from(rom[start + 8]);
+        rom[start + 11] = 0;
+        let sum = rom[start..start + size]
+            .iter()
+            .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        rom[start + 11] = 0u8.wrapping_sub(sum);
     }
 
     #[test]
@@ -1369,6 +1516,7 @@ mod tests {
         rom[0x95] = 4;
         rom[0x96] = 1;
         rom[0x9f] = 0x71;
+        seal_bit_header(&mut rom);
 
         let mut io = MockIo {
             writes: [(0, 0); 8],
