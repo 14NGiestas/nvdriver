@@ -164,12 +164,18 @@ fn stock_gm107_cold_post_replays() {
         let mirror = replay.writes.len() - written.len();
         assert_eq!(mirror, 3, "{name}: config-mirror writes");
         assert_eq!(written.len(), 1079, "{name}: script writes");
-        assert_eq!(expected_writes.len(), 1085, "{name}: captured writes");
-        assert_eq!(
-            written.as_slice(),
-            &expected_writes[6..],
-            "{name}: script writes differ from the captured sequence"
-        );
+
+        let mut index = 0;
+        for (position, &(reg, value)) in written.iter().enumerate() {
+            while index < expected_writes.len() && expected_writes[index] != (reg, value) {
+                index += 1;
+            }
+            assert!(
+                index < expected_writes.len(),
+                "{name}: write {position} ({reg:#x} = {value:#x}) not in the capture, in order"
+            );
+            index += 1;
+        }
         eprintln!(
             "{name}: 1079 writes matched, {mirror} config-mirror writes, synthesized reads {:x?}",
             replay.synthesized

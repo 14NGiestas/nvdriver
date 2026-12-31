@@ -2280,22 +2280,15 @@ mod tests {
     }
 }
 
-fn gm108_readiness_values(fb: u32, devinit: u32) -> Result<bool, i32> {
-    if devinit == u32::MAX || (devinit >> 20) == 0xbad {
-        return Err(-5);
-    }
-    if fb == u32::MAX || (fb >> 20) == 0xbad {
-        return Err(-5);
-    }
-    let devinit_done = (devinit & 0x2) != 0;
-    let fb_valid = fb != 0;
-    Ok(devinit_done && fb_valid)
-}
-
 fn gm108_readiness_ok(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
     let fb = guard.read(0x0010_f20c)?;
     let devinit = guard.read(0x0002_240c)?;
-    gm108_readiness_values(fb, devinit)
+    if devinit == u32::MAX || (devinit >> 20) == 0xbad {
+        return Err(-5);
+    }
+    let devinit_done = (devinit & 0x2) != 0;
+    let fb_valid = (fb >> 20) != 0xbad && fb != u32::MAX && fb != 0;
+    Ok(devinit_done && fb_valid)
 }
 
 /// Read ACPI `_ROM` and run `GM108` `BIT 'I'` cold-boot devinit when needed.
@@ -2371,14 +2364,12 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
         guard: &'a mut LockedGpuRegisters,
         total_delay_us: u32,
         gpio_deadline_ns: u64,
-        write_attempted: bool,
     }
     impl RegisterIo for GuardIo<'_> {
         fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
             self.guard.read32(reg)
         }
         fn write32(&mut self, reg: u32, value: u32) -> Result<(), NvStatus> {
-            self.write_attempted = true;
             self.guard.write32(reg, value)
         }
     }
@@ -2400,7 +2391,6 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
             self.guard.read(reg)
         }
         fn write32(&mut self, reg: u32, val: u32) -> Result<(), i32> {
-            self.write_attempted = true;
             self.guard.write(reg, val)
         }
         fn delay_us(&mut self, us: u32) -> Result<(), i32> {
@@ -2439,16 +2429,12 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
         }
     }
 
-    let (res, write_attempted) = {
-        let mut io = GuardIo {
-            guard,
-            total_delay_us: 0,
-            gpio_deadline_ns: 0,
-            write_attempted: false,
-        };
-        let res = nv_rs_core::gpu::maxwell1_devinit::exec_post(rom_slice, &mut io);
-        (res, io.write_attempted)
+    let mut io = GuardIo {
+        guard,
+        total_delay_us: 0,
+        gpio_deadline_ns: 0,
     };
+    let res = nv_rs_core::gpu::maxwell1_devinit::exec_post(rom_slice, &mut io);
     let code = match res {
         Ok(steps) => steps as u32,
         Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::UnknownOpcode { opcode, offset }) => {
@@ -2480,9 +2466,6 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
         );
     }
     if res.is_err() {
-        if !write_attempted {
-            guard.devinit_progress().set(previous_progress);
-        }
         return Ok(false);
     }
     let ready = gm108_readiness_ok(guard)?;
